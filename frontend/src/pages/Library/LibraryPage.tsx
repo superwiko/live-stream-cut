@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
+  AlertTriangle,
+  Check,
   Clock,
   Film,
   FolderKanban,
+  FolderOpen,
   HardDrive,
   Layers,
   Loader2,
@@ -12,9 +15,13 @@ import {
   RefreshCw,
   Search,
   Smartphone,
+  Trash2,
+  X,
 } from "lucide-react";
 
-import { api } from "@/lib/api";
+import { ClipCard } from "@/components/clips/ClipCard";
+import { ClipPlayerModal } from "@/components/video/ClipPlayerModal";
+import { api, ApiError } from "@/lib/api";
 import {
   cn,
   formatBytes,
@@ -22,7 +29,9 @@ import {
   formatFps,
   formatShanghaiTime,
 } from "@/lib/format";
-import type { ClipStatus, Orientation, SessionStatus } from "@/types/api";
+import { useRecorderStore } from "@/store/useRecorderStore";
+import { toast } from "@/store/useToastStore";
+import type { Clip, Orientation, SessionStatus } from "@/types/api";
 
 const SESSION_STATUS_META: Record<SessionStatus, { label: string; className: string }> = {
   recording: { label: "录制中", className: "bg-red-100 text-red-700" },
@@ -31,17 +40,14 @@ const SESSION_STATUS_META: Record<SessionStatus, { label: string; className: str
   crash_recovered: { label: "异常恢复", className: "bg-amber-100 text-amber-800" },
 };
 
-const CLIP_STATUS_META: Record<ClipStatus, { label: string; className: string }> = {
-  queued: { label: "排队中", className: "bg-zinc-100 text-zinc-700" },
-  exporting: { label: "导出中", className: "bg-sky-100 text-sky-800" },
-  ready: { label: "已就绪", className: "bg-emerald-100 text-emerald-800" },
-  failed: { label: "失败", className: "bg-red-100 text-red-700" },
-};
-
 export function LibraryPage() {
+  const queryClient = useQueryClient();
+
   const [search, setSearch] = useState("");
   const [orientationFilter, setOrientationFilter] = useState<"all" | Orientation>("all");
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [playingClipId, setPlayingClipId] = useState<string | null>(null);
+  const [confirmPurge, setConfirmPurge] = useState(false);
 
   const sessionsQuery = useQuery({
     queryKey: ["sessions"],
@@ -75,13 +81,117 @@ export function LibraryPage() {
     }
   }, [filteredSessions, selectedSessionId]);
 
+  useEffect(() => {
+    setConfirmPurge(false);
+    setPlayingClipId(null);
+  }, [selectedSessionId]);
+
   const detailQuery = useQuery({
     queryKey: ["session-detail", selectedSessionId],
     queryFn: () => api.sessions.detail(selectedSessionId!),
     enabled: Boolean(selectedSessionId),
+    refetchInterval: (query) => {
+      const clips = query.state.data?.clips ?? [];
+      const hasPending = clips.some((c) => c.status === "queued" || c.status === "exporting");
+      return hasPending ? 1500 : false;
+    },
   });
 
   const detail = detailQuery.data;
+  const playingClip =
+    playingClipId && detail ? detail.clips.find((c) => c.id === playingClipId) ?? null : null;
+
+  const openDirMutation = useMutation({
+    mutationFn: (sessionId: string) => api.sessions.openDir(sessionId),
+    onSuccess: () => {
+      toast.success("已在 Finder 中打开场次文件夹");
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "打开场次文件夹失败");
+    },
+  });
+
+  const purgeRawMutation = useMutation({
+    mutationFn: (sessionId: string) => api.sessions.purgeRaw(sessionId),
+    onSuccess: async (res) => {
+      setConfirmPurge(false);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["sessions"] }),
+        queryClient.invalidateQueries({ queryKey: ["session-detail", res.session_id] }),
+      ]);
+      toast.success(
+        `已释放 ${formatBytes(res.freed_bytes)} 母带空间（清理 ${res.removed_files} 个分段），全部切片已保留`
+      );
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "清理母带失败");
+    },
+  });
+
+  const syncStoreClip = (clip: Clip) => {
+    const store = useRecorderStore.getState();
+    if (store.session_id === clip.session_id) {
+      store.upsertClipLocal(clip);
+    }
+  };
+
+  const handleRenameClip = async (clip: Clip, title: string) => {
+    try {
+      const updated = await api.clips.update(clip.id, { title });
+      syncStoreClip(updated);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] }),
+        queryClient.invalidateQueries({ queryKey: ["sessions"] }),
+      ]);
+      toast.success("已更新切片标题");
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.detail : "更新切片标题失败");
+      throw err;
+    }
+  };
+
+  const handleRetryClip = async (clip: Clip) => {
+    try {
+      const updated = await api.clips.retry(clip.id);
+      syncStoreClip(updated);
+      await queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] });
+      toast.info(`已重新加入导出队列 #${String(clip.seq_no).padStart(3, "0")}`);
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.detail : "重试切片导出失败");
+    }
+  };
+
+  const handleRevealClip = async (clip: Clip) => {
+    try {
+      await api.clips.reveal(clip.id);
+      toast.success("已在 Finder 中定位该切片文件");
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.detail : "Finder 定位失败");
+    }
+  };
+
+  const handleDeleteClip = async (clip: Clip) => {
+    try {
+      await api.clips.delete(clip.id);
+      const store = useRecorderStore.getState();
+      if (store.session_id === clip.session_id) {
+        store.removeClip(clip.id);
+      }
+      if (playingClipId === clip.id) {
+        setPlayingClipId(null);
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] }),
+        queryClient.invalidateQueries({ queryKey: ["sessions"] }),
+      ]);
+      toast.success(`已删除切片 #${String(clip.seq_no).padStart(3, "0")}`);
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.detail : "删除切片失败");
+    }
+  };
+
+  const canPurgeRaw = Boolean(detail && !detail.raw_purged && detail.status !== "recording");
+  const detailResolution = detail ? `${detail.width}×${detail.height}` : undefined;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface-app">
@@ -151,7 +261,7 @@ export function LibraryPage() {
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
+          <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
             {sessionsQuery.isLoading ? (
               <div className="flex items-center justify-center gap-2 py-12 text-[12.5px] text-ink-muted">
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -181,6 +291,7 @@ export function LibraryPage() {
                   <button
                     key={session.id}
                     type="button"
+                    data-testid={`session-item-${session.id}`}
                     onClick={() => setSelectedSessionId(session.id)}
                     className={cn(
                       "w-full rounded-xl border p-3 text-left transition-all",
@@ -214,7 +325,7 @@ export function LibraryPage() {
 
                     <div
                       className={cn(
-                        "mt-2 flex flex-wrap items-center gap-2 text-[11px] font-mono tabular-nums",
+                        "mt-2 flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums",
                         selected ? "text-zinc-300" : "text-ink-secondary"
                       )}
                     >
@@ -289,19 +400,106 @@ export function LibraryPage() {
                     </p>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11.5px] tabular-nums text-ink-secondary">
-                    <span className="rounded-md border border-line bg-surface-elevated px-2.5 py-1">
-                      {detail.orientation === "portrait" ? "竖屏" : "横屏"} {detail.width}×
-                      {detail.height}
-                    </span>
-                    <span className="rounded-md border border-line bg-surface-elevated px-2.5 py-1">
-                      {formatFps(detail.fps)} · {(detail.video_codec || "—").toUpperCase()}
-                      {detail.quality_label ? ` · ${detail.quality_label.toUpperCase()}` : ""}
-                    </span>
+                  {/* Session top action bar */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="btn-library-open-dir"
+                      disabled={openDirMutation.isPending}
+                      onClick={() => openDirMutation.mutate(detail.id)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line-strong bg-white px-3 text-[12px] font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
+                    >
+                      {openDirMutation.isPending ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <FolderOpen className="h-3.5 w-3.5" />
+                      )}
+                      <span>打开场次文件夹</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="btn-library-purge-raw"
+                      disabled={!canPurgeRaw || purgeRawMutation.isPending}
+                      onClick={() => setConfirmPurge(true)}
+                      title={
+                        detail.raw_purged
+                          ? "该场次母带已清理"
+                          : detail.status === "recording"
+                            ? "当前场次正在录制中，停录后方可清理母带"
+                            : "删除 raw/*.flv 母带以释放磁盘空间，保留所有已导出切片"
+                      }
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-[12px] font-medium text-amber-900 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:border-line disabled:bg-surface-elevated disabled:text-ink-muted disabled:opacity-60"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>
+                        {detail.raw_purged ? "母带已清理" : "清理本场母带（保留全部切片）"}
+                      </span>
+                    </button>
                   </div>
                 </div>
 
-                <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                {/* Inline secondary confirmation banner for purging raw files */}
+                {confirmPurge && canPurgeRaw ? (
+                  <div
+                    data-testid="purge-raw-confirm"
+                    className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50/90 px-3.5 py-2.5 text-[12.5px] text-amber-950"
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                      <div>
+                        <p className="font-semibold">
+                          确认清理本场母带？预计释放{" "}
+                          <span className="font-mono">{formatBytes(detail.raw_size_bytes)}</span>{" "}
+                          磁盘空间
+                        </p>
+                        <p className="mt-0.5 text-[11.5px] text-amber-800">
+                          仅删除 raw/*.flv 原始母带，所有已导出的 {detail.clips.length} 段 MP4 切片将完整保留（清理后无法对失败切片重试或微调重切）。
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="btn-confirm-purge-raw"
+                        disabled={purgeRawMutation.isPending}
+                        onClick={() => purgeRawMutation.mutate(detail.id)}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-amber-600 px-3 text-[12px] font-medium text-white transition-colors hover:bg-amber-700 disabled:opacity-50"
+                      >
+                        {purgeRawMutation.isPending ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Check className="h-3.5 w-3.5" />
+                        )}
+                        <span>确认释放空间</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={purgeRawMutation.isPending}
+                        onClick={() => setConfirmPurge(false)}
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 text-[12px] font-medium text-amber-900 hover:bg-amber-50"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        <span>取消</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* Stream specs pills */}
+                <div className="mt-3 flex flex-wrap items-center gap-2 font-mono text-[11.5px] tabular-nums text-ink-secondary">
+                  <span className="rounded-md border border-line bg-surface-elevated px-2.5 py-1">
+                    {detail.orientation === "portrait" ? "竖屏" : "横屏"} {detail.width}×
+                    {detail.height}
+                  </span>
+                  <span className="rounded-md border border-line bg-surface-elevated px-2.5 py-1">
+                    {formatFps(detail.fps)} · {(detail.video_codec || "—").toUpperCase()}
+                    {detail.quality_label ? ` · ${detail.quality_label.toUpperCase()}` : ""}
+                  </span>
+                </div>
+
+                {/* Metrics grid */}
+                <div className="mt-3.5 grid grid-cols-2 gap-3 sm:grid-cols-4">
                   <div className="rounded-lg border border-line bg-surface-elevated p-2.5">
                     <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
                       <Clock className="h-3.5 w-3.5" />
@@ -341,9 +539,9 @@ export function LibraryPage() {
                 </div>
               </section>
 
-              {/* Clips Section */}
+              {/* Clips Section (reusing ClipCard + ClipPlayerModal) */}
               <section className="space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-[13.5px] font-semibold text-ink">
                     本场切片（{detail.clips.length}）
                   </h3>
@@ -357,54 +555,21 @@ export function LibraryPage() {
                     该场次暂未导出切片文件
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                    {detail.clips.map((clip) => {
-                      const statusMeta = CLIP_STATUS_META[clip.status];
-                      return (
-                        <div
-                          key={clip.id}
-                          className="rounded-xl border border-line bg-surface-panel p-3.5 shadow-sm"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="rounded bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] font-semibold text-ink-secondary">
-                                  #{String(clip.seq_no).padStart(3, "0")}
-                                </span>
-                                <span className="truncate text-[13px] font-semibold text-ink">
-                                  {clip.title || clip.file_name}
-                                </span>
-                              </div>
-                              <div className="mt-1.5 font-mono text-[11.5px] tabular-nums text-ink-muted">
-                                {formatDurationMs(clip.start_ms)} → {formatDurationMs(clip.end_ms)}{" "}
-                                · 时长 {formatDurationMs(clip.duration_ms)}
-                              </div>
-                            </div>
-                            <span
-                              className={cn(
-                                "shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium",
-                                statusMeta.className
-                              )}
-                            >
-                              {statusMeta.label}
-                            </span>
-                          </div>
-
-                          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2 text-[11.5px] text-ink-secondary">
-                            <div className="flex items-center gap-2 font-mono tabular-nums">
-                              <span>{clip.mode === "copy" ? "极速无损" : "帧级精准"}</span>
-                              <span>·</span>
-                              <span>{formatBytes(clip.size_bytes)}</span>
-                            </div>
-                            {clip.has_gap ? (
-                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-800">
-                                含 {Math.max(1, Math.round(clip.gap_ms / 1000))}s 断流
-                              </span>
-                            ) : null}
-                          </div>
-                        </div>
-                      );
-                    })}
+                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                    {detail.clips.map((clip) => (
+                      <ClipCard
+                        key={clip.id}
+                        clip={clip}
+                        orientation={detail.orientation}
+                        resolution={detailResolution}
+                        rawPurged={detail.raw_purged}
+                        onPlay={(c) => setPlayingClipId(c.id)}
+                        onRename={handleRenameClip}
+                        onRetry={handleRetryClip}
+                        onReveal={handleRevealClip}
+                        onDelete={handleDeleteClip}
+                      />
+                    ))}
                   </div>
                 )}
               </section>
@@ -436,7 +601,9 @@ export function LibraryPage() {
                               {formatDurationMs(part.logical_end_ms)}
                             </td>
                             <td className="px-3.5 py-2">{formatDurationMs(part.duration_ms)}</td>
-                            <td className="px-3.5 py-2">{formatBytes(part.size_bytes)}</td>
+                            <td className="px-3.5 py-2">
+                              {detail.raw_purged ? "已清理" : formatBytes(part.size_bytes)}
+                            </td>
                           </tr>
                         ))}
                       </tbody>
@@ -448,6 +615,15 @@ export function LibraryPage() {
           )}
         </main>
       </div>
+
+      {/* Built-in Range video playback modal */}
+      <ClipPlayerModal
+        clip={playingClip}
+        orientation={detail?.orientation ?? "landscape"}
+        resolution={detailResolution}
+        onClose={() => setPlayingClipId(null)}
+        onReveal={handleRevealClip}
+      />
     </div>
   );
 }

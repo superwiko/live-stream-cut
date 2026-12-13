@@ -1,0 +1,423 @@
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  Film,
+  FolderSearch,
+  Loader2,
+  Pencil,
+  Play,
+  RotateCcw,
+  Trash2,
+  X,
+} from "lucide-react";
+
+import { api } from "@/lib/api";
+import { cn, formatBytes, formatDurationMs } from "@/lib/format";
+import type { Clip, ClipStatus, Orientation } from "@/types/api";
+
+const CLIP_STATUS_META: Record<ClipStatus, { label: string; className: string }> = {
+  queued: { label: "排队中", className: "bg-zinc-100 text-zinc-700" },
+  exporting: { label: "导出中…", className: "bg-sky-100 text-sky-800" },
+  ready: { label: "已就绪", className: "bg-emerald-100 text-emerald-800" },
+  failed: { label: "导出失败", className: "bg-red-100 text-red-700" },
+};
+
+export interface ClipCardProps {
+  clip: Clip;
+  orientation?: Orientation;
+  resolution?: string;
+  rawPurged?: boolean;
+  onPlay: (clip: Clip) => void;
+  onRename: (clip: Clip, title: string) => Promise<void> | void;
+  onRetry: (clip: Clip) => Promise<void> | void;
+  onReveal: (clip: Clip) => Promise<void> | void;
+  onDelete: (clip: Clip) => Promise<void> | void;
+}
+
+export function ClipCard({
+  clip,
+  orientation = "landscape",
+  resolution,
+  rawPurged = false,
+  onPlay,
+  onRename,
+  onRetry,
+  onReveal,
+  onDelete,
+}: ClipCardProps) {
+  const [editing, setEditing] = useState(false);
+  const [draftTitle, setDraftTitle] = useState(clip.title);
+  const [savingTitle, setSavingTitle] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [busyAction, setBusyAction] = useState<"retry" | "reveal" | "delete" | null>(null);
+  const [thumbError, setThumbError] = useState(false);
+
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const cancelEditRef = useRef(false);
+
+  // Reset thumbnail error state if clip updates (e.g. after retry succeeds)
+  useEffect(() => {
+    setThumbError(false);
+  }, [clip.updated_at, clip.thumb_name, clip.status]);
+
+  useEffect(() => {
+    if (!editing) {
+      setDraftTitle(clip.title);
+    }
+  }, [clip.title, editing]);
+
+  useEffect(() => {
+    if (editing && inputRef.current) {
+      inputRef.current.focus();
+      inputRef.current.select();
+    }
+  }, [editing]);
+
+  const statusMeta = CLIP_STATUS_META[clip.status];
+  const isPending = clip.status === "queued" || clip.status === "exporting";
+  const isReady = clip.status === "ready";
+  const isFailed = clip.status === "failed";
+  const isPortrait = orientation === "portrait";
+  const displayTitle = clip.title || clip.file_name;
+
+  const startEditing = () => {
+    cancelEditRef.current = false;
+    setDraftTitle(clip.title);
+    setEditing(true);
+  };
+
+  const commitTitle = async () => {
+    if (cancelEditRef.current) {
+      cancelEditRef.current = false;
+      setEditing(false);
+      setDraftTitle(clip.title);
+      return;
+    }
+    const next = draftTitle.trim();
+    if (next === clip.title.trim()) {
+      setEditing(false);
+      return;
+    }
+    setSavingTitle(true);
+    try {
+      await onRename(clip, next);
+      setEditing(false);
+    } catch {
+      // Keep editor open or restore on failure; caller already shows toast
+      setDraftTitle(clip.title);
+      setEditing(false);
+    } finally {
+      setSavingTitle(false);
+    }
+  };
+
+  const handleTitleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    e.stopPropagation();
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void commitTitle();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      cancelEditRef.current = true;
+      setEditing(false);
+      setDraftTitle(clip.title);
+    }
+  };
+
+  const handleRetry = async () => {
+    if (busyAction || rawPurged) return;
+    setBusyAction("retry");
+    try {
+      await onRetry(clip);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleReveal = async () => {
+    if (busyAction) return;
+    setBusyAction("reveal");
+    try {
+      await onReveal(clip);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (busyAction) return;
+    setBusyAction("delete");
+    try {
+      await onDelete(clip);
+    } finally {
+      setBusyAction(null);
+      setConfirmDelete(false);
+    }
+  };
+
+  return (
+    <article
+      data-testid={`clip-card-${clip.seq_no}`}
+      data-clip-status={clip.status}
+      className="group rounded-xl border border-line bg-surface-panel p-2.5 shadow-sm transition-colors hover:border-line-strong"
+    >
+      <div className="flex items-start gap-2.5">
+        {/* Thumbnail area */}
+        <div
+          className={cn(
+            "relative shrink-0 overflow-hidden rounded-lg border border-zinc-200/80 bg-zinc-950",
+            isPortrait ? "h-[86px] w-[54px]" : "h-[64px] w-[104px]"
+          )}
+        >
+          {isPending ? (
+            <div className="flex h-full w-full animate-pulse flex-col items-center justify-center gap-1 bg-zinc-900 px-1 text-center text-sky-300">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              <span className="text-[10px] font-medium leading-tight">
+                {clip.status === "queued" ? "排队中" : "导出中…"}
+              </span>
+            </div>
+          ) : isReady ? (
+            <button
+              type="button"
+              data-testid={`btn-play-clip-${clip.seq_no}`}
+              onClick={() => onPlay(clip)}
+              title="点击回放切片"
+              className="group/thumb relative flex h-full w-full items-center justify-center overflow-hidden bg-black focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              {clip.thumb_name && !thumbError ? (
+                <img
+                  src={api.clips.thumbUrl(clip.id, clip.updated_at)}
+                  alt={displayTitle}
+                  loading="lazy"
+                  onError={() => setThumbError(true)}
+                  className="h-full w-full object-cover transition-transform duration-200 group-hover/thumb:scale-105"
+                />
+              ) : (
+                <Film className="h-5 w-5 text-zinc-500" />
+              )}
+              <span className="absolute inset-0 flex items-center justify-center bg-black/25 opacity-0 transition-opacity group-hover/thumb:opacity-100">
+                <span className="flex h-7 w-7 items-center justify-center rounded-full bg-white/90 text-zinc-900 shadow">
+                  <Play className="ml-0.5 h-3.5 w-3.5 fill-current" />
+                </span>
+              </span>
+            </button>
+          ) : (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-1 bg-red-950/80 px-1 text-center text-red-300">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span className="text-[10px] font-medium leading-tight">导出失败</span>
+            </div>
+          )}
+        </div>
+
+        {/* Body */}
+        <div className="min-w-0 flex-1">
+          {/* Header row: seq badge + inline editable title + status pill */}
+          <div className="flex items-start justify-between gap-1.5">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <span className="shrink-0 rounded bg-surface-muted px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-ink-secondary">
+                #{String(clip.seq_no).padStart(3, "0")}
+              </span>
+
+              {editing ? (
+                <div className="flex min-w-0 flex-1 items-center gap-1">
+                  <input
+                    ref={inputRef}
+                    type="text"
+                    data-testid={`input-clip-title-${clip.seq_no}`}
+                    value={draftTitle}
+                    onChange={(e) => setDraftTitle(e.target.value)}
+                    onKeyDown={handleTitleKeyDown}
+                    onBlur={() => void commitTitle()}
+                    disabled={savingTitle}
+                    placeholder={clip.file_name}
+                    maxLength={200}
+                    className="h-6 min-w-0 flex-1 rounded border border-accent bg-white px-1.5 text-[12px] font-medium text-ink outline-none"
+                  />
+                  {savingTitle ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+                  ) : null}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  data-testid={`btn-edit-title-${clip.seq_no}`}
+                  onClick={startEditing}
+                  title="点击编辑切片标题"
+                  className="group/title flex min-w-0 flex-1 items-center gap-1 rounded px-0.5 text-left transition-colors hover:bg-surface-muted/70"
+                >
+                  <span className="truncate text-[12.5px] font-semibold text-ink">
+                    {displayTitle}
+                  </span>
+                  <Pencil className="h-3 w-3 shrink-0 text-ink-muted opacity-0 transition-opacity group-hover/title:opacity-100 group-hover:opacity-70" />
+                </button>
+              )}
+            </div>
+
+            <span
+              className={cn(
+                "shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium",
+                statusMeta.className
+              )}
+            >
+              {statusMeta.label}
+            </span>
+          </div>
+
+          {/* Time range & duration */}
+          <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px] tabular-nums text-ink-muted">
+            <span>
+              {formatDurationMs(clip.start_ms)} → {formatDurationMs(clip.end_ms)}
+            </span>
+            <span>·</span>
+            <span>{formatDurationMs(clip.duration_ms)}</span>
+            {clip.size_bytes > 0 ? (
+              <>
+                <span>·</span>
+                <span>{formatBytes(clip.size_bytes)}</span>
+              </>
+            ) : null}
+          </div>
+
+          {/* Tags row: orientation/resolution, mode, gap warning */}
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10.5px]">
+            {resolution ? (
+              <span className="rounded bg-surface-elevated px-1.5 py-0.5 font-mono text-ink-secondary ring-1 ring-inset ring-line">
+                {isPortrait ? "竖屏" : "横屏"} {resolution}
+              </span>
+            ) : null}
+            <span className="rounded bg-surface-elevated px-1.5 py-0.5 text-ink-secondary ring-1 ring-inset ring-line">
+              {clip.mode === "copy" ? "极速无损" : "帧级精准"}
+            </span>
+            {clip.has_gap ? (
+              <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 font-medium text-amber-800">
+                <AlertTriangle className="h-3 w-3" />
+                含 {Math.max(1, Math.round(clip.gap_ms / 1000))} 秒断流
+              </span>
+            ) : null}
+          </div>
+
+          {/* Error detail if failed */}
+          {isFailed && clip.error ? (
+            <p
+              className="mt-1.5 line-clamp-2 rounded bg-red-50 px-2 py-1 text-[11px] text-red-700"
+              title={clip.error}
+            >
+              {clip.error}
+            </p>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Footer action bar */}
+      <div className="mt-2 flex items-center justify-between gap-2 border-t border-line/80 pt-2">
+        {confirmDelete ? (
+          <div className="flex w-full items-center justify-between gap-2 rounded-lg bg-red-50 px-2.5 py-1 text-[11.5px] text-red-800">
+            <span className="font-medium">确认删除此切片文件？</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-testid={`btn-confirm-delete-${clip.seq_no}`}
+                disabled={busyAction === "delete"}
+                onClick={() => void handleConfirmDelete()}
+                className="inline-flex h-6 items-center gap-1 rounded bg-red-600 px-2 text-[11px] font-medium text-white transition-colors hover:bg-red-700 disabled:opacity-50"
+              >
+                {busyAction === "delete" ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Check className="h-3 w-3" />
+                )}
+                <span>确认删除</span>
+              </button>
+              <button
+                type="button"
+                disabled={busyAction === "delete"}
+                onClick={() => setConfirmDelete(false)}
+                className="inline-flex h-6 items-center gap-0.5 rounded border border-red-200 bg-white px-2 text-[11px] font-medium text-ink-secondary hover:bg-zinc-50"
+              >
+                <X className="h-3 w-3" />
+                <span>取消</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center gap-1">
+              {isReady ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onPlay(clip)}
+                    className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-surface-elevated px-2 text-[11px] font-medium text-ink transition-colors hover:border-line-strong hover:bg-white"
+                  >
+                    <Play className="h-3 w-3 fill-current" />
+                    <span>回放</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`btn-reveal-clip-${clip.seq_no}`}
+                    disabled={busyAction === "reveal"}
+                    onClick={() => void handleReveal()}
+                    title="在 macOS Finder 中定位该切片文件"
+                    className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-surface-elevated px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink disabled:opacity-50"
+                  >
+                    {busyAction === "reveal" ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <FolderSearch className="h-3 w-3" />
+                    )}
+                    <span>定位</span>
+                  </button>
+                </>
+              ) : isFailed ? (
+                <button
+                  type="button"
+                  data-testid={`btn-retry-clip-${clip.seq_no}`}
+                  disabled={busyAction === "retry" || rawPurged}
+                  title={rawPurged ? "本场母带已清理，无法重试导出" : "重新导出该切片"}
+                  onClick={() => void handleRetry()}
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 text-[11px] font-medium text-amber-900 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {busyAction === "retry" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <RotateCcw className="h-3 w-3" />
+                  )}
+                  <span>重试导出</span>
+                </button>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-[11px] text-ink-muted">
+                  <Loader2 className="h-3 w-3 animate-spin text-sky-600" />
+                  <span>正在后台异步生成 MP4 与缩略图…</span>
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1">
+              {!editing ? (
+                <button
+                  type="button"
+                  onClick={startEditing}
+                  title="重命名切片"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-surface-muted hover:text-ink"
+                >
+                  <Pencil className="h-3 w-3" />
+                </button>
+              ) : null}
+              <button
+                type="button"
+                data-testid={`btn-delete-clip-${clip.seq_no}`}
+                onClick={() => setConfirmDelete(true)}
+                title="删除切片"
+                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-red-50 hover:text-red-600"
+              >
+                <Trash2 className="h-3 w-3" />
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    </article>
+  );
+}

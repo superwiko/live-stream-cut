@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { Sidebar, type NavTab } from "@/components/layout/Sidebar";
+import { ToastViewport } from "@/components/ui/ToastViewport";
 import { api } from "@/lib/api";
 import { consoleWs } from "@/lib/ws";
 import { LibraryPage } from "@/pages/Library/LibraryPage";
@@ -59,6 +60,8 @@ export function App() {
           <SettingsPage />
         )}
       </div>
+
+      <ToastViewport />
     </div>
   );
 }

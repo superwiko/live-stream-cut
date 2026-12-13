@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -13,79 +13,43 @@ import {
   PlugZap,
   Scissors,
   Smartphone,
+  Square,
   Unplug,
   WifiOff,
   X,
 } from "lucide-react";
 
+import { ClipCard } from "@/components/clips/ClipCard";
 import { AdaptiveLivePlayer } from "@/components/video/AdaptiveLivePlayer";
+import { ClipPlayerModal } from "@/components/video/ClipPlayerModal";
 import { api, ApiError } from "@/lib/api";
 import {
   cn,
   formatBitrate,
-  formatBytes,
   formatDurationMs,
   formatFps,
 } from "@/lib/format";
 import { useRecorderStore } from "@/store/useRecorderStore";
-import type { Clip, ClipStatus } from "@/types/api";
+import { toast } from "@/store/useToastStore";
+import type { Clip } from "@/types/api";
 
-const CLIP_STATUS_LABEL: Record<ClipStatus, { text: string; className: string }> = {
-  queued: { text: "排队中", className: "bg-zinc-100 text-zinc-700" },
-  exporting: { text: "导出中…", className: "bg-sky-100 text-sky-800" },
-  ready: { text: "已就绪", className: "bg-emerald-100 text-emerald-800" },
-  failed: { text: "导出失败", className: "bg-red-100 text-red-700" },
-};
+function isEditableElement(node: EventTarget | null): boolean {
+  if (!(node instanceof HTMLElement)) return false;
+  const tag = node.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    return true;
+  }
+  if (node.isContentEditable) {
+    return true;
+  }
+  return Boolean(node.closest("[contenteditable='true']"));
+}
 
-function ClipCard({ clip }: { clip: Clip }) {
-  const statusInfo = CLIP_STATUS_LABEL[clip.status];
-  return (
-    <div className="rounded-lg border border-line bg-surface-panel p-2.5 shadow-sm transition-colors hover:border-line-strong">
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="flex items-center gap-1.5">
-            <span className="rounded bg-surface-muted px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-ink-secondary">
-              #{String(clip.seq_no).padStart(3, "0")}
-            </span>
-            <span className="truncate text-[12.5px] font-medium text-ink">
-              {clip.title || clip.file_name}
-            </span>
-          </div>
-          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] tabular-nums text-ink-muted">
-            <span>
-              {formatDurationMs(clip.start_ms)} → {formatDurationMs(clip.end_ms)}
-            </span>
-            <span>·</span>
-            <span>{formatDurationMs(clip.duration_ms)}</span>
-            {clip.size_bytes > 0 ? (
-              <>
-                <span>·</span>
-                <span>{formatBytes(clip.size_bytes)}</span>
-              </>
-            ) : null}
-          </div>
-        </div>
-        <span
-          className={cn(
-            "shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium",
-            statusInfo.className
-          )}
-        >
-          {statusInfo.text}
-        </span>
-      </div>
-      {clip.has_gap ? (
-        <div className="mt-1.5 text-[11px] text-amber-700">
-          含 {Math.max(1, Math.round(clip.gap_ms / 1000))} 秒断流区间
-        </div>
-      ) : null}
-      {clip.error ? (
-        <div className="mt-1.5 truncate text-[11px] text-red-600" title={clip.error}>
-          {clip.error}
-        </div>
-      ) : null}
-    </div>
-  );
+function isInteractiveButtonOrLink(node: EventTarget | null): boolean {
+  if (!(node instanceof HTMLElement)) return false;
+  const tag = node.tagName;
+  if (tag === "BUTTON" || tag === "A") return true;
+  return Boolean(node.closest("button, a, [role='button']"));
 }
 
 export function StudioPage() {
@@ -98,6 +62,7 @@ export function StudioPage() {
   const roomId = useRecorderStore((s) => s.room_id);
   const roomTitle = useRecorderStore((s) => s.room_title);
   const stream = useRecorderStore((s) => s.stream);
+  const sessionId = useRecorderStore((s) => s.session_id);
   const elapsedMs = useRecorderStore((s) => s.elapsed_ms);
   const cursorMs = useRecorderStore((s) => s.cursor_ms);
   const currentSegmentMs = useRecorderStore((s) => s.current_segment_ms);
@@ -105,17 +70,29 @@ export function StudioPage() {
   const diskFreeGb = useRecorderStore((s) => s.disk_free_gb);
   const diskWarning = useRecorderStore((s) => s.disk_warning);
   const marks = useRecorderStore((s) => s.marks);
+  const gaps = useRecorderStore((s) => s.gaps);
   const clips = useRecorderStore((s) => s.clips);
   const alerts = useRecorderStore((s) => s.alerts);
   const dismissAlert = useRecorderStore((s) => s.dismissAlert);
   const applySnapshot = useRecorderStore((s) => s.applySnapshot);
+  const applyMarkAdded = useRecorderStore((s) => s.applyMarkAdded);
+  const upsertClipLocal = useRecorderStore((s) => s.upsertClipLocal);
+  const removeClip = useRecorderStore((s) => s.removeClip);
 
   const [roomInput, setRoomInput] = useState("");
   const [selectedRoomId, setSelectedRoomId] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
+  const [playingClipId, setPlayingClipId] = useState<string | null>(null);
+
+  const lastCutAtRef = useRef<number>(0);
+  const cutInFlightRef = useRef<boolean>(false);
+  const resetInFlightRef = useRef<boolean>(false);
 
   const isConnected = connectionState === "previewing" || connectionState === "reconnecting";
   const isConnecting = connectionState === "connecting";
+  const isRecording = recordState === "recording";
+
+  const playingClip = playingClipId ? clips.find((c) => c.id === playingClipId) ?? null : null;
 
   const roomsQuery = useQuery({
     queryKey: ["rooms"],
@@ -132,6 +109,7 @@ export function StudioPage() {
       await queryClient.invalidateQueries({ queryKey: ["rooms"] });
       const snap = await api.session.snapshot().catch(() => null);
       if (snap) applySnapshot(snap);
+      toast.success("直播间已连接，已锁定最高画质流");
     },
     onError: (err) => {
       setActionError(err instanceof ApiError ? err.detail : "连接直播间失败，请稍后重试");
@@ -144,10 +122,101 @@ export function StudioPage() {
       setActionError(null);
     },
     onSuccess: (snapshot) => {
+      setPlayingClipId(null);
       applySnapshot(snapshot);
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      toast.info("已断开直播间连接");
     },
     onError: (err) => {
       setActionError(err instanceof ApiError ? err.detail : "断开连接失败");
+    },
+  });
+
+  const startRecordMutation = useMutation({
+    mutationFn: () => api.session.startRecord(),
+    onMutate: () => {
+      setActionError(null);
+    },
+    onSuccess: (res) => {
+      setPlayingClipId(null);
+      applySnapshot(res.snapshot);
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      toast.success("已开始无损录制，可按 C / Space 随时切片");
+    },
+    onError: (err) => {
+      const msg = err instanceof ApiError ? err.detail : "开始录制失败";
+      toast.error(msg);
+      setActionError(msg);
+    },
+  });
+
+  const stopRecordMutation = useMutation({
+    mutationFn: () => api.session.stopRecord(),
+    onMutate: () => {
+      setActionError(null);
+    },
+    onSuccess: (res) => {
+      applySnapshot(res.snapshot);
+      if (res.tail_clip) {
+        upsertClipLocal(res.tail_clip);
+        toast.success(
+          `已停止录制，已自动导出尾段 #${String(res.tail_clip.seq_no).padStart(3, "0")}`
+        );
+      } else {
+        toast.info("已停止录制，本场切片已保留在右侧抽屉");
+      }
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", res.session_id] });
+    },
+    onError: (err) => {
+      const msg = err instanceof ApiError ? err.detail : "停止录制失败";
+      toast.error(msg);
+      setActionError(msg);
+    },
+  });
+
+  const cutMutation = useMutation({
+    mutationFn: () => api.session.cut(),
+    onSuccess: (clip) => {
+      upsertClipLocal(clip);
+      toast.success(
+        `已切出 #${String(clip.seq_no).padStart(3, "0")}（${formatDurationMs(clip.duration_ms)}），后台导出中…`
+      );
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    },
+    onError: (err) => {
+      if (err instanceof ApiError && err.status === 400) {
+        toast.warning(err.detail);
+      } else {
+        toast.error(err instanceof ApiError ? err.detail : "立即切片失败");
+      }
+    },
+    onSettled: () => {
+      cutInFlightRef.current = false;
+    },
+  });
+
+  const resetCursorMutation = useMutation({
+    mutationFn: () => api.session.resetCursor(),
+    onSuccess: (res) => {
+      applyMarkAdded({ mark: res.mark, cursor_ms: res.cursor_ms });
+      toast.info(`已跳过当前段，起点推进至 ${formatDurationMs(res.cursor_ms)}`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "重置起点失败");
+    },
+    onSettled: () => {
+      resetInFlightRef.current = false;
+    },
+  });
+
+  const openDirMutation = useMutation({
+    mutationFn: (sid: string) => api.sessions.openDir(sid),
+    onSuccess: () => {
+      toast.success("已在 Finder 中打开本场文件夹");
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "打开本场文件夹失败");
     },
   });
 
@@ -156,10 +225,77 @@ export function StudioPage() {
     onMutate: () => {
       setActionError(null);
     },
+    onSuccess: () => {
+      toast.warning("已触发 5 秒模拟断流，观察自动续录");
+    },
     onError: (err) => {
       setActionError(err instanceof ApiError ? err.detail : "触发模拟断流失败");
     },
   });
+
+  const triggerCut = useCallback(() => {
+    const state = useRecorderStore.getState();
+    if (state.record_state !== "recording") return;
+    const now = Date.now();
+    // Light debounce to prevent accidental hardware double-bounce without blocking rapid cuts
+    if (cutInFlightRef.current || now - lastCutAtRef.current < 180) return;
+    lastCutAtRef.current = now;
+    cutInFlightRef.current = true;
+    cutMutation.mutate();
+  }, [cutMutation]);
+
+  const triggerResetCursor = useCallback(() => {
+    const state = useRecorderStore.getState();
+    if (state.record_state !== "recording") return;
+    if (resetInFlightRef.current) return;
+    resetInFlightRef.current = true;
+    resetCursorMutation.mutate();
+  }, [resetCursorMutation]);
+
+  // Global keyboard shortcuts (SPEC 6 #2):
+  // Active ONLY when recording and ClipPlayerModal is NOT open.
+  useEffect(() => {
+    if (!isRecording || playingClipId !== null) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || e.isComposing) {
+        return;
+      }
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) {
+        return;
+      }
+
+      const key = e.key;
+      const code = e.code;
+
+      if (key === "c" || key === "C" || code === "KeyC") {
+        e.preventDefault();
+        triggerCut();
+        return;
+      }
+
+      if (key === " " || code === "Space") {
+        // Avoid hijacking Space when focus is explicitly on a button or link
+        if (
+          isInteractiveButtonOrLink(e.target) ||
+          isInteractiveButtonOrLink(document.activeElement)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        triggerCut();
+        return;
+      }
+
+      if (key === "r" || key === "R" || code === "KeyR") {
+        e.preventDefault();
+        triggerResetCursor();
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isRecording, playingClipId, triggerCut, triggerResetCursor]);
 
   const handleConnectSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -183,8 +319,75 @@ export function StudioPage() {
     }
   };
 
+  const handleToggleRecord = () => {
+    if (startRecordMutation.isPending || stopRecordMutation.isPending) return;
+    if (isRecording) {
+      stopRecordMutation.mutate();
+    } else {
+      startRecordMutation.mutate();
+    }
+  };
+
+  const handleRenameClip = async (clip: Clip, title: string) => {
+    try {
+      const updated = await api.clips.update(clip.id, { title });
+      upsertClipLocal(updated);
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] });
+      toast.success("已更新切片标题");
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.detail : "更新切片标题失败");
+      throw err;
+    }
+  };
+
+  const handleRetryClip = async (clip: Clip) => {
+    try {
+      const updated = await api.clips.retry(clip.id);
+      upsertClipLocal(updated);
+      toast.info(`已重新排队导出 #${String(clip.seq_no).padStart(3, "0")}`);
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.detail : "重试切片失败");
+    }
+  };
+
+  const handleRevealClip = async (clip: Clip) => {
+    try {
+      await api.clips.reveal(clip.id);
+      toast.success("已在 Finder 中定位该切片文件");
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.detail : "Finder 定位失败");
+    }
+  };
+
+  const handleDeleteClip = async (clip: Clip) => {
+    try {
+      await api.clips.delete(clip.id);
+      removeClip(clip.id);
+      if (playingClipId === clip.id) {
+        setPlayingClipId(null);
+      }
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] });
+      toast.success(`已删除切片 #${String(clip.seq_no).padStart(3, "0")}`);
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.detail : "删除切片失败");
+    }
+  };
+
   const busyConnecting = connectMutation.isPending || isConnecting;
-  const cursorPct = elapsedMs > 0 ? Math.min(100, Math.max(0, (cursorMs / elapsedMs) * 100)) : 0;
+  const busyRecordToggle = startRecordMutation.isPending || stopRecordMutation.isPending;
+  const canStartRecord = connectionState === "previewing" && !isRecording && !busyRecordToggle;
+  const canStopRecord = isRecording && !busyRecordToggle;
+
+  const totalTimelineMs = Math.max(elapsedMs, cursorMs, ...marks.map((m) => m.ts_ms), 0);
+  const toPct = (ms: number) =>
+    totalTimelineMs > 0 ? Math.min(100, Math.max(0, (ms / totalTimelineMs) * 100)) : 0;
+  const cursorPct = toPct(cursorMs);
+  const pendingWidthPct =
+    totalTimelineMs > 0 ? Math.max(0, Math.min(100 - cursorPct, toPct(elapsedMs) - cursorPct)) : 0;
+
+  const streamResolution = stream ? `${stream.display_width}×${stream.display_height}` : undefined;
+  const streamOrientation = stream?.orientation ?? "landscape";
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface-app">
@@ -440,14 +643,14 @@ export function StudioPage() {
       ) : null}
 
       {/* Main Split Workspace: Left/Center Stage + Right Clip Drawer */}
-      <div className="flex min-h-0 flex-1 overflow-hidden p-3.5 gap-3.5">
+      <div className="flex min-h-0 flex-1 gap-3.5 overflow-hidden p-3.5">
         {/* Left/Center: Adaptive Live Preview Stage + M2 Recording Control Deck */}
         <section className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
           <div className="min-h-0 flex-1">
             <AdaptiveLivePlayer />
           </div>
 
-          {/* M2 Recording & Slicing Control Deck (clean preview-ready layout) */}
+          {/* M2 Recording & Slicing Control Deck */}
           <div
             data-testid="control-deck"
             className="shrink-0 rounded-xl border border-line bg-surface-panel p-3.5 shadow-sm"
@@ -455,12 +658,12 @@ export function StudioPage() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               {/* Recording status + current segment readout */}
               <div className="flex items-center gap-4">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2.5">
                   <span
                     className={cn(
                       "inline-flex h-2.5 w-2.5 rounded-full",
-                      recordState === "recording"
-                        ? "animate-pulse bg-red-500"
+                      isRecording
+                        ? "animate-pulse bg-red-500 ring-4 ring-red-500/20"
                         : connectionState === "reconnecting"
                           ? "animate-pulse bg-amber-500"
                           : "bg-zinc-300"
@@ -468,12 +671,20 @@ export function StudioPage() {
                   />
                   <div>
                     <div className="text-[11px] font-medium text-ink-muted">录制状态</div>
-                    <div className="font-mono text-[14px] font-semibold tabular-nums text-ink">
-                      {recordState === "recording"
-                        ? `录制中 ${formatDurationMs(elapsedMs)}`
+                    <div
+                      data-testid="record-status-text"
+                      className={cn(
+                        "font-mono text-[14px] font-semibold tabular-nums",
+                        isRecording ? "text-red-600" : "text-ink"
+                      )}
+                    >
+                      {isRecording
+                        ? `● 录制中 ${formatDurationMs(elapsedMs)}`
                         : connectionState === "reconnecting"
                           ? "断流重连中"
-                          : "未录制"}
+                          : sessionId && elapsedMs > 0
+                            ? `已停录 ${formatDurationMs(elapsedMs)}`
+                            : "未录制"}
                     </div>
                   </div>
                 </div>
@@ -481,9 +692,15 @@ export function StudioPage() {
                 <div className="h-7 w-px bg-line" />
 
                 <div>
-                  <div className="text-[11px] font-medium text-ink-muted">当前待切片段</div>
-                  <div className="font-mono text-[14px] font-semibold tabular-nums text-ink-secondary">
-                    {formatDurationMs(currentSegmentMs)}
+                  <div className="text-[11px] font-medium text-ink-muted">当前待切</div>
+                  <div
+                    data-testid="current-segment-text"
+                    className={cn(
+                      "font-mono text-[14px] font-semibold tabular-nums",
+                      isRecording ? "text-accent" : "text-ink-secondary"
+                    )}
+                  >
+                    {formatDurationMs(isRecording ? currentSegmentMs : 0)}
                   </div>
                 </div>
               </div>
@@ -492,75 +709,227 @@ export function StudioPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled
-                  title="录制控制与母带落盘引擎将在 M2 阶段接入，当前支持无损原生画幅实时预览"
-                  className="inline-flex h-9 cursor-not-allowed items-center gap-1.5 rounded-lg bg-zinc-900/90 px-3.5 text-[12.5px] font-medium text-white opacity-45"
+                  data-testid="btn-toggle-record"
+                  disabled={isRecording ? !canStopRecord : !canStartRecord}
+                  onClick={handleToggleRecord}
+                  title={
+                    isRecording
+                      ? "停止当前录制（将按设置自动导出尾段切片）"
+                      : isConnected
+                        ? "开启无损母带录制（预览画面 0 中断）"
+                        : "请先连接直播间后再开始录制"
+                  }
+                  className={cn(
+                    "inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-[12.5px] font-medium shadow-sm transition-colors disabled:cursor-not-allowed disabled:opacity-45",
+                    isRecording
+                      ? "bg-red-600 text-white hover:bg-red-700"
+                      : "bg-zinc-900 text-white hover:bg-zinc-800"
+                  )}
                 >
-                  <Circle className="h-3.5 w-3.5 fill-current" />
-                  <span>{recordState === "recording" ? "停止录制" : "开始录制"}</span>
+                  {busyRecordToggle ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : isRecording ? (
+                    <Square className="h-3.5 w-3.5 fill-current" />
+                  ) : (
+                    <Circle className="h-3.5 w-3.5 fill-red-500 text-red-500" />
+                  )}
+                  <span>
+                    {startRecordMutation.isPending
+                      ? "正在开录…"
+                      : stopRecordMutation.isPending
+                        ? "正在停录…"
+                        : isRecording
+                          ? "停止录制"
+                          : "开始录制"}
+                  </span>
                 </button>
 
                 <button
                   type="button"
-                  disabled
-                  title="开启录制后可一键异步切片（快捷键 C / Space）"
-                  className="inline-flex h-9 cursor-not-allowed items-center gap-1.5 rounded-lg border border-line-strong bg-surface-elevated px-3.5 text-[12.5px] font-medium text-ink opacity-50"
+                  data-testid="btn-cut-clip"
+                  disabled={!isRecording}
+                  onClick={triggerCut}
+                  title="立即切出 [当前起点, 此刻] 并推进起点（快捷键 C 或 Space）"
+                  className={cn(
+                    "inline-flex h-9 items-center gap-1.5 rounded-lg px-4 text-[12.5px] font-semibold transition-all disabled:cursor-not-allowed disabled:opacity-45",
+                    isRecording
+                      ? "bg-accent text-white shadow-sm hover:bg-accent-hover active:scale-[0.98]"
+                      : "border border-line-strong bg-surface-elevated text-ink"
+                  )}
                 >
-                  <Scissors className="h-3.5 w-3.5" />
+                  {cutMutation.isPending ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Scissors className="h-3.5 w-3.5" />
+                  )}
                   <span>立即切片</span>
-                  <kbd className="rounded border border-line bg-white px-1 py-0.5 font-mono text-[10px] text-ink-muted">
+                  <kbd
+                    className={cn(
+                      "rounded border px-1 py-0.5 font-mono text-[10px] leading-none",
+                      isRecording
+                        ? "border-white/30 bg-white/15 text-white"
+                        : "border-line bg-white text-ink-muted"
+                    )}
+                  >
                     C
                   </kbd>
                 </button>
 
                 <button
                   type="button"
-                  disabled
-                  title="推进待切起点并跳过当前区间（快捷键 R）"
-                  className="inline-flex h-9 cursor-not-allowed items-center gap-1.5 rounded-lg border border-line bg-surface-elevated px-3 text-[12.5px] font-medium text-ink-secondary opacity-50"
+                  data-testid="btn-reset-cursor"
+                  disabled={!isRecording || resetCursorMutation.isPending}
+                  onClick={triggerResetCursor}
+                  title="跳过当前无关区间，直接推进待切起点（快捷键 R）"
+                  className={cn(
+                    "inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-[12.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45",
+                    isRecording
+                      ? "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                      : "border-line bg-surface-elevated text-ink-secondary"
+                  )}
                 >
-                  <Flag className="h-3.5 w-3.5" />
+                  {resetCursorMutation.isPending ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Flag className="h-3.5 w-3.5" />
+                  )}
                   <span>重置起点</span>
-                  <kbd className="rounded border border-line bg-white px-1 py-0.5 font-mono text-[10px] text-ink-muted">
+                  <kbd className="rounded border border-amber-300/70 bg-white/80 px-1 py-0.5 font-mono text-[10px] leading-none text-amber-800">
                     R
                   </kbd>
                 </button>
               </div>
             </div>
 
-            {/* Lightweight timeline strip */}
-            <div className="mt-3 flex items-center gap-3">
-              <div className="relative h-2 flex-1 overflow-hidden rounded-full bg-surface-muted">
-                {elapsedMs > 0 ? (
-                  <div
-                    className="absolute inset-y-0 left-0 rounded-full bg-accent/40"
-                    style={{ width: `${cursorPct}%` }}
-                  />
-                ) : null}
-                {marks.map((m) => {
-                  const leftPct = elapsedMs > 0 ? Math.min(100, (m.ts_ms / elapsedMs) * 100) : 0;
-                  return (
-                    <span
-                      key={m.id}
-                      style={{ left: `${leftPct}%` }}
-                      className={cn(
-                        "absolute top-0 h-full w-0.5",
-                        m.kind === "cut" ? "bg-accent" : "bg-amber-500"
-                      )}
+            {/* Lightweight interactive timeline strip */}
+            <div className="mt-3 space-y-1.5" data-testid="timeline-strip">
+              <div className="flex items-center gap-2.5">
+                <span className="shrink-0 font-mono text-[11px] tabular-nums text-ink-muted">
+                  00:00:00
+                </span>
+
+                <div className="relative h-3 flex-1 rounded-full bg-surface-muted ring-1 ring-inset ring-line/70">
+                  {/* Already-processed recorded range [0, cursor_ms] */}
+                  {totalTimelineMs > 0 && cursorPct > 0 ? (
+                    <div
+                      className="absolute inset-y-0 left-0 rounded-l-full bg-zinc-400/35"
+                      style={{ width: `${cursorPct}%` }}
+                      title={`已推进至 ${formatDurationMs(cursorMs)}`}
                     />
-                  );
-                })}
+                  ) : null}
+
+                  {/* Active pending segment [cursor_ms, elapsed_ms] */}
+                  {totalTimelineMs > 0 && pendingWidthPct > 0 ? (
+                    <div
+                      data-testid="timeline-pending-segment"
+                      className={cn(
+                        "absolute inset-y-0 rounded-r-full transition-[left,width] duration-300",
+                        isRecording ? "bg-accent/75" : "bg-zinc-400/50"
+                      )}
+                      style={{
+                        left: `${cursorPct}%`,
+                        width: `${pendingWidthPct}%`,
+                      }}
+                      title={`当前待切区间 ${formatDurationMs(cursorMs)} → ${formatDurationMs(elapsedMs)}`}
+                    />
+                  ) : null}
+
+                  {/* Gap intervals */}
+                  {totalTimelineMs > 0
+                    ? gaps.map((gap, idx) => {
+                        const left = toPct(gap.start_ms);
+                        const width = Math.max(0.8, toPct(gap.end_ms) - left);
+                        return (
+                          <div
+                            key={`${gap.start_ms}-${gap.end_ms}-${idx}`}
+                            data-testid="timeline-gap"
+                            style={{ left: `${left}%`, width: `${Math.min(100 - left, width)}%` }}
+                            title={`断流空档 ${formatDurationMs(gap.start_ms)} → ${formatDurationMs(gap.end_ms)}（${Math.max(1, Math.round(gap.duration_ms / 1000))} 秒）`}
+                            className="absolute inset-y-0 bg-red-500/75"
+                          />
+                        );
+                      })
+                    : null}
+
+                  {/* Cut & skip marks */}
+                  {totalTimelineMs > 0
+                    ? marks.map((m) => {
+                        const leftPct = toPct(m.ts_ms);
+                        const isCut = m.kind === "cut";
+                        return (
+                          <span
+                            key={m.id}
+                            data-testid={`timeline-mark-${m.kind}`}
+                            style={{ left: `${leftPct}%` }}
+                            title={
+                              isCut
+                                ? `切点 ${formatDurationMs(m.ts_ms)}`
+                                : `跳过起点 ${formatDurationMs(m.ts_ms)}`
+                            }
+                            className="group/mark absolute top-1/2 z-10 -translate-x-1/2 -translate-y-1/2 cursor-default"
+                          >
+                            <span
+                              className={cn(
+                                "block h-3.5 w-1 rounded-full shadow-sm ring-1 ring-white",
+                                isCut ? "bg-emerald-600" : "bg-amber-500"
+                              )}
+                            />
+                          </span>
+                        );
+                      })
+                    : null}
+
+                  {/* Current cursor handle */}
+                  {totalTimelineMs > 0 ? (
+                    <span
+                      style={{ left: `${cursorPct}%` }}
+                      title={`当前待切起点 ${formatDurationMs(cursorMs)}`}
+                      className="pointer-events-none absolute top-1/2 z-20 h-4 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent ring-2 ring-white"
+                    />
+                  ) : null}
+                </div>
+
+                <span className="shrink-0 font-mono text-[11px] tabular-nums text-ink-secondary">
+                  {formatDurationMs(elapsedMs)}
+                </span>
               </div>
-              <span className="shrink-0 text-[11px] text-ink-muted">
-                {isConnected
-                  ? "单流中继预览稳定运行中 · 切点时间轴已就绪"
-                  : "M1 预览就绪，连接后进入原生画幅预览"}
-              </span>
+
+              {/* Timeline legend & shortcut hints */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-accent" />
+                    待切段
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-emerald-600" />
+                    切点 ({marks.filter((m) => m.kind === "cut").length})
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-amber-500" />
+                    跳过 ({marks.filter((m) => m.kind === "skip").length})
+                  </span>
+                  {gaps.length > 0 ? (
+                    <span className="inline-flex items-center gap-1 text-red-600">
+                      <span className="h-2 w-2 rounded-full bg-red-500" />
+                      断流 ({gaps.length})
+                    </span>
+                  ) : null}
+                </div>
+
+                <span>
+                  {isRecording
+                    ? "快捷键已启用：C / Space 立即切片 · R 重置起点（输入时自动屏蔽）"
+                    : isConnected
+                      ? "预览中点击「开始录制」无缝写入母带，画面 0 中断"
+                      : "连接直播间后进入原生画幅预览与实时切片"}
+                </span>
+              </div>
             </div>
           </div>
         </section>
 
-        {/* Right Drawer: Real-time Clips Panel */}
+        {/* Right Drawer: Real-time Clips Panel (340px ~ 372px) */}
         <aside
           data-testid="clip-drawer"
           className="flex w-[340px] shrink-0 flex-col overflow-hidden rounded-xl border border-line bg-surface-panel shadow-sm xl:w-[372px]"
@@ -572,20 +941,42 @@ export function StudioPage() {
             </div>
             <button
               type="button"
-              disabled
-              title="开录并产生场次目录后可在 Finder 中直接定位"
-              className="inline-flex h-7 cursor-not-allowed items-center gap-1 rounded-md border border-line bg-surface-elevated px-2 text-[11.5px] font-medium text-ink-muted opacity-60"
+              data-testid="btn-open-session-dir"
+              disabled={!sessionId || openDirMutation.isPending}
+              onClick={() => {
+                if (sessionId) openDirMutation.mutate(sessionId);
+              }}
+              title={
+                sessionId
+                  ? "在 macOS Finder 中打开本场录像与切片目录"
+                  : "开始录制生成场次目录后可一键在 Finder 中打开"
+              }
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-line bg-surface-elevated px-2 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <FolderOpen className="h-3.5 w-3.5" />
-              <span>打开目录</span>
+              {openDirMutation.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <FolderOpen className="h-3.5 w-3.5" />
+              )}
+              <span>打开本场文件夹</span>
             </button>
           </div>
 
           <div className="flex-1 overflow-y-auto p-3">
             {clips.length > 0 ? (
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 {clips.map((clip) => (
-                  <ClipCard key={clip.id} clip={clip} />
+                  <ClipCard
+                    key={clip.id}
+                    clip={clip}
+                    orientation={streamOrientation}
+                    resolution={streamResolution}
+                    onPlay={(c) => setPlayingClipId(c.id)}
+                    onRename={handleRenameClip}
+                    onRetry={handleRetryClip}
+                    onReveal={handleRevealClip}
+                    onDelete={handleDeleteClip}
+                  />
                 ))}
               </div>
             ) : (
@@ -593,17 +984,30 @@ export function StudioPage() {
                 <div className="mb-2.5 flex h-10 w-10 items-center justify-center rounded-xl bg-surface-muted text-ink-muted">
                   <Scissors className="h-5 w-5" />
                 </div>
-                <p className="text-[13px] font-medium text-ink">实时切片抽屉已就绪</p>
+                <p className="text-[13px] font-medium text-ink">
+                  {isRecording ? "录制中，随时点击「立即切片」" : "实时切片抽屉已就绪"}
+                </p>
                 <p className="mt-1.5 text-[12px] leading-relaxed text-ink-muted">
-                  {isConnected
-                    ? "当前处于原画实时监播态。后续开启录制并打点后，切片将以倒序卡片实时呈现在此处。"
-                    : "M1 预览就绪，连接直播间后即可体验最高分辨率探测与原生横竖屏自适应预览。"}
+                  {isRecording
+                    ? "按 C 或 Space 立即异步切出 [起点, 此刻] 的无损 MP4，支持边录边回放与原地重命名。"
+                    : isConnected
+                      ? "点击左下角「开始录制」开启流式母带写入，切片将以倒序卡片实时呈现在此处。"
+                      : "连接直播间并开启录制后，所有实时切片将在此处自动呈现。"}
                 </p>
               </div>
             )}
           </div>
         </aside>
       </div>
+
+      {/* Built-in Range video playback modal */}
+      <ClipPlayerModal
+        clip={playingClip}
+        orientation={streamOrientation}
+        resolution={streamResolution}
+        onClose={() => setPlayingClipId(null)}
+        onReveal={handleRevealClip}
+      />
     </div>
   );
 }

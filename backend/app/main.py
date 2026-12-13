@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager, suppress
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.routes_clips import router as clips_router
 from app.api.routes_rooms import router as rooms_router
 from app.api.routes_session import router as session_router
 from app.api.routes_settings import router as settings_router
@@ -79,7 +80,7 @@ def create_app(
             yield
         finally:
             with suppress(Exception, asyncio.CancelledError):
-                await asyncio.wait_for(runtime.shutdown(), timeout=4.0)
+                await asyncio.wait_for(runtime.shutdown(), timeout=12.0)
             with suppress(Exception, asyncio.CancelledError):
                 await asyncio.wait_for(db.close(), timeout=2.0)
 
@@ -105,6 +106,7 @@ def create_app(
 
     app.include_router(rooms_router)
     app.include_router(session_router)
+    app.include_router(clips_router)
     app.include_router(settings_router)
     app.include_router(ws_console_router)
     app.include_router(ws_stream_router)

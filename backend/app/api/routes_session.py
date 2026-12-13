@@ -1,21 +1,37 @@
-"""Live session connect/disconnect/snapshot and history endpoints (SPEC 5.1)."""
+"""Live session connect/disconnect/record/cut/snapshot and history endpoints (SPEC 5.1)."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request
+import asyncio
+import platform
+
+from fastapi import APIRouter, Body, HTTPException, Request
 
 from app.repositories import clips_repo, sessions_repo
 from app.schemas.models import (
     ClipModel,
     ConnectRequest,
     ConnectResponse,
+    OkResponse,
+    PurgeRawResponse,
     RawPartModel,
+    RecordStartResponse,
+    RecordStopRequest,
+    RecordStopResponse,
+    ResetCursorResponse,
     SessionDetailModel,
     SessionSnapshotModel,
     SessionSummaryModel,
 )
 from app.services.adapters.base import LiveEndedError, StreamDiscoveryError
-from app.services.recorder.runtime import RecordRuntime
+from app.services.recorder.runtime import (
+    ClipTooShortError,
+    InsufficientDiskSpaceError,
+    PathSecurityError,
+    RecorderStateError,
+    RecordRuntime,
+    ResourceNotFoundError,
+)
 
 router = APIRouter(prefix="/api", tags=["session"])
 
@@ -45,6 +61,52 @@ async def get_session_snapshot(request: Request) -> SessionSnapshotModel:
     return rt.snapshot()
 
 
+@router.post("/session/record/start", response_model=RecordStartResponse)
+async def start_recording(request: Request) -> RecordStartResponse:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        return await rt.start_record()
+    except RecorderStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except InsufficientDiskSpaceError as exc:
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.post("/session/record/stop", response_model=RecordStopResponse)
+async def stop_recording(
+    request: Request,
+    body: RecordStopRequest | None = Body(default=None),
+) -> RecordStopResponse:
+    rt: RecordRuntime = request.app.state.runtime
+    export_tail = body.export_tail if body is not None else None
+    try:
+        return await rt.stop_record(export_tail=export_tail)
+    except RecorderStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/session/cut", response_model=ClipModel)
+async def cut_clip(request: Request) -> ClipModel:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        return await rt.cut()
+    except ClipTooShortError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RecorderStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/session/reset-cursor", response_model=ResetCursorResponse)
+async def reset_cursor(request: Request) -> ResetCursorResponse:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        return await rt.reset_cursor()
+    except RecorderStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.get("/sessions", response_model=list[SessionSummaryModel])
 async def list_sessions(
     request: Request,
@@ -71,3 +133,43 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
         raw_parts=[RawPartModel.model_validate(p) for p in parts],
         clips=[ClipModel.model_validate(c) for c in clips],
     )
+
+
+@router.post("/sessions/{session_id}/open-dir", response_model=OkResponse)
+async def open_session_dir(session_id: str, request: Request) -> OkResponse:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        target_dir = await rt.resolve_session_directory(session_id)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    if platform.system() != "Darwin":
+        raise HTTPException(status_code=501, detail="当前系统不支持 Finder 打开目录")
+
+    proc = await asyncio.create_subprocess_exec(
+        "open",
+        str(target_dir),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+    if proc.returncode != 0:
+        err = stderr_bytes.decode("utf-8", errors="replace").strip()
+        raise HTTPException(status_code=500, detail=f"打开目录失败：{err or proc.returncode}")
+    return OkResponse(ok=True)
+
+
+@router.post("/sessions/{session_id}/purge-raw", response_model=PurgeRawResponse)
+async def purge_session_raw(session_id: str, request: Request) -> PurgeRawResponse:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        return await rt.purge_session_raw(session_id)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RecorderStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc

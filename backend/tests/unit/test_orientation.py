@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import stat
-import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -136,17 +137,23 @@ def test_parse_ffmpeg_version() -> None:
     assert parse_ffmpeg_version("ffmpeg version 5.1.4") == ("5.1.4", (5, 1), False)
 
 
-async def test_probe_stream_timeout_terminates_and_reaps_subprocess(tmp_path: Path) -> None:
-    pid_file = tmp_path / "probe.pid"
-    fake_probe = tmp_path / "fake_ffprobe.py"
-    fake_probe.write_text(
-        f"#!{sys.executable}\n"
-        "import os, time\n"
-        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
-        "time.sleep(30)\n",
-        encoding="utf-8",
-    )
+async def test_probe_stream_timeout_terminates_and_reaps_subprocess(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_probe = tmp_path / "fake_ffprobe.sh"
+    fake_probe.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
     fake_probe.chmod(fake_probe.stat().st_mode | stat.S_IEXEC)
+
+    spawned: list[asyncio.subprocess.Process] = []
+    real_exec = asyncio.create_subprocess_exec
+
+    async def _spy_exec(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        proc = await real_exec(*args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spy_exec)
 
     with pytest.raises(ProbeError, match="timed out"):
         await probe_stream(
@@ -155,7 +162,8 @@ async def test_probe_stream_timeout_terminates_and_reaps_subprocess(tmp_path: Pa
             ffprobe_path=fake_probe,
         )
 
-    assert pid_file.is_file()
-    pid = int(pid_file.read_text(encoding="utf-8").strip())
+    assert len(spawned) == 1
+    proc = spawned[0]
+    assert proc.returncode is not None
     with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+        os.kill(proc.pid, 0)

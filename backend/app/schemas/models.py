@@ -174,6 +174,37 @@ class SessionSnapshotModel(BaseModel):
     last_error: str | None = None
 
 
+class RecordStartResponse(BaseModel):
+    session_id: str
+    snapshot: SessionSnapshotModel
+
+
+class RecordStopResponse(BaseModel):
+    session_id: str
+    tail_clip: ClipModel | None = None
+    snapshot: SessionSnapshotModel
+
+
+class ResetCursorResponse(BaseModel):
+    mark: MarkModel
+    cursor_ms: int
+
+
+class ClipUpdateRequest(BaseModel):
+    title: str = Field(min_length=0, max_length=200)
+    rename_file: bool = False
+
+
+class PurgeRawResponse(BaseModel):
+    session_id: str
+    freed_bytes: int
+    removed_files: int
+
+
+class OkResponse(BaseModel):
+    ok: bool = True
+
+
 def _default_backoff() -> list[int | float]:
     return [1, 30]
 

@@ -1,0 +1,19 @@
+{
+  "version": "1.0.0",
+  "note": "Minimal Douyin live room selectors reused from live-auto for stream discovery and end-of-live detection.",
+  "selectors": {
+    "live_ended_marker": [
+      "[data-e2e='live-ended']",
+      "[class*='live-end']",
+      "[class*='anchor-leave']"
+    ],
+    "room_title": [
+      "h1[data-e2e='live-room-title']",
+      "[data-e2e='room-title']",
+      "[data-e2e*='room-title']",
+      "[data-e2e='live-room-nickname']",
+      "[class*='roomTitle']",
+      "h1[class*='title']"
+    ]
+  }
+}

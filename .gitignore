@@ -1,0 +1,59 @@
+# macOS
+.DS_Store
+._*
+
+# Editors
+.vscode/
+.idea/
+*.swp
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Node / frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+npm-debug.log*
+pnpm-debug.log*
+yarn-error.log*
+
+# Test artifacts
+playwright-report/
+test-results/
+
+# Local runtime data & recordings
+.live-stream-cut/
+.live-stream-cut-sim/
+recordings/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+profiles/
+logs/
+*.log
+
+# Media files
+*.flv
+*.mp4
+*.ts
+*.m4s
+*.m3u8

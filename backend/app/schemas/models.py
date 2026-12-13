@@ -1,0 +1,225 @@
+"""REST and WebSocket shared Pydantic v2 models (SPEC 5.1 & 5.2)."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+RunMode = Literal["real", "sim"]
+Orientation = Literal["portrait", "landscape"]
+ProtocolKind = Literal["flv", "hls"]
+SliceMode = Literal["copy", "smart_cut"]
+ConnectionState = Literal["idle", "connecting", "previewing", "reconnecting", "ended"]
+RecordState = Literal["stopped", "recording"]
+SessionStatus = Literal["recording", "stopped", "ended", "crash_recovered"]
+ClipStatus = Literal["queued", "exporting", "ready", "failed"]
+MarkKind = Literal["cut", "skip"]
+
+
+class StreamMetaModel(BaseModel):
+    """Public stream metadata sent over REST and /ws/console (excludes request headers)."""
+
+    stream_url: str
+    protocol: ProtocolKind
+    quality_label: str = ""
+    coded_width: int
+    coded_height: int
+    rotation: int = 0
+    display_width: int
+    display_height: int
+    orientation: Orientation
+    fps: float = 0.0
+    video_codec: str = ""
+    audio_codec: str = ""
+    bitrate_bps: int = 0
+
+
+class SavedRoomModel(BaseModel):
+    room_id: str
+    platform: str = "douyin"
+    room_ref: str
+    name: str = ""
+    archived: bool = False
+    last_used_at: str
+    created_at: str
+    updated_at: str
+
+
+class RoomUpdateRequest(BaseModel):
+    name: str = Field(min_length=0, max_length=120)
+
+
+class MarkModel(BaseModel):
+    id: str
+    kind: MarkKind
+    ts_ms: int
+    clip_id: str | None = None
+
+
+class GapModel(BaseModel):
+    start_ms: int
+    end_ms: int
+    duration_ms: int
+
+
+class RawPartModel(BaseModel):
+    id: str
+    session_id: str
+    part_index: int
+    file_name: str
+    logical_start_ms: int
+    logical_end_ms: int
+    duration_ms: int
+    gap_before_ms: int
+    size_bytes: int
+    keyframes_ms: list[int] = Field(default_factory=list)
+    created_at: str
+
+
+class ClipModel(BaseModel):
+    id: str
+    session_id: str
+    seq_no: int
+    title: str = ""
+    start_ms: int
+    end_ms: int
+    duration_ms: int
+    actual_start_ms: int | None = None
+    actual_end_ms: int | None = None
+    mode: SliceMode = "copy"
+    has_gap: bool = False
+    gap_ms: int = 0
+    file_name: str
+    thumb_name: str | None = None
+    size_bytes: int = 0
+    status: ClipStatus = "queued"
+    error: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class SessionSummaryModel(BaseModel):
+    id: str
+    platform: str = "douyin"
+    room_id: str
+    room_ref: str
+    room_title: str = ""
+    dir_rel_path: str
+    orientation: Orientation
+    width: int
+    height: int
+    coded_width: int
+    coded_height: int
+    rotation: int = 0
+    fps: float = 0.0
+    video_codec: str = ""
+    audio_codec: str = ""
+    quality_label: str = ""
+    status: SessionStatus
+    duration_ms: int = 0
+    raw_purged: bool = False
+    started_at: str
+    ended_at: str | None = None
+    created_at: str
+    updated_at: str
+    clip_count: int = 0
+    raw_size_bytes: int = 0
+    clips_size_bytes: int = 0
+
+
+class SessionDetailModel(SessionSummaryModel):
+    raw_parts: list[RawPartModel] = Field(default_factory=list)
+    clips: list[ClipModel] = Field(default_factory=list)
+
+
+class ConnectRequest(BaseModel):
+    room_ref: str = Field(min_length=1, max_length=1024)
+    room_name: str | None = Field(default=None, max_length=120)
+
+
+class ConnectResponse(BaseModel):
+    platform: str
+    room_id: str
+    room_ref: str
+    room_title: str
+    connection_state: ConnectionState
+    stream: StreamMetaModel
+    candidates_count: int = 1
+
+
+class RecordStopRequest(BaseModel):
+    export_tail: bool | None = None
+
+
+class SessionSnapshotModel(BaseModel):
+    mode: RunMode
+    connection_state: ConnectionState
+    record_state: RecordState
+    platform: str = "douyin"
+    room_id: str | None = None
+    room_ref: str | None = None
+    room_title: str = ""
+    stream: StreamMetaModel | None = None
+    session_id: str | None = None
+    elapsed_ms: int = 0
+    cursor_ms: int = 0
+    current_segment_ms: int = 0
+    bitrate_bps: int = 0
+    disk_free_gb: float = 0.0
+    disk_warning: bool = False
+    marks: list[MarkModel] = Field(default_factory=list)
+    gaps: list[GapModel] = Field(default_factory=list)
+    clips: list[ClipModel] = Field(default_factory=list)
+    last_error: str | None = None
+
+
+def _default_backoff() -> list[int | float]:
+    return [1, 30]
+
+
+class SettingsModel(BaseModel):
+    recordings_dir: str
+    slice_mode: SliceMode = "copy"
+    min_clip_sec: float = 1.0
+    auto_export_tail: bool = True
+    prebuffer_gop_sec: float = 3.0
+    disk_warn_gb: float = 5.0
+    disk_stop_gb: float = 1.0
+    reconnect_backoff_sec: list[int | float] = Field(default_factory=_default_backoff)
+
+
+class SettingsUpdateRequest(BaseModel):
+    recordings_dir: str | None = None
+    slice_mode: SliceMode | None = None
+    min_clip_sec: float | None = Field(default=None, ge=0.5, le=10.0)
+    auto_export_tail: bool | None = None
+    prebuffer_gop_sec: float | None = Field(default=None, ge=1.0, le=10.0)
+    disk_warn_gb: float | None = Field(default=None, ge=0.5)
+    disk_stop_gb: float | None = Field(default=None, ge=0.2)
+    reconnect_backoff_sec: list[int | float] | None = None
+
+
+class ToolCheckModel(BaseModel):
+    ok: bool
+    path: str | None = None
+    version: str | None = None
+    meets_minimum: bool = True
+    message: str = ""
+
+
+class SelfCheckResponse(BaseModel):
+    ok: bool
+    mode: RunMode
+    chrome: ToolCheckModel
+    ffmpeg: ToolCheckModel
+    ffprobe: ToolCheckModel
+    recordings_dir: str
+    disk_free_gb: float
+    disk_warn_gb: float
+    disk_ok: bool
+    proxy_env_detected: list[str] = Field(default_factory=list)
+
+
+class SimDropStreamRequest(BaseModel):
+    duration_sec: float = Field(default=5.0, ge=0.2, le=60.0)

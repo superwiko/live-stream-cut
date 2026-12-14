@@ -51,6 +51,11 @@ profiles/
 logs/
 *.log
 
+# Packaging artifacts
+packaging/build/
+packaging/LiveCut.icns
+*.dmg
+
 # Media files (keep TypeScript *.ts source files tracked!)
 *.flv
 *.mp4

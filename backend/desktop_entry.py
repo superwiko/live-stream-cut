@@ -1,0 +1,413 @@
+"""macOS desktop application launcher for LiveCut.app (PyInstaller entry point)."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import platform
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger("desktop_entry")
+
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _bundle_search_roots() -> list[Path]:
+    """Return candidate directories where PyInstaller places bundled resources."""
+    roots: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        roots.append(Path(str(meipass)).resolve())
+
+    if getattr(sys, "frozen", False):
+        exe_parent = Path(sys.executable).resolve().parent
+        roots.append(exe_parent)
+        roots.append((exe_parent.parent / "Resources").resolve())
+        roots.append((exe_parent.parent / "Frameworks").resolve())
+    else:
+        backend_dir = Path(__file__).resolve().parent
+        roots.append(backend_dir)
+        roots.append(backend_dir.parent)
+
+    unique: list[Path] = []
+    for root in roots:
+        if root not in unique:
+            unique.append(root)
+    return unique
+
+
+def configure_runtime_env() -> None:
+    """Auto-configure runtime environment variables for packaged and local execution.
+
+    Respects explicit caller overrides for ``LIVE_CUT_HOST``, ``LIVE_CUT_PORT``,
+    ``LIVE_CUT_DATA_DIR``, ``LIVE_CUT_NO_GUI``, ``LIVE_CUT_MODE``,
+    ``LIVE_CUT_FRONTEND_DIST``, and ``LIVE_CUT_BUNDLED_BIN_DIR``.
+    """
+    os.environ.setdefault("LIVE_CUT_MODE", "real")
+    os.environ.setdefault("LIVE_CUT_HOST", "127.0.0.1")
+    os.environ.setdefault("LIVE_CUT_PORT", "8790")
+
+    roots = _bundle_search_roots()
+
+    if not os.environ.get("LIVE_CUT_FRONTEND_DIST", "").strip():
+        for root in roots:
+            for rel in ("frontend_dist", "frontend/dist"):
+                candidate = root / rel
+                if (candidate / "index.html").is_file():
+                    os.environ["LIVE_CUT_FRONTEND_DIST"] = str(candidate.resolve())
+                    break
+            if os.environ.get("LIVE_CUT_FRONTEND_DIST"):
+                break
+
+    if not os.environ.get("LIVE_CUT_BUNDLED_BIN_DIR", "").strip():
+        for root in roots:
+            candidate = root / "bin"
+            if (candidate / "ffmpeg").is_file():
+                os.environ["LIVE_CUT_BUNDLED_BIN_DIR"] = str(candidate.resolve())
+                break
+
+
+def _probe_host(host: str) -> str:
+    cleaned = host.strip()
+    if cleaned in ("", "0.0.0.0", "::", "[::]"):
+        return "127.0.0.1"
+    return cleaned
+
+
+def check_health(base_url: str, *, timeout_sec: float = 0.8) -> bool:
+    """Return True if ``<base_url>/api/health`` responds HTTP 200 with ``status == 'ok'``."""
+    url = f"{base_url.rstrip('/')}/api/health"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with _LOCAL_OPENER.open(req, timeout=timeout_sec) as resp:
+            if resp.status != 200:
+                return False
+            body = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(body)
+            return isinstance(data, dict) and data.get("status") == "ok"
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return False
+
+
+def wait_for_health(
+    base_url: str,
+    *,
+    server_thread: threading.Thread,
+    timeout_sec: float = 30.0,
+    interval_sec: float = 0.2,
+) -> bool:
+    """Poll ``/api/health`` until healthy, server thread exits, or timeout expires."""
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if check_health(base_url, timeout_sec=0.8):
+            return True
+        if not server_thread.is_alive():
+            return False
+        time.sleep(interval_sec)
+    return check_health(base_url, timeout_sec=0.8)
+
+
+def detect_desktop_app_browser(*, system_name: str | None = None) -> Path | None:
+    """Locate local Google Chrome or Microsoft Edge for ``--app`` standalone window mode."""
+    sys_name = system_name or platform.system()
+    candidates: list[Path] = []
+
+    env_chrome = os.environ.get("LIVE_CUT_CHROME_PATH", "").strip()
+    if env_chrome:
+        candidates.append(Path(env_chrome).expanduser())
+
+    if sys_name == "Darwin":
+        candidates.extend(
+            [
+                Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+                Path.home() / "Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            ]
+        )
+    elif sys_name == "Windows":
+        for root in (
+            os.environ.get("PROGRAMFILES"),
+            os.environ.get("PROGRAMFILES(X86)"),
+            os.environ.get("LOCALAPPDATA"),
+        ):
+            if root:
+                candidates.append(Path(root) / "Google/Chrome/Application/chrome.exe")
+                candidates.append(Path(root) / "Microsoft/Edge/Application/msedge.exe")
+    else:
+        for name in (
+            "google-chrome",
+            "google-chrome-stable",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+        ):
+            found = shutil.which(name)
+            if found:
+                candidates.append(Path(found))
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def open_app_window(url: str, data_root: Path) -> bool:
+    """Open LiveCut UI in a standalone Chrome/Edge ``--app`` window, falling back to ``open``."""
+    browser = detect_desktop_app_browser()
+    if browser is not None:
+        profile_dir = (data_root / "profiles" / "ui-window").expanduser().resolve()
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            subprocess.Popen(
+                [
+                    str(browser),
+                    f"--app={url}",
+                    f"--user-data-dir={profile_dir}",
+                    "--new-window",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True
+        except OSError as exc:
+            log.warning("Failed to launch app window via %s: %s", browser, exc)
+
+    try:
+        if platform.system() == "Darwin":
+            subprocess.Popen(
+                ["open", url],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True
+        import webbrowser
+
+        return bool(webbrowser.open(url))
+    except OSError as exc:
+        log.warning("Failed to open default browser for %s: %s", url, exc)
+        return False
+
+
+def resolve_current_recordings_dir(base_url: str, data_root: Path) -> Path:
+    """Fetch active ``recordings_dir`` from local API settings, falling back to default path."""
+    from app.core.paths import recordings_dir as default_recordings_dir
+
+    fallback = default_recordings_dir(data_root)
+    url = f"{base_url.rstrip('/')}/api/settings"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with _LOCAL_OPENER.open(req, timeout=1.5) as resp:
+            if resp.status == 200:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(payload, dict):
+                    raw = str(payload.get("recordings_dir") or "").strip()
+                    if raw:
+                        return Path(raw).expanduser().resolve()
+                    default_raw = str(payload.get("default_recordings_dir") or "").strip()
+                    if default_raw:
+                        return Path(default_raw).expanduser().resolve()
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        pass
+    return fallback
+
+
+def open_directory_in_finder(target: Path) -> None:
+    """Create ``target`` if needed and reveal it in macOS Finder."""
+    resolved = target.expanduser().resolve()
+    resolved.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        subprocess.Popen(
+            ["open", str(resolved)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+def _setup_entry_logging(data_root: Path) -> None:
+    """Ensure launcher errors are captured in ``<data_root>/logs/desktop_entry.log``."""
+    from app.core.paths import logs_dir
+
+    l_dir = logs_dir(data_root)
+    l_dir.mkdir(parents=True, exist_ok=True)
+    log_file = l_dir / "desktop_entry.log"
+
+    root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            handlers=[logging.FileHandler(log_file, encoding="utf-8")],
+        )
+    else:
+        fh = logging.FileHandler(log_file, encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        log.addHandler(fh)
+
+
+def _stop_uvicorn(server: Any, thread: threading.Thread, *, timeout_sec: float = 15.0) -> None:
+    server.should_exit = True
+    thread.join(timeout=timeout_sec)
+
+
+def _run_headless(server: Any, thread: threading.Thread) -> int:
+    """Run without macOS menu bar or browser launch, exiting cleanly on SIGTERM/SIGINT."""
+    stop_event = threading.Event()
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        log.info("Received signal %d in headless mode; initiating graceful shutdown", signum)
+        stop_event.set()
+        server.should_exit = True
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    while thread.is_alive() and not stop_event.is_set():
+        stop_event.wait(timeout=0.25)
+
+    _stop_uvicorn(server, thread)
+    return 0
+
+
+def _run_menubar(
+    *,
+    server: Any,
+    thread: threading.Thread,
+    base_url: str,
+    data_root: Path,
+) -> int:
+    """Attach macOS menu bar icon via ``rumps`` and open the desktop UI window."""
+    import rumps  # type: ignore[import-untyped]
+
+    from app.core.paths import logs_dir
+
+    shutting_down = threading.Event()
+
+    def _graceful_quit(_sender: Any = None) -> None:
+        if shutting_down.is_set():
+            return
+        shutting_down.set()
+        log.info("Shutting down LiveCut desktop server...")
+        _stop_uvicorn(server, thread)
+        rumps.quit_application()
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        log.info("Received signal %d; shutting down LiveCut", signum)
+        server.should_exit = True
+        if not shutting_down.is_set():
+            shutting_down.set()
+            with contextlib.suppress(Exception):
+                rumps.quit_application()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    app = rumps.App("LiveCut", quit_button=None)
+
+    @rumps.clicked("打开 LiveCut 工作台")  # type: ignore[untyped-decorator]
+    def _open_workspace(_sender: Any) -> None:
+        open_app_window(base_url, data_root)
+
+    @rumps.clicked("打开录像目录")  # type: ignore[untyped-decorator]
+    def _open_recordings(_sender: Any) -> None:
+        open_directory_in_finder(resolve_current_recordings_dir(base_url, data_root))
+
+    @rumps.clicked("打开日志目录")  # type: ignore[untyped-decorator]
+    def _open_logs(_sender: Any) -> None:
+        open_directory_in_finder(logs_dir(data_root))
+
+    app.menu = [
+        "打开 LiveCut 工作台",
+        "打开录像目录",
+        "打开日志目录",
+        None,
+        rumps.MenuItem("退出 LiveCut", callback=_graceful_quit),
+    ]
+
+    open_app_window(base_url, data_root)
+    try:
+        app.run()
+    finally:
+        _stop_uvicorn(server, thread)
+    return 0
+
+
+def main() -> int:
+    configure_runtime_env()
+
+    import uvicorn
+
+    from app.config import load_config
+    from app.core.paths import ensure_data_dirs
+    from app.main import create_app
+
+    cfg = load_config()
+    ensure_data_dirs(cfg.data_root)
+    _setup_entry_logging(cfg.data_root)
+
+    no_gui = os.environ.get("LIVE_CUT_NO_GUI", "").strip().lower() in ("1", "true", "yes")
+    ui_host = _probe_host(cfg.host)
+    base_url = f"http://{ui_host}:{cfg.port}"
+
+    # Single-instance guard: reuse running LiveCut server if already listening on this port
+    if check_health(base_url, timeout_sec=0.8):
+        log.info("Existing LiveCut instance detected at %s", base_url)
+        if not no_gui:
+            open_app_window(base_url, cfg.data_root)
+        return 0
+
+    fastapi_app = create_app(config=cfg)
+    uv_config = uvicorn.Config(
+        fastapi_app,
+        host=cfg.host,
+        port=cfg.port,
+        log_level="info",
+        log_config=None,
+        timeout_graceful_shutdown=3,
+        access_log=False,
+    )
+    server = uvicorn.Server(uv_config)
+
+    server_exc: list[BaseException] = []
+
+    def _serve() -> None:
+        try:
+            server.run()
+        except BaseException as exc:  # noqa: BLE001
+            server_exc.append(exc)
+            log.exception("Uvicorn server terminated with error: %s", exc)
+
+    thread = threading.Thread(target=_serve, name="livecut-uvicorn", daemon=False)
+    thread.start()
+
+    if not wait_for_health(base_url, server_thread=thread, timeout_sec=30.0):
+        log.error("LiveCut backend failed to become healthy at %s", base_url)
+        _stop_uvicorn(server, thread, timeout_sec=5.0)
+        if server_exc:
+            raise server_exc[0]
+        return 1
+
+    log.info("LiveCut backend ready at %s (no_gui=%s)", base_url, no_gui)
+    if no_gui:
+        return _run_headless(server, thread)
+    return _run_menubar(server=server, thread=thread, base_url=base_url, data_root=cfg.data_root)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

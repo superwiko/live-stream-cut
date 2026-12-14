@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PYTHON="${ROOT_DIR}/backend/.venv/bin/python"
+PYINSTALLER="${ROOT_DIR}/backend/.venv/bin/pyinstaller"
+VERSION="${LIVE_CUT_VERSION:-1.0.0}"
+APP_NAME="LiveCut"
+APP_BUNDLE="${ROOT_DIR}/dist/${APP_NAME}.app"
+DMG_PATH="${ROOT_DIR}/dist/${APP_NAME}-v${VERSION}-arm64.dmg"
+BUILD_DIR="${ROOT_DIR}/packaging/build"
+FFMPEG_BUNDLE_DIR="${BUILD_DIR}/ffmpeg_bundle"
+PYI_WORK_DIR="${BUILD_DIR}/pyinstaller"
+STAGING_DIR="${BUILD_DIR}/dmg_staging"
+ICON_PATH="${ROOT_DIR}/packaging/${APP_NAME}.icns"
+
+if [[ ! -x "${PYTHON}" ]]; then
+  echo "ERROR: backend virtualenv python not found at ${PYTHON}" >&2
+  exit 1
+fi
+if [[ ! -x "${PYINSTALLER}" ]]; then
+  echo "ERROR: pyinstaller not found at ${PYINSTALLER} (install backend/requirements-packaging.txt)" >&2
+  exit 1
+fi
+
+echo "==> [1/7] Building frontend/dist"
+(cd "${ROOT_DIR}/frontend" && npm run build)
+
+echo "==> [2/7] Generating ${ICON_PATH}"
+"${PYTHON}" "${ROOT_DIR}/packaging/make_icon.py" --out "${ICON_PATH}"
+
+echo "==> [3/7] Bundling & relocating standalone Apple Silicon ffmpeg/ffprobe"
+"${PYTHON}" "${ROOT_DIR}/packaging/bundle_ffmpeg.py" --out "${FFMPEG_BUNDLE_DIR}"
+
+echo "==> [4/7] Building ${APP_BUNDLE} via PyInstaller"
+rm -rf "${APP_BUNDLE}" "${ROOT_DIR}/dist/${APP_NAME}" "${PYI_WORK_DIR}"
+"${PYINSTALLER}" \
+  --noconfirm \
+  --clean \
+  --distpath "${ROOT_DIR}/dist" \
+  --workpath "${PYI_WORK_DIR}" \
+  "${ROOT_DIR}/packaging/livecut.spec"
+
+if [[ ! -d "${APP_BUNDLE}" ]]; then
+  echo "ERROR: expected app bundle at ${APP_BUNDLE} was not created" >&2
+  exit 1
+fi
+
+# Ensure bundled helper binaries retain executable permissions
+for rel_bin in \
+  "Contents/Frameworks/bin/ffmpeg" \
+  "Contents/Frameworks/bin/ffprobe" \
+  "Contents/Frameworks/playwright/driver/node"; do
+  target="${APP_BUNDLE}/${rel_bin}"
+  if [[ -f "${target}" && ! -L "${target}" ]]; then
+    chmod 755 "${target}"
+  fi
+done
+
+echo "==> [5/7] Ad-hoc signing ${APP_BUNDLE}"
+# Sign standalone dylibs and helper executables first, then deep-sign the bundle
+for dylib in "${APP_BUNDLE}"/Contents/Frameworks/lib/*.dylib; do
+  if [[ -f "${dylib}" && ! -L "${dylib}" ]]; then
+    chmod 755 "${dylib}"
+    codesign --force --sign - "${dylib}"
+  fi
+done
+for helper in \
+  "${APP_BUNDLE}/Contents/Frameworks/bin/ffmpeg" \
+  "${APP_BUNDLE}/Contents/Frameworks/bin/ffprobe" \
+  "${APP_BUNDLE}/Contents/Frameworks/playwright/driver/node"; do
+  if [[ -f "${helper}" && ! -L "${helper}" ]]; then
+    codesign --force --sign - "${helper}"
+  fi
+done
+codesign --force --deep --sign - "${APP_BUNDLE}"
+
+# Post-sign sanity check: bundled ffmpeg/ffprobe have zero Homebrew / /usr/local deps and execute cleanly
+echo "==> Verifying bundled ffmpeg/ffprobe and playwright driver inside ${APP_NAME}.app"
+for tool in ffmpeg ffprobe; do
+  tool_path="${APP_BUNDLE}/Contents/Frameworks/bin/${tool}"
+  if [[ ! -x "${tool_path}" ]]; then
+    echo "ERROR: ${tool} missing or not executable at ${tool_path}" >&2
+    exit 1
+  fi
+  if otool -L "${tool_path}" | grep -E '/opt/homebrew|/usr/local' >/dev/null; then
+    echo "ERROR: ${tool_path} still references Homebrew or /usr/local!" >&2
+    otool -L "${tool_path}" >&2
+    exit 1
+  fi
+  env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "${tool_path}" -version >/dev/null
+done
+if [[ -x "${APP_BUNDLE}/Contents/Frameworks/playwright/driver/node" ]]; then
+  "${APP_BUNDLE}/Contents/Frameworks/playwright/driver/node" --version >/dev/null
+fi
+
+echo "==> [6/7] Preparing DMG staging directory"
+rm -rf "${STAGING_DIR}" "${DMG_PATH}"
+mkdir -p "${STAGING_DIR}"
+ditto "${APP_BUNDLE}" "${STAGING_DIR}/${APP_NAME}.app"
+ln -s /Applications "${STAGING_DIR}/Applications"
+
+cat > "${STAGING_DIR}/首次打开说明.txt" <<'EOF'
+LiveCut (Apple Silicon macOS) 首次打开说明
+========================================
+
+安装步骤：
+1. 将 LiveCut.app 拖拽到右侧 Applications（应用程序）文件夹中。
+2. 弹出镜像后，从「应用程序」中启动 LiveCut。
+
+首次打开提示“无法验证开发者”或“已损坏”的处理方式（未公证版本）：
+
+方式一（推荐，右键打开）：
+- 在 Finder 打开「应用程序」目录；
+- 按住 Control 键点击（或右键点击）LiveCut.app，选择「打开」；
+- 在弹出的确认对话框中再次点击「打开」，此后即可直接双击运行。
+
+方式二（终端移除隔离属性）：
+- 打开 macOS「终端」，执行以下命令：
+  xattr -cr /Applications/LiveCut.app
+- 执行完成后即可正常双击打开 LiveCut.app。
+
+运行说明：
+- 启动后会自动在本地 127.0.0.1:8790 提供服务并打开独立工作台窗口；
+- 可通过顶部菜单栏「LiveCut」图标快速重新打开工作台、录像目录、日志目录或优雅退出。
+EOF
+
+echo "==> [7/7] Creating ${DMG_PATH}"
+hdiutil create \
+  -volname "${APP_NAME}" \
+  -srcfolder "${STAGING_DIR}" \
+  -ov \
+  -format UDZO \
+  "${DMG_PATH}"
+
+echo "==> Done!"
+echo "    App: ${APP_BUNDLE}"
+echo "    DMG: ${DMG_PATH}"

@@ -1,5 +1,5 @@
 SHELL := /bin/zsh
-.PHONY: install install-asr dev dev-sim test
+.PHONY: install install-asr dev dev-sim test dmg
 
 VENV := backend/.venv
 PYTHON := $(VENV)/bin/python
@@ -49,3 +49,6 @@ test:
 	cd backend && ../${MYPY} --strict app/services app/core app/config.py app/db app/repositories
 	cd backend && ../${PYTEST}
 	cd frontend && npm run lint && npm run typecheck && npm run build
+
+dmg:
+	./scripts/build_dmg.sh

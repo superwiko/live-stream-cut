@@ -31,6 +31,46 @@ class DetectedBrowser:
     display_name: str
 
 
+def backend_root() -> Path:
+    """Return backend root directory (supports PyInstaller frozen ``sys._MEIPASS`` bundles)."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidate = Path(str(meipass)).resolve()
+            if candidate.is_dir():
+                return candidate
+        resources_root = (Path(sys.executable).resolve().parent.parent / "Resources").resolve()
+        if resources_root.is_dir():
+            return resources_root
+    return BACKEND_ROOT
+
+
+def resources_dir() -> Path:
+    """Return bundled static resources directory (supports PyInstaller frozen bundles)."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            meipass_res = (Path(str(meipass)) / "resources").resolve()
+            if meipass_res.is_dir():
+                return meipass_res
+        app_res = (
+            Path(sys.executable).resolve().parent.parent / "Resources" / "resources"
+        ).resolve()
+        if app_res.is_dir():
+            return app_res
+        return backend_root() / "resources"
+    return RESOURCES_DIR
+
+
+def default_selectors_resource() -> Path:
+    """Return path to ``douyin_selectors.default.json`` (supports PyInstaller frozen bundles)."""
+    if getattr(sys, "frozen", False):
+        candidate = resources_dir() / "douyin_selectors.default.json"
+        if candidate.is_file():
+            return candidate
+    return DEFAULT_SELECTORS_RESOURCE
+
+
 def bundled_bin_dir() -> Path | None:
     """Return bundled FFmpeg/ffprobe directory when packaged or overridden via env."""
     env_dir = os.environ.get("LIVE_CUT_BUNDLED_BIN_DIR", "").strip()
@@ -134,8 +174,9 @@ def ensure_data_dirs(root: Path | None = None) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
 
     target_selectors = selectors_path(base)
-    if not target_selectors.exists() and DEFAULT_SELECTORS_RESOURCE.exists():
-        shutil.copy2(DEFAULT_SELECTORS_RESOURCE, target_selectors)
+    source_selectors = default_selectors_resource()
+    if not target_selectors.exists() and source_selectors.exists():
+        shutil.copy2(source_selectors, target_selectors)
 
     return base
 

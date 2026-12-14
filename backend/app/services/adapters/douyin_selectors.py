@@ -15,7 +15,11 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, model_validator
 
-from app.core.paths import DEFAULT_SELECTORS_RESOURCE, ensure_data_dirs, selectors_path
+from app.core.paths import (
+    default_selectors_resource,
+    ensure_data_dirs,
+    selectors_path,
+)
 
 REQUIRED_SELECTOR_KEYS: tuple[str, ...] = (
     "room_title",
@@ -55,9 +59,10 @@ def ensure_selectors_file(data_root: Path | None = None) -> Path:
     """Ensure ``<data_root>/config/douyin_selectors.json`` exists."""
     base = ensure_data_dirs(data_root)
     target = selectors_path(base)
-    if not target.is_file() and DEFAULT_SELECTORS_RESOURCE.is_file():
+    source = default_selectors_resource()
+    if not target.is_file() and source.is_file():
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(DEFAULT_SELECTORS_RESOURCE, target)
+        shutil.copy2(source, target)
     return target
 
 

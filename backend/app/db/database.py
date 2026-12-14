@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -53,11 +54,32 @@ async def transaction(conn: aiosqlite.Connection) -> AsyncIterator[aiosqlite.Con
             await conn.commit()
 
 
+def migrations_dir() -> Path:
+    """Return SQL migrations directory (supports PyInstaller frozen ``sys._MEIPASS`` bundles)."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidate = (Path(str(meipass)) / "app" / "db" / "migrations").resolve()
+            if candidate.is_dir():
+                return candidate
+        resources_candidate = (
+            Path(sys.executable).resolve().parent.parent
+            / "Resources"
+            / "app"
+            / "db"
+            / "migrations"
+        ).resolve()
+        if resources_candidate.is_dir():
+            return resources_candidate
+    return MIGRATIONS_DIR
+
+
 def _discover_migrations() -> list[tuple[int, Path]]:
     found: list[tuple[int, Path]] = []
-    if not MIGRATIONS_DIR.exists():
+    target_dir = migrations_dir()
+    if not target_dir.exists():
         return found
-    for sql_file in sorted(MIGRATIONS_DIR.iterdir()):
+    for sql_file in sorted(target_dir.iterdir()):
         match = _MIGRATION_FILE_RE.match(sql_file.name)
         if match and sql_file.is_file():
             found.append((int(match.group(1)), sql_file))

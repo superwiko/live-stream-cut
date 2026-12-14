@@ -9,6 +9,8 @@ import {
   Pencil,
   Play,
   RotateCcw,
+  SlidersHorizontal,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -34,6 +36,7 @@ export interface ClipCardProps {
   onRetry: (clip: Clip) => Promise<void> | void;
   onReveal: (clip: Clip) => Promise<void> | void;
   onDelete: (clip: Clip) => Promise<void> | void;
+  onRecut?: (clip: Clip) => void;
 }
 
 export function ClipCard({
@@ -46,6 +49,7 @@ export function ClipCard({
   onRetry,
   onReveal,
   onDelete,
+  onRecut,
 }: ClipCardProps) {
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState(clip.title);
@@ -287,9 +291,16 @@ export function ClipCard({
                 {isPortrait ? "竖屏" : "横屏"} {resolution}
               </span>
             ) : null}
-            <span className="rounded bg-surface-elevated px-1.5 py-0.5 text-ink-secondary ring-1 ring-inset ring-line">
-              {clip.mode === "copy" ? "极速无损" : "帧级精准"}
-            </span>
+            {clip.mode === "smart_cut" ? (
+              <span className="inline-flex items-center gap-0.5 rounded bg-indigo-50 px-1.5 py-0.5 font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200">
+                <Sparkles className="h-2.5 w-2.5" />
+                <span>帧级精准</span>
+              </span>
+            ) : (
+              <span className="rounded bg-surface-elevated px-1.5 py-0.5 text-ink-secondary ring-1 ring-inset ring-line">
+                极速无损
+              </span>
+            )}
             {clip.has_gap ? (
               <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 font-medium text-amber-800">
                 <AlertTriangle className="h-3 w-3" />
@@ -369,23 +380,49 @@ export function ClipCard({
                     )}
                     <span>定位</span>
                   </button>
+                  {onRecut && !rawPurged ? (
+                    <button
+                      type="button"
+                      data-testid={`btn-recut-clip-${clip.seq_no}`}
+                      onClick={() => onRecut(clip)}
+                      title="微调起止时间并重新切片（支持帧级精准模式）"
+                      className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-surface-elevated px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
+                    >
+                      <SlidersHorizontal className="h-3 w-3" />
+                      <span>微调重切</span>
+                    </button>
+                  ) : null}
                 </>
               ) : isFailed ? (
-                <button
-                  type="button"
-                  data-testid={`btn-retry-clip-${clip.seq_no}`}
-                  disabled={busyAction === "retry" || rawPurged}
-                  title={rawPurged ? "本场母带已清理，无法重试导出" : "重新导出该切片"}
-                  onClick={() => void handleRetry()}
-                  className="inline-flex h-6 items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 text-[11px] font-medium text-amber-900 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {busyAction === "retry" ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  ) : (
-                    <RotateCcw className="h-3 w-3" />
-                  )}
-                  <span>重试导出</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    data-testid={`btn-retry-clip-${clip.seq_no}`}
+                    disabled={busyAction === "retry" || rawPurged}
+                    title={rawPurged ? "本场母带已清理，无法重试导出" : "重新导出该切片"}
+                    onClick={() => void handleRetry()}
+                    className="inline-flex h-6 items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 text-[11px] font-medium text-amber-900 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {busyAction === "retry" ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <RotateCcw className="h-3 w-3" />
+                    )}
+                    <span>重试导出</span>
+                  </button>
+                  {onRecut && !rawPurged ? (
+                    <button
+                      type="button"
+                      data-testid={`btn-recut-clip-${clip.seq_no}`}
+                      onClick={() => onRecut(clip)}
+                      title="微调起止时间并重新切片"
+                      className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-surface-elevated px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
+                    >
+                      <SlidersHorizontal className="h-3 w-3" />
+                      <span>微调重切</span>
+                    </button>
+                  ) : null}
+                </>
               ) : (
                 <span className="inline-flex items-center gap-1 text-[11px] text-ink-muted">
                   <Loader2 className="h-3 w-3 animate-spin text-sky-600" />

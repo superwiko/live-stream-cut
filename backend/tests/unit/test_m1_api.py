@@ -32,7 +32,7 @@ async def test_startup_migration_and_crash_recovery(tmp_path: Path) -> None:
     conn = await db.connect()
     was_empty, applied = await db.migrate()
     assert was_empty is True
-    assert applied == [1]
+    assert applied == [1, 2]
 
     # Seed a leftover recording session + raw file to simulate an unclean crash
     ses = await sessions_repo.create_session(

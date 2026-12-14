@@ -10,6 +10,7 @@ from app.schemas.models import (
     ClipModel,
     ConnectionState,
     MarkModel,
+    MasterExportStatus,
     RecordState,
     StreamMetaModel,
 )
@@ -50,6 +51,13 @@ class AlertEvent(BaseModel):
     kind: str
     message: str
     active: bool = True
+
+
+class SessionMasterUpdatedEvent(BaseModel):
+    session_id: str
+    master_export_status: MasterExportStatus
+    master_mp4_name: str | None = None
+    master_export_error: str | None = None
 
 
 def frame_data(model: BaseModel) -> dict[str, Any]:

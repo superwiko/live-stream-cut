@@ -11,8 +11,11 @@ import asyncio
 import contextlib
 import logging
 import os
+import platform
+import re
 import shutil
 from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +30,9 @@ from app.schemas.models import ClipModel, SliceMode
 log = logging.getLogger("clip_slicer")
 
 HEVC_CODECS = frozenset({"hevc", "h265", "hvc1", "hev1"})
+_ENCODER_LINE_RE = re.compile(r"^\s*[VAS\.][F\.][S\.][X\.][B\.][D\.]\s+([a-zA-Z0-9_]+)\s+")
+_AVAILABLE_ENCODERS_CACHE: dict[str, frozenset[str]] = {}
+DEFAULT_SMART_CUT_BITRATE_KBPS = 6000
 
 
 class SliceError(RuntimeError):
@@ -100,6 +106,7 @@ class SliceJob:
     output_mp4_path: Path
     video_codec: str
     mode: SliceMode = "copy"
+    bitrate_bps: int = 0
 
 
 ClipUpdatedCallback = Callable[[ClipModel], Awaitable[None]]
@@ -226,6 +233,138 @@ def build_single_copy_command(
     return cmd
 
 
+def clear_encoder_cache() -> None:
+    """Clear the cached ``ffmpeg -encoders`` probe results."""
+    _AVAILABLE_ENCODERS_CACHE.clear()
+
+
+async def detect_available_encoders(ffmpeg_bin: Path | str) -> frozenset[str]:
+    """Probe and cache available FFmpeg encoder names (e.g. ``hevc_videotoolbox``)."""
+    cache_key = str(ffmpeg_bin)
+    cached = _AVAILABLE_ENCODERS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    proc = await asyncio.create_subprocess_exec(
+        str(ffmpeg_bin),
+        "-hide_banner",
+        "-encoders",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=strip_proxy_env(),
+    )
+    try:
+        stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+    except TimeoutError:
+        await _reap_process(proc)
+        return frozenset()
+    except BaseException:
+        await _reap_process(proc)
+        raise
+
+    if proc.returncode != 0:
+        return frozenset()
+
+    found: set[str] = set()
+    for line in stdout_b.decode("utf-8", errors="replace").splitlines():
+        m = _ENCODER_LINE_RE.match(line)
+        if m:
+            found.add(m.group(1))
+    result = frozenset(found)
+    _AVAILABLE_ENCODERS_CACHE[cache_key] = result
+    return result
+
+
+def select_smart_cut_video_encoder(
+    video_codec: str,
+    available_encoders: AbstractSet[str] | None = None,
+    *,
+    prefer_hardware: bool = True,
+) -> str:
+    """Choose VideoToolbox hardware encoder on macOS with graceful libx265/libx264 fallback."""
+    hevc = is_hevc_codec(video_codec)
+    hw_enc = "hevc_videotoolbox" if hevc else "h264_videotoolbox"
+    sw_enc = "libx265" if hevc else "libx264"
+    is_darwin = platform.system() == "Darwin"
+
+    if available_encoders is None:
+        return hw_enc if (prefer_hardware and is_darwin) else sw_enc
+
+    if prefer_hardware and is_darwin and hw_enc in available_encoders:
+        return hw_enc
+    if sw_enc in available_encoders:
+        return sw_enc
+    if hw_enc in available_encoders:
+        return hw_enc
+    return sw_enc
+
+
+def _smart_cut_bitrate_arg(bitrate_bps: int) -> str:
+    if bitrate_bps > 0:
+        kbps = max(1500, min(30_000, int(round(bitrate_bps / 1000.0))))
+        return f"{kbps}k"
+    return f"{DEFAULT_SMART_CUT_BITRATE_KBPS}k"
+
+
+def build_single_smart_cut_command(
+    ffmpeg_bin: Path | str,
+    segment: PartSegment,
+    output_path: Path,
+    *,
+    video_codec: str,
+    video_encoder: str | None = None,
+    bitrate_bps: int = 0,
+    faststart: bool = True,
+) -> list[str]:
+    """Build frame-accurate ``smart_cut`` FFmpeg command for ``[part_ss_ms, part_to_ms]``."""
+    part_ss_sec = max(0.0, segment.part_ss_ms / 1000.0)
+    duration_sec = max(0.05, (segment.part_to_ms - segment.part_ss_ms) / 1000.0)
+    encoder = video_encoder or select_smart_cut_video_encoder(video_codec)
+    bitrate_str = _smart_cut_bitrate_arg(bitrate_bps)
+
+    cmd: list[str] = [
+        str(ffmpeg_bin),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-ss",
+        f"{part_ss_sec:.3f}",
+        "-i",
+        str(segment.file_path),
+        "-t",
+        f"{duration_sec:.3f}",
+        "-map",
+        "0:v?",
+        "-map",
+        "0:a?",
+        "-c:v",
+        encoder,
+        "-b:v",
+        bitrate_str,
+    ]
+    if encoder in ("libx264", "libx265"):
+        cmd.extend(["-preset", "fast"])
+    cmd.extend(["-pix_fmt", "yuv420p"])
+    if is_hevc_codec(video_codec):
+        cmd.extend(["-tag:v", "hvc1"])
+    cmd.extend(
+        [
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-avoid_negative_ts",
+            "make_zero",
+        ]
+    )
+    if faststart:
+        cmd.extend(["-movflags", "+faststart"])
+    cmd.extend(["-y", str(output_path)])
+    return cmd
+
+
 def build_concat_copy_command(
     ffmpeg_bin: Path | str,
     list_file: Path,
@@ -246,6 +385,39 @@ def build_concat_copy_command(
         "0",
         "-i",
         str(list_file),
+        "-map",
+        "0:v?",
+        "-map",
+        "0:a?",
+        "-c",
+        "copy",
+    ]
+    if is_hevc_codec(video_codec):
+        cmd.extend(["-tag:v", "hvc1"])
+    cmd.extend(["-movflags", "+faststart", "-y", str(output_path)])
+    return cmd
+
+
+def build_master_single_copy_command(
+    ffmpeg_bin: Path | str,
+    part_path: Path,
+    output_path: Path,
+    *,
+    video_codec: str,
+) -> list[str]:
+    """Build lossless single-part FLV -> MP4 remux command for full-session master export."""
+    cmd: list[str] = [
+        str(ffmpeg_bin),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-i",
+        str(part_path),
+        "-map",
+        "0:v?",
+        "-map",
+        "0:a?",
         "-c",
         "copy",
     ]
@@ -344,6 +516,70 @@ async def generate_thumbnail(
     return None
 
 
+async def _export_single_segment(
+    ffmpeg_bin: Path | str,
+    segment: PartSegment,
+    output_path: Path,
+    *,
+    video_codec: str,
+    mode: SliceMode,
+    bitrate_bps: int,
+    faststart: bool,
+    timeout_sec: float,
+    primary_encoder: str | None = None,
+    fallback_encoder: str | None = None,
+) -> None:
+    if mode == "copy":
+        cmd = build_single_copy_command(
+            ffmpeg_bin,
+            segment,
+            output_path,
+            video_codec=video_codec,
+            faststart=faststart,
+        )
+        rc, err = await _run_ffmpeg(cmd, timeout_sec=timeout_sec)
+        if rc != 0:
+            raise SliceError(f"FFmpeg 切片失败 (rc={rc}): {err or 'unknown error'}")
+        return
+
+    cmd = build_single_smart_cut_command(
+        ffmpeg_bin,
+        segment,
+        output_path,
+        video_codec=video_codec,
+        video_encoder=primary_encoder,
+        bitrate_bps=bitrate_bps,
+        faststart=faststart,
+    )
+    rc, err = await _run_ffmpeg(cmd, timeout_sec=timeout_sec)
+    if (
+        rc != 0
+        and fallback_encoder is not None
+        and fallback_encoder != primary_encoder
+    ):
+        log.warning(
+            "smart_cut hardware encoder %s failed (rc=%s: %s); falling back to %s",
+            primary_encoder,
+            rc,
+            err,
+            fallback_encoder,
+        )
+        with contextlib.suppress(OSError):
+            output_path.unlink()
+        fb_cmd = build_single_smart_cut_command(
+            ffmpeg_bin,
+            segment,
+            output_path,
+            video_codec=video_codec,
+            video_encoder=fallback_encoder,
+            bitrate_bps=bitrate_bps,
+            faststart=faststart,
+        )
+        rc, err = await _run_ffmpeg(fb_cmd, timeout_sec=timeout_sec)
+    if rc != 0:
+        raise SliceError(f"FFmpeg 精准切片失败 (rc={rc}): {err or 'unknown error'}")
+
+
 async def export_slice_files(
     *,
     start_ms: int,
@@ -351,11 +587,13 @@ async def export_slice_files(
     parts: Sequence[RawPartSliceInput],
     output_mp4_path: Path,
     video_codec: str,
+    mode: SliceMode = "copy",
+    bitrate_bps: int = 0,
     ffmpeg_path: Path | None = None,
     timeout_sec: float = 120.0,
     temp_tag: str = "slice",
 ) -> ExportResult:
-    """Execute lossless FFmpeg slicing (single-part or multi-part concat) + thumbnail generation."""
+    """Execute FFmpeg slicing (``copy`` or ``smart_cut``, single or multi-part) + thumbnail."""
     ffmpeg_bin = ffmpeg_path or detect_ffmpeg()
     if ffmpeg_bin is None:
         raise SliceError("未检测到 FFmpeg 可执行文件，无法执行切片")
@@ -365,6 +603,19 @@ async def export_slice_files(
         if not seg.file_path.is_file() or seg.file_path.stat().st_size == 0:
             raise SliceError(f"母带文件缺失或为空：{seg.file_path.name}")
 
+    primary_encoder: str | None = None
+    fallback_encoder: str | None = None
+    if mode == "smart_cut":
+        encoders = await detect_available_encoders(ffmpeg_bin)
+        primary_encoder = select_smart_cut_video_encoder(
+            video_codec, encoders, prefer_hardware=True
+        )
+        sw_enc = select_smart_cut_video_encoder(
+            video_codec, encoders, prefer_hardware=False
+        )
+        if primary_encoder != sw_enc:
+            fallback_encoder = sw_enc
+
     output_mp4_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_mp4_path = output_mp4_path.with_name(f"{output_mp4_path.stem}.tmp.mp4")
 
@@ -373,16 +624,18 @@ async def export_slice_files(
             tmp_mp4_path.unlink()
 
         if len(mapped.segments) == 1:
-            cmd = build_single_copy_command(
+            await _export_single_segment(
                 ffmpeg_bin,
                 mapped.segments[0],
                 tmp_mp4_path,
                 video_codec=video_codec,
+                mode=mode,
+                bitrate_bps=bitrate_bps,
                 faststart=True,
+                timeout_sec=timeout_sec,
+                primary_encoder=primary_encoder,
+                fallback_encoder=fallback_encoder,
             )
-            rc, err = await _run_ffmpeg(cmd, timeout_sec=timeout_sec)
-            if rc != 0:
-                raise SliceError(f"FFmpeg 切片失败 (rc={rc}): {err or 'unknown error'}")
         else:
             work_dir = output_mp4_path.parent / f".concat_{temp_tag}_{os.getpid()}"
             work_dir.mkdir(parents=True, exist_ok=True)
@@ -390,18 +643,20 @@ async def export_slice_files(
                 seg_files: list[Path] = []
                 for idx, seg in enumerate(mapped.segments):
                     seg_out = work_dir / f"seg_{idx:03d}.mp4"
-                    cmd = build_single_copy_command(
+                    await _export_single_segment(
                         ffmpeg_bin,
                         seg,
                         seg_out,
                         video_codec=video_codec,
+                        mode=mode,
+                        bitrate_bps=bitrate_bps,
                         faststart=False,
+                        timeout_sec=timeout_sec,
+                        primary_encoder=primary_encoder,
+                        fallback_encoder=fallback_encoder,
                     )
-                    rc, err = await _run_ffmpeg(cmd, timeout_sec=timeout_sec)
-                    if rc != 0 or not seg_out.is_file() or seg_out.stat().st_size == 0:
-                        raise SliceError(
-                            f"跨段切片第 {idx + 1} 段导出失败 (rc={rc}): {err or 'empty output'}"
-                        )
+                    if not seg_out.is_file() or seg_out.stat().st_size == 0:
+                        raise SliceError(f"跨段切片第 {idx + 1} 段输出为空")
                     seg_files.append(seg_out)
 
                 list_txt = work_dir / "list.txt"
@@ -438,15 +693,89 @@ async def export_slice_files(
         timeout_sec=min(20.0, timeout_sec),
     )
 
+    actual_start_ms = (
+        mapped.segments[0].logical_start_ms + mapped.segments[0].part_ss_ms
+        if mode == "smart_cut"
+        else mapped.actual_start_ms
+    )
+
     return ExportResult(
         mp4_path=output_mp4_path,
         thumb_path=thumb_created,
         size_bytes=size_bytes,
-        actual_start_ms=mapped.actual_start_ms,
+        actual_start_ms=actual_start_ms,
         actual_end_ms=mapped.actual_end_ms,
         has_gap=mapped.has_gap,
         gap_ms=mapped.gap_ms,
     )
+
+
+async def export_master_mp4(
+    *,
+    parts: Sequence[RawPartSliceInput],
+    output_mp4_path: Path,
+    video_codec: str,
+    ffmpeg_path: Path | None = None,
+    timeout_sec: float = 600.0,
+    temp_tag: str = "master",
+) -> int:
+    """Losslessly remux/concat all raw master ``part_*.flv`` files into a single MP4."""
+    ffmpeg_bin = ffmpeg_path or detect_ffmpeg()
+    if ffmpeg_bin is None:
+        raise SliceError("未检测到 FFmpeg 可执行文件，无法导出整场母带")
+
+    ordered = sorted(parts, key=lambda p: (p.part_index, p.logical_start_ms))
+    valid_parts = [p for p in ordered if p.file_path.is_file() and p.file_path.stat().st_size > 0]
+    if not valid_parts:
+        raise SliceError("未找到可用的母带分段文件，无法导出整场母带")
+
+    output_mp4_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_mp4_path = output_mp4_path.with_name(f".{output_mp4_path.stem}.tmp.mp4")
+
+    try:
+        with contextlib.suppress(OSError):
+            tmp_mp4_path.unlink()
+
+        if len(valid_parts) == 1:
+            cmd = build_master_single_copy_command(
+                ffmpeg_bin,
+                valid_parts[0].file_path,
+                tmp_mp4_path,
+                video_codec=video_codec,
+            )
+            rc, err = await _run_ffmpeg(cmd, timeout_sec=timeout_sec)
+            if rc != 0:
+                raise SliceError(f"母带封装 MP4 失败 (rc={rc}): {err or 'unknown error'}")
+        else:
+            work_dir = output_mp4_path.parent / f".master_concat_{temp_tag}_{os.getpid()}"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                list_txt = work_dir / "list.txt"
+                list_lines = [f"file '{_escape_concat_path(p.file_path)}'\n" for p in valid_parts]
+                list_txt.write_text("".join(list_lines), encoding="utf-8")
+
+                concat_cmd = build_concat_copy_command(
+                    ffmpeg_bin,
+                    list_txt,
+                    tmp_mp4_path,
+                    video_codec=video_codec,
+                )
+                rc, err = await _run_ffmpeg(concat_cmd, timeout_sec=timeout_sec)
+                if rc != 0:
+                    raise SliceError(f"多段母带拼接 MP4 失败 (rc={rc}): {err or 'unknown error'}")
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+        if not tmp_mp4_path.is_file() or tmp_mp4_path.stat().st_size == 0:
+            raise SliceError("导出的整场母带 MP4 文件为空")
+
+        os.replace(tmp_mp4_path, output_mp4_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_mp4_path.unlink()
+        raise
+
+    return output_mp4_path.stat().st_size
 
 
 class ClipSlicer:
@@ -512,6 +841,8 @@ class ClipSlicer:
                     parts=job.parts,
                     output_mp4_path=job.output_mp4_path,
                     video_codec=job.video_codec,
+                    mode=job.mode,
+                    bitrate_bps=job.bitrate_bps,
                     ffmpeg_path=self._ffmpeg_path,
                     timeout_sec=self._timeout_sec,
                     temp_tag=job.clip_id,

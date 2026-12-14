@@ -24,8 +24,12 @@ from app.services.media.slicer import (
     RawPartSliceInput,
     SliceJob,
     SliceMappingError,
+    build_single_smart_cut_command,
+    detect_available_encoders,
+    export_master_mp4,
     export_slice_files,
     map_interval_to_parts,
+    select_smart_cut_video_encoder,
     snap_to_keyframe,
 )
 
@@ -586,3 +590,171 @@ async def test_real_ffmpeg_slice_cross_gap_concat(tmp_path: Path) -> None:
     assert float(probe["format"]["duration"]) >= 3.5
     atoms = _mp4_top_level_atoms(out_mp4)
     assert atoms.index("moov") < atoms.index("mdat")
+
+
+async def test_real_ffmpeg_smart_cut_h264_and_hevc_precise_duration(tmp_path: Path) -> None:
+    ffmpeg_bin = detect_ffmpeg()
+    assert ffmpeg_bin is not None
+    encoders = await detect_available_encoders(ffmpeg_bin)
+    assert len(encoders) > 0
+    # Cached second call returns identical frozenset object
+    assert (await detect_available_encoders(ffmpeg_bin)) is encoders
+
+    # Verify encoder selection fallback logic when hardware encoders are absent
+    assert select_smart_cut_video_encoder("hevc", frozenset({"libx265"})) == "libx265"
+    assert select_smart_cut_video_encoder("h264", frozenset({"libx264"})) == "libx264"
+
+    # 1. H.264 smart_cut with non-keyframe start/end [1350ms, 3850ms] -> exact ~2.5s
+    h264_flv = tmp_path / "raw" / "h264.flv"
+    h264_flv.parent.mkdir(parents=True, exist_ok=True)
+    await _generate_test_flv(
+        h264_flv, width=360, height=640, fps=30, duration_sec=5.0, video_codec="h264"
+    )
+    out_h264 = tmp_path / "clips" / "smart_h264.mp4"
+    res_h264 = await export_slice_files(
+        start_ms=1350,
+        end_ms=3850,
+        parts=(
+            RawPartSliceInput(
+                part_index=1,
+                file_path=h264_flv,
+                logical_start_ms=0,
+                logical_end_ms=5000,
+                keyframes_ms=(0, 1000, 2000, 3000, 4000),
+            ),
+        ),
+        output_mp4_path=out_h264,
+        video_codec="h264",
+        mode="smart_cut",
+        bitrate_bps=1_800_000,
+        temp_tag="smart_h264",
+    )
+    assert res_h264.actual_start_ms == 1350
+    assert res_h264.actual_end_ms == 3850
+    assert res_h264.mp4_path.is_file() and res_h264.size_bytes > 0
+    assert res_h264.thumb_path is not None and res_h264.thumb_path.read_bytes()[:2] == b"\xff\xd8"
+
+    probe_h264 = await _ffprobe_raw(out_h264)
+    v_h264 = [s for s in probe_h264["streams"] if s.get("codec_type") == "video"][0]
+    assert v_h264["codec_name"] == "h264"
+    assert (int(v_h264["width"]), int(v_h264["height"])) == (360, 640)
+    dur_h264 = float(probe_h264["format"]["duration"])
+    assert 2.25 <= dur_h264 <= 2.75, f"Expected ~2.5s smart_cut duration, got {dur_h264}s"
+    atoms_h264 = _mp4_top_level_atoms(out_h264)
+    assert atoms_h264.index("moov") < atoms_h264.index("mdat")
+
+    # 2. HEVC smart_cut -> verifies hvc1 tag, faststart, and precise duration
+    hevc_flv = tmp_path / "raw" / "hevc.flv"
+    await _generate_test_flv(
+        hevc_flv, width=640, height=360, fps=30, duration_sec=5.0, video_codec="hevc"
+    )
+    out_hevc = tmp_path / "clips" / "smart_hevc.mp4"
+    res_hevc = await export_slice_files(
+        start_ms=1400,
+        end_ms=3400,
+        parts=(
+            RawPartSliceInput(
+                part_index=1,
+                file_path=hevc_flv,
+                logical_start_ms=0,
+                logical_end_ms=5000,
+                keyframes_ms=(0, 1000, 2000, 3000, 4000),
+            ),
+        ),
+        output_mp4_path=out_hevc,
+        video_codec="hevc",
+        mode="smart_cut",
+        temp_tag="smart_hevc",
+    )
+    assert res_hevc.actual_start_ms == 1400
+    assert res_hevc.actual_end_ms == 3400
+    probe_hevc = await _ffprobe_raw(out_hevc)
+    v_hevc = [s for s in probe_hevc["streams"] if s.get("codec_type") == "video"][0]
+    assert v_hevc["codec_name"] == "hevc"
+    assert v_hevc.get("codec_tag_string") == "hvc1"
+    dur_hevc = float(probe_hevc["format"]["duration"])
+    assert 1.75 <= dur_hevc <= 2.25, f"Expected ~2.0s HEVC smart_cut duration, got {dur_hevc}s"
+    atoms_hevc = _mp4_top_level_atoms(out_hevc)
+    assert atoms_hevc.index("moov") < atoms_hevc.index("mdat")
+
+    # Verify command builder explicitly passes -tag:v hvc1 for HEVC
+    mapped = map_interval_to_parts(
+        1400,
+        3400,
+        (
+            RawPartSliceInput(
+                part_index=1,
+                file_path=hevc_flv,
+                logical_start_ms=0,
+                logical_end_ms=5000,
+                keyframes_ms=(0, 1000, 2000, 3000, 4000),
+            ),
+        ),
+    )
+    cmd = build_single_smart_cut_command(
+        ffmpeg_bin, mapped.segments[0], out_hevc, video_codec="hevc"
+    )
+    assert "-tag:v" in cmd and "hvc1" in cmd
+    assert "+faststart" in cmd
+
+
+async def test_real_ffmpeg_export_master_mp4_single_and_multi_part(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Single-part HEVC master export
+    hevc_part = raw_dir / "part_hevc.flv"
+    await _generate_test_flv(
+        hevc_part, width=640, height=360, fps=30, duration_sec=3.0, video_codec="hevc"
+    )
+    master_hevc = tmp_path / "master_hevc.mp4"
+    size_hevc = await export_master_mp4(
+        parts=(
+            RawPartSliceInput(
+                part_index=1,
+                file_path=hevc_part,
+                logical_start_ms=0,
+                logical_end_ms=3000,
+            ),
+        ),
+        output_mp4_path=master_hevc,
+        video_codec="hevc",
+        temp_tag="single_hevc",
+    )
+    assert size_hevc == master_hevc.stat().st_size > 0
+    probe_single = await _ffprobe_raw(master_hevc)
+    v_single = [s for s in probe_single["streams"] if s.get("codec_type") == "video"][0]
+    assert v_single["codec_name"] == "hevc"
+    assert v_single.get("codec_tag_string") == "hvc1"
+    assert float(probe_single["format"]["duration"]) >= 2.5
+    atoms_single = _mp4_top_level_atoms(master_hevc)
+    assert atoms_single.index("moov") < atoms_single.index("mdat")
+
+    # 2. Multi-part H.264 concat master export
+    p1 = raw_dir / "part_001.flv"
+    p2 = raw_dir / "part_002.flv"
+    await _generate_test_flv(
+        p1, width=320, height=240, fps=30, duration_sec=2.5, video_codec="h264"
+    )
+    await _generate_test_flv(
+        p2, width=320, height=240, fps=30, duration_sec=2.5, video_codec="h264"
+    )
+
+    master_multi = tmp_path / "master_multi.mp4"
+    size_multi = await export_master_mp4(
+        parts=(
+            RawPartSliceInput(part_index=1, file_path=p1, logical_start_ms=0, logical_end_ms=2500),
+            RawPartSliceInput(
+                part_index=2, file_path=p2, logical_start_ms=5000, logical_end_ms=7500
+            ),
+        ),
+        output_mp4_path=master_multi,
+        video_codec="h264",
+        temp_tag="multi_h264",
+    )
+    assert size_multi == master_multi.stat().st_size > 0
+    assert list(tmp_path.glob(".master_concat_*")) == []
+    probe_multi = await _ffprobe_raw(master_multi)
+    assert float(probe_multi["format"]["duration"]) >= 4.5
+    atoms_multi = _mp4_top_level_atoms(master_multi)
+    assert atoms_multi.index("moov") < atoms_multi.index("mdat")

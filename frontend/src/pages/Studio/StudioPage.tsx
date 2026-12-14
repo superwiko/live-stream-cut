@@ -31,7 +31,7 @@ import {
 } from "@/lib/format";
 import { useRecorderStore } from "@/store/useRecorderStore";
 import { toast } from "@/store/useToastStore";
-import type { Clip } from "@/types/api";
+import type { Clip, SavedRoom } from "@/types/api";
 
 function isEditableElement(node: EventTarget | null): boolean {
   if (!(node instanceof HTMLElement)) return false;
@@ -319,6 +319,13 @@ export function StudioPage() {
     }
   };
 
+  const handleQuickSavedRoomConnect = (room: SavedRoom) => {
+    if (connectMutation.isPending || isConnecting) return;
+    setRoomInput(room.room_ref);
+    setSelectedRoomId(room.room_id);
+    connectMutation.mutate(room.room_ref);
+  };
+
   const handleToggleRecord = () => {
     if (startRecordMutation.isPending || stopRecordMutation.isPending) return;
     if (isRecording) {
@@ -330,10 +337,10 @@ export function StudioPage() {
 
   const handleRenameClip = async (clip: Clip, title: string) => {
     try {
-      const updated = await api.clips.update(clip.id, { title });
+      const updated = await api.clips.update(clip.id, { title, rename_file: true });
       upsertClipLocal(updated);
       void queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] });
-      toast.success("已更新切片标题");
+      toast.success("已更新切片标题并同步重命名文件");
     } catch (err) {
       toast.error(err instanceof ApiError ? err.detail : "更新切片标题失败");
       throw err;
@@ -388,17 +395,19 @@ export function StudioPage() {
 
   const streamResolution = stream ? `${stream.display_width}×${stream.display_height}` : undefined;
   const streamOrientation = stream?.orientation ?? "landscape";
+  const quickRooms = (roomsQuery.data ?? []).slice(0, 6);
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface-app">
       {/* Top Connection & Status Bar */}
       <header className="shrink-0 border-b border-line bg-surface-panel px-4 py-2.5">
         {!isConnected ? (
-          <form
-            onSubmit={handleConnectSubmit}
-            className="flex flex-wrap items-center gap-2"
-            data-testid="connect-bar"
-          >
+          <div className="space-y-2">
+            <form
+              onSubmit={handleConnectSubmit}
+              className="flex flex-wrap items-center gap-2"
+              data-testid="connect-bar"
+            >
             {/* Saved rooms quick-select */}
             <div className="relative shrink-0">
               <select
@@ -501,7 +510,32 @@ export function StudioPage() {
                 <span>可用 {diskFreeGb.toFixed(1)} GB</span>
               </div>
             ) : null}
-          </form>
+            </form>
+
+            {/* Quick one-click saved rooms pills */}
+            {!isConnecting && quickRooms.length > 0 ? (
+              <div
+                data-testid="quick-rooms-bar"
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                <span className="text-[11.5px] font-medium text-ink-muted">常用一键直连：</span>
+                {quickRooms.map((room) => (
+                  <button
+                    key={room.room_id}
+                    type="button"
+                    data-testid={`btn-quick-room-${room.room_id}`}
+                    disabled={busyConnecting}
+                    onClick={() => handleQuickSavedRoomConnect(room)}
+                    title={`一键直连 ${room.name || room.room_id}（${room.room_ref}）`}
+                    className="inline-flex h-6 max-w-[180px] items-center gap-1 rounded-full border border-line bg-surface-elevated px-2.5 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-zinc-400 hover:bg-white hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <PlugZap className="h-3 w-3 shrink-0 text-ink-muted" />
+                    <span className="truncate">{room.name || room.room_id}</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
         ) : (
           <div
             className="flex flex-wrap items-center justify-between gap-2.5"

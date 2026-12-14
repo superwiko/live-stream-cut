@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -22,7 +25,42 @@ DEFAULT_PARAMS: dict[str, Any] = {
     "disk_warn_gb": 5.0,
     "disk_stop_gb": 1.0,
     "reconnect_backoff_sec": [1, 30],
+    "raw_retention_days": 0,
 }
+
+
+def validate_writable_directory(raw_path: str) -> str:
+    """Ensure ``raw_path`` can be created as a directory and is writable; return resolved path."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return ""
+    try:
+        target = Path(cleaned).expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"录像目录路径无效：{exc}") from exc
+
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"录像目录路径不是文件夹：{target}")
+
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"无法创建录像目录 {target}：{exc}") from exc
+
+    # Verify actual write permission by creating and removing a tiny probe file.
+    probe_path: Path | None = None
+    try:
+        fd, probe_name = tempfile.mkstemp(prefix=".lsc_write_check_", dir=str(target))
+        probe_path = Path(probe_name)
+        os.close(fd)
+    except OSError as exc:
+        raise ValueError(f"录像目录无写入权限 {target}：{exc}") from exc
+    finally:
+        if probe_path is not None:
+            with contextlib.suppress(OSError):
+                probe_path.unlink()
+
+    return str(target)
 
 
 def resolve_recordings_dir(params: Mapping[str, Any], data_root: Path | None = None) -> Path:
@@ -39,7 +77,7 @@ def _validate_param(key: str, value: Any) -> Any:
             return ""
         if not isinstance(value, str):
             raise ValueError("recordings_dir must be a string path")
-        return value.strip()
+        return validate_writable_directory(value)
     if key == "slice_mode":
         if value not in ("copy", "smart_cut"):
             raise ValueError("slice_mode must be 'copy' or 'smart_cut'")
@@ -80,6 +118,12 @@ def _validate_param(key: str, value: Any) -> Any:
         if lo <= 0 or hi < lo:
             raise ValueError("reconnect_backoff_sec requires 0 < min <= max")
         return [int(lo) if lo.is_integer() else lo, int(hi) if hi.is_integer() else hi]
+    if key == "raw_retention_days":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("raw_retention_days must be an integer")
+        if not (0 <= value <= 3650):
+            raise ValueError("raw_retention_days must be between 0 and 3650")
+        return int(value)
     raise ValueError(f"Unknown parameter key: {key!r}")
 
 

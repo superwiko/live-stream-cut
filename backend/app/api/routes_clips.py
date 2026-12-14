@@ -8,8 +8,9 @@ import platform
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
-from app.schemas.models import ClipModel, ClipUpdateRequest, OkResponse
+from app.schemas.models import ClipModel, ClipRecutRequest, ClipUpdateRequest, OkResponse
 from app.services.recorder.runtime import (
+    ClipTooShortError,
     PathSecurityError,
     RecorderStateError,
     RecordRuntime,
@@ -39,6 +40,27 @@ async def retry_clip(clip_id: str, request: Request) -> ClipModel:
     rt: RecordRuntime = request.app.state.runtime
     try:
         return await rt.retry_clip(clip_id)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RecorderStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.post("/{clip_id}/recut", response_model=ClipModel)
+async def recut_clip(clip_id: str, body: ClipRecutRequest, request: Request) -> ClipModel:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        return await rt.recut_clip(
+            clip_id,
+            start_ms=body.start_ms,
+            end_ms=body.end_ms,
+            mode=body.mode,
+            create_new=body.create_new,
+        )
+    except ClipTooShortError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ResourceNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except RecorderStateError as exc:

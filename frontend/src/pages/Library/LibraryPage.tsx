@@ -5,14 +5,18 @@ import {
   AlertTriangle,
   Check,
   Clock,
+  Download,
   Film,
   FolderKanban,
   FolderOpen,
+  FolderSearch,
   HardDrive,
   Layers,
   Loader2,
   Monitor,
+  Play,
   RefreshCw,
+  RotateCcw,
   Search,
   Smartphone,
   Trash2,
@@ -20,6 +24,7 @@ import {
 } from "lucide-react";
 
 import { ClipCard } from "@/components/clips/ClipCard";
+import { RecutModal } from "@/components/clips/RecutModal";
 import { ClipPlayerModal } from "@/components/video/ClipPlayerModal";
 import { api, ApiError } from "@/lib/api";
 import {
@@ -47,7 +52,10 @@ export function LibraryPage() {
   const [orientationFilter, setOrientationFilter] = useState<"all" | Orientation>("all");
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [playingClipId, setPlayingClipId] = useState<string | null>(null);
+  const [playingMaster, setPlayingMaster] = useState(false);
+  const [recuttingClipId, setRecuttingClipId] = useState<string | null>(null);
   const [confirmPurge, setConfirmPurge] = useState(false);
+  const [confirmDeleteSession, setConfirmDeleteSession] = useState(false);
 
   const sessionsQuery = useQuery({
     queryKey: ["sessions"],
@@ -83,7 +91,10 @@ export function LibraryPage() {
 
   useEffect(() => {
     setConfirmPurge(false);
+    setConfirmDeleteSession(false);
     setPlayingClipId(null);
+    setPlayingMaster(false);
+    setRecuttingClipId(null);
   }, [selectedSessionId]);
 
   const detailQuery = useQuery({
@@ -91,15 +102,19 @@ export function LibraryPage() {
     queryFn: () => api.sessions.detail(selectedSessionId!),
     enabled: Boolean(selectedSessionId),
     refetchInterval: (query) => {
-      const clips = query.state.data?.clips ?? [];
-      const hasPending = clips.some((c) => c.status === "queued" || c.status === "exporting");
-      return hasPending ? 1500 : false;
+      const data = query.state.data;
+      const clips = data?.clips ?? [];
+      const hasPendingClips = clips.some((c) => c.status === "queued" || c.status === "exporting");
+      const masterExporting = data?.master_export_status === "exporting";
+      return hasPendingClips || masterExporting ? 1500 : false;
     },
   });
 
   const detail = detailQuery.data;
   const playingClip =
     playingClipId && detail ? detail.clips.find((c) => c.id === playingClipId) ?? null : null;
+  const recuttingClip =
+    recuttingClipId && detail ? detail.clips.find((c) => c.id === recuttingClipId) ?? null : null;
 
   const openDirMutation = useMutation({
     mutationFn: (sessionId: string) => api.sessions.openDir(sessionId),
@@ -128,6 +143,52 @@ export function LibraryPage() {
     },
   });
 
+  const exportMasterMutation = useMutation({
+    mutationFn: (sessionId: string) => api.sessions.exportMaster(sessionId),
+    onSuccess: async (updated) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["sessions"] }),
+        queryClient.invalidateQueries({ queryKey: ["session-detail", updated.id] }),
+      ]);
+      if (updated.master_export_status === "exporting") {
+        toast.info("已启动整场母带 MP4 导出，后台合成中…");
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "启动母带 MP4 导出失败");
+    },
+  });
+
+  const revealMasterMutation = useMutation({
+    mutationFn: (sessionId: string) => api.sessions.revealMaster(sessionId),
+    onSuccess: () => {
+      toast.success("已在 Finder 中定位整场母带 MP4");
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "Finder 定位母带失败");
+    },
+  });
+
+  const deleteSessionMutation = useMutation({
+    mutationFn: (sessionId: string) => api.sessions.delete(sessionId),
+    onSuccess: async (_res, deletedSessionId) => {
+      setConfirmDeleteSession(false);
+      setPlayingClipId(null);
+      setPlayingMaster(false);
+      setRecuttingClipId(null);
+      if (selectedSessionId === deletedSessionId) {
+        const remaining = filteredSessions.filter((s) => s.id !== deletedSessionId);
+        setSelectedSessionId(remaining[0]?.id ?? null);
+      }
+      queryClient.removeQueries({ queryKey: ["session-detail", deletedSessionId] });
+      await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      toast.success("已彻底删除该录制场次及其全部文件");
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "删除整场失败");
+    },
+  });
+
   const syncStoreClip = (clip: Clip) => {
     const store = useRecorderStore.getState();
     if (store.session_id === clip.session_id) {
@@ -137,17 +198,25 @@ export function LibraryPage() {
 
   const handleRenameClip = async (clip: Clip, title: string) => {
     try {
-      const updated = await api.clips.update(clip.id, { title });
+      const updated = await api.clips.update(clip.id, { title, rename_file: true });
       syncStoreClip(updated);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] }),
         queryClient.invalidateQueries({ queryKey: ["sessions"] }),
       ]);
-      toast.success("已更新切片标题");
+      toast.success("已更新切片标题并同步重命名文件");
     } catch (err) {
       toast.error(err instanceof ApiError ? err.detail : "更新切片标题失败");
       throw err;
     }
+  };
+
+  const handleRecutSuccess = async (clip: Clip) => {
+    syncStoreClip(clip);
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] }),
+      queryClient.invalidateQueries({ queryKey: ["sessions"] }),
+    ]);
   };
 
   const handleRetryClip = async (clip: Clip) => {
@@ -190,8 +259,24 @@ export function LibraryPage() {
     }
   };
 
-  const canPurgeRaw = Boolean(detail && !detail.raw_purged && detail.status !== "recording");
+  const isMasterExporting = detail?.master_export_status === "exporting";
+  const isMasterReady = Boolean(
+    detail && detail.master_export_status === "ready" && detail.master_mp4_name
+  );
+  const canPurgeRaw = Boolean(
+    detail && !detail.raw_purged && detail.status !== "recording" && !isMasterExporting
+  );
+  const canDeleteSession = Boolean(
+    detail && detail.status !== "recording" && !isMasterExporting
+  );
+  const canExportMaster = Boolean(
+    detail && !detail.raw_purged && detail.status !== "recording" && !isMasterExporting
+  );
   const detailResolution = detail ? `${detail.width}×${detail.height}` : undefined;
+  const fullSessionDirPath =
+    detail && detail.base_dir
+      ? `${detail.base_dir.replace(/\/+$/, "")}/${detail.dir_rel_path}`
+      : detail?.dir_rel_path ?? "";
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface-app">
@@ -341,6 +426,27 @@ export function LibraryPage() {
                       <span>{formatDurationMs(session.duration_ms)}</span>
                       <span>·</span>
                       <span>{session.clip_count} 切片</span>
+                      {session.master_export_status === "exporting" ? (
+                        <span
+                          className={cn(
+                            "rounded px-1.5 py-0.5 font-sans text-[10px] font-medium",
+                            selected ? "bg-sky-400/20 text-sky-200" : "bg-sky-100 text-sky-800"
+                          )}
+                        >
+                          母带导出中
+                        </span>
+                      ) : session.master_export_status === "ready" && session.master_mp4_name ? (
+                        <span
+                          className={cn(
+                            "rounded px-1.5 py-0.5 font-sans text-[10px] font-medium",
+                            selected
+                              ? "bg-emerald-400/20 text-emerald-200"
+                              : "bg-emerald-100 text-emerald-800"
+                          )}
+                        >
+                          含母带MP4
+                        </span>
+                      ) : null}
                     </div>
                   </button>
                 );
@@ -391,6 +497,16 @@ export function LibraryPage() {
                           母带已清理
                         </span>
                       ) : null}
+                      {isMasterReady ? (
+                        <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                          母带 MP4 就绪
+                        </span>
+                      ) : isMasterExporting ? (
+                        <span className="inline-flex items-center gap-1 rounded-md bg-sky-100 px-2 py-0.5 text-[11px] font-medium text-sky-800">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          <span>母带导出中</span>
+                        </span>
+                      ) : null}
                     </div>
                     <p className="mt-1 font-mono text-[12px] text-ink-muted">
                       {formatShanghaiTime(detail.started_at, { withSeconds: true })}
@@ -398,6 +514,15 @@ export function LibraryPage() {
                         ? ` — ${formatShanghaiTime(detail.ended_at, { withSeconds: true })}`
                         : ""}
                     </p>
+                    {detail.base_dir ? (
+                      <p
+                        className="mt-0.5 max-w-xl truncate font-mono text-[11px] text-ink-muted"
+                        title={fullSessionDirPath}
+                        data-testid="session-base-dir"
+                      >
+                        位置：{fullSessionDirPath}
+                      </p>
+                    ) : null}
                   </div>
 
                   {/* Session top action bar */}
@@ -414,30 +539,202 @@ export function LibraryPage() {
                       ) : (
                         <FolderOpen className="h-3.5 w-3.5" />
                       )}
-                      <span>打开场次文件夹</span>
+                      <span>打开文件夹</span>
                     </button>
+
+                    {/* Full-session Master MP4 controls */}
+                    {isMasterExporting ? (
+                      <button
+                        type="button"
+                        data-testid="btn-export-master"
+                        disabled
+                        className="inline-flex h-8 cursor-not-allowed items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 text-[12px] font-medium text-sky-800"
+                      >
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>母带导出中…</span>
+                      </button>
+                    ) : isMasterReady ? (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="btn-play-master"
+                          onClick={() => {
+                            setPlayingClipId(null);
+                            setPlayingMaster(true);
+                          }}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-[12px] font-medium text-white transition-colors hover:bg-zinc-800"
+                        >
+                          <Play className="h-3.5 w-3.5 fill-current" />
+                          <span>播放母带 MP4</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="btn-reveal-master"
+                          disabled={revealMasterMutation.isPending}
+                          onClick={() => revealMasterMutation.mutate(detail.id)}
+                          title="在 macOS Finder 中定位整场母带 MP4"
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line-strong bg-white px-3 text-[12px] font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
+                        >
+                          {revealMasterMutation.isPending ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <FolderSearch className="h-3.5 w-3.5" />
+                          )}
+                          <span>定位母带</span>
+                        </button>
+                        {!detail.raw_purged && detail.status !== "recording" ? (
+                          <button
+                            type="button"
+                            data-testid="btn-reexport-master"
+                            disabled={exportMasterMutation.isPending}
+                            onClick={() => exportMasterMutation.mutate(detail.id)}
+                            title="重新从 raw/*.flv 合成整场母带 MP4"
+                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-line bg-surface-elevated px-2.5 text-[12px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            <span>重新导出</span>
+                          </button>
+                        ) : null}
+                      </>
+                    ) : !detail.raw_purged ? (
+                      <button
+                        type="button"
+                        data-testid="btn-export-master"
+                        disabled={!canExportMaster || exportMasterMutation.isPending}
+                        onClick={() => exportMasterMutation.mutate(detail.id)}
+                        title={
+                          detail.status === "recording"
+                            ? "当前场次正在录制中，停录后方可导出整场母带 MP4"
+                            : "将本场 raw/*.flv 无损封装为完整可播放的 MP4 母带文件"
+                        }
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-sky-300 bg-sky-50 px-3 text-[12px] font-medium text-sky-900 transition-colors hover:bg-sky-100 disabled:cursor-not-allowed disabled:border-line disabled:bg-surface-elevated disabled:text-ink-muted disabled:opacity-60"
+                      >
+                        {exportMasterMutation.isPending ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {detail.master_export_status === "failed"
+                            ? "重试导出母带 MP4"
+                            : "导出母带 MP4"}
+                        </span>
+                      </button>
+                    ) : null}
 
                     <button
                       type="button"
                       data-testid="btn-library-purge-raw"
                       disabled={!canPurgeRaw || purgeRawMutation.isPending}
-                      onClick={() => setConfirmPurge(true)}
+                      onClick={() => {
+                        setConfirmDeleteSession(false);
+                        setConfirmPurge(true);
+                      }}
                       title={
                         detail.raw_purged
                           ? "该场次母带已清理"
                           : detail.status === "recording"
                             ? "当前场次正在录制中，停录后方可清理母带"
-                            : "删除 raw/*.flv 母带以释放磁盘空间，保留所有已导出切片"
+                            : isMasterExporting
+                              ? "母带导出进行中，请等待完成后再操作"
+                              : "删除 raw/*.flv 母带以释放磁盘空间，保留所有已导出切片与母带 MP4"
                       }
                       className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-[12px] font-medium text-amber-900 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:border-line disabled:bg-surface-elevated disabled:text-ink-muted disabled:opacity-60"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
-                      <span>
-                        {detail.raw_purged ? "母带已清理" : "清理本场母带（保留全部切片）"}
-                      </span>
+                      <span>{detail.raw_purged ? "母带已清理" : "清理母带"}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="btn-library-delete-session"
+                      disabled={!canDeleteSession || deleteSessionMutation.isPending}
+                      onClick={() => {
+                        setConfirmPurge(false);
+                        setConfirmDeleteSession(true);
+                      }}
+                      title={
+                        detail.status === "recording"
+                          ? "正在录制中的场次不可删除"
+                          : isMasterExporting
+                            ? "母带导出中，请等待完成后再删除"
+                            : "彻底删除本场录制记录、母带与全部切片文件"
+                      }
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 text-[12px] font-medium text-red-700 transition-colors hover:border-red-300 hover:bg-red-50 disabled:cursor-not-allowed disabled:border-line disabled:bg-surface-elevated disabled:text-ink-muted disabled:opacity-60"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>删除整场</span>
                     </button>
                   </div>
                 </div>
+
+                {/* Master export error banner */}
+                {detail.master_export_status === "failed" && detail.master_export_error ? (
+                  <div
+                    data-testid="master-export-error"
+                    className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-[12px] text-red-700"
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                      <span>整场母带 MP4 导出失败：{detail.master_export_error}</span>
+                    </div>
+                    {canExportMaster ? (
+                      <button
+                        type="button"
+                        disabled={exportMasterMutation.isPending}
+                        onClick={() => exportMasterMutation.mutate(detail.id)}
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-red-600 px-2.5 text-[11.5px] font-medium text-white hover:bg-red-700 disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>重试导出</span>
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {/* Inline secondary confirmation banner for deleting whole session */}
+                {confirmDeleteSession && canDeleteSession ? (
+                  <div
+                    data-testid="delete-session-confirm"
+                    className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-300 bg-red-50/90 px-3.5 py-2.5 text-[12.5px] text-red-950"
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                      <div>
+                        <p className="font-semibold">确认彻底删除整场录制记录？此操作不可撤销</p>
+                        <p className="mt-0.5 text-[11.5px] text-red-800">
+                          将永久删除本场的数据库记录、原始母带、已导出的母带 MP4 以及全部{" "}
+                          {detail.clips.length} 段切片文件。
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="btn-confirm-delete-session"
+                        disabled={deleteSessionMutation.isPending}
+                        onClick={() => deleteSessionMutation.mutate(detail.id)}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-red-600 px-3 text-[12px] font-medium text-white transition-colors hover:bg-red-700 disabled:opacity-50"
+                      >
+                        {deleteSessionMutation.isPending ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
+                        <span>确认删除整场</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deleteSessionMutation.isPending}
+                        onClick={() => setConfirmDeleteSession(false)}
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-red-300 bg-white px-2.5 text-[12px] font-medium text-red-900 hover:bg-red-50"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        <span>取消</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
 
                 {/* Inline secondary confirmation banner for purging raw files */}
                 {confirmPurge && canPurgeRaw ? (
@@ -563,11 +860,19 @@ export function LibraryPage() {
                         orientation={detail.orientation}
                         resolution={detailResolution}
                         rawPurged={detail.raw_purged}
-                        onPlay={(c) => setPlayingClipId(c.id)}
+                        onPlay={(c) => {
+                          setPlayingMaster(false);
+                          setPlayingClipId(c.id);
+                        }}
                         onRename={handleRenameClip}
                         onRetry={handleRetryClip}
                         onReveal={handleRevealClip}
                         onDelete={handleDeleteClip}
+                        onRecut={
+                          !detail.raw_purged && detail.status !== "recording"
+                            ? (c) => setRecuttingClipId(c.id)
+                            : undefined
+                        }
                       />
                     ))}
                   </div>
@@ -616,13 +921,51 @@ export function LibraryPage() {
         </main>
       </div>
 
-      {/* Built-in Range video playback modal */}
+      {/* Built-in Range video playback modal (clip mode) */}
       <ClipPlayerModal
         clip={playingClip}
         orientation={detail?.orientation ?? "landscape"}
         resolution={detailResolution}
         onClose={() => setPlayingClipId(null)}
         onReveal={handleRevealClip}
+      />
+
+      {/* Built-in Range video playback modal (full-session master MP4 mode) */}
+      <ClipPlayerModal
+        mediaUrl={
+          playingMaster && detail && isMasterReady
+            ? api.sessions.masterMediaUrl(detail.id, detail.updated_at)
+            : null
+        }
+        title={detail ? `${detail.room_title || detail.room_id} · 整场母带` : "整场母带"}
+        subtitle={
+          detail
+            ? `${detail.master_mp4_name ?? "master.mp4"} · 时长 ${formatDurationMs(detail.duration_ms)}`
+            : undefined
+        }
+        badge="整场母带 MP4"
+        orientation={detail?.orientation ?? "landscape"}
+        resolution={detailResolution}
+        onClose={() => setPlayingMaster(false)}
+        onReveal={
+          detail
+            ? async () => {
+                try {
+                  await revealMasterMutation.mutateAsync(detail.id);
+                } catch {
+                  // Error toast already shown by revealMasterMutation.onError
+                }
+              }
+            : undefined
+        }
+      />
+
+      {/* Recut modal */}
+      <RecutModal
+        clip={recuttingClip}
+        sessionDurationMs={detail?.duration_ms ?? 0}
+        onClose={() => setRecuttingClipId(null)}
+        onSuccess={handleRecutSuccess}
       />
     </div>
   );

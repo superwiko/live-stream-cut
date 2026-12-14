@@ -751,9 +751,39 @@ class DouyinAdapter:
         except Exception as exc:  # noqa: BLE001
             log.debug("Failed to parse /webcast/room/web/enter/ response: %s", exc)
 
-    async def _ensure_browser(self) -> Page:
-        if self._page is not None and self._context is not None:
-            return self._page
+    async def _close_context_only(self) -> None:
+        """Close the current browser context (keeping Playwright) and clear stale locks."""
+        for task in list(self._response_tasks):
+            if not task.done():
+                task.cancel()
+        for task in list(self._response_tasks):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._response_tasks.clear()
+
+        ctx = self._context
+        self._context = None
+        self._page = None
+        if ctx is not None:
+            with contextlib.suppress(Exception):
+                await ctx.close()
+        cleanup_stale_singleton_lock(self._profile_dir)
+
+    async def _ensure_browser(self, *, force_restart: bool = False) -> Page:
+        if force_restart:
+            await self._close_context_only()
+        elif self._page is not None and self._context is not None:
+            page_alive = False
+            with contextlib.suppress(Exception):
+                page_alive = not self._page.is_closed()
+            if page_alive:
+                # Close any stray extra pages that might have been opened by popups
+                with contextlib.suppress(Exception):
+                    for extra in list(self._context.pages):
+                        if extra is not self._page and not extra.is_closed():
+                            await extra.close()
+                return self._page
+            await self._close_context_only()
 
         from playwright.async_api import async_playwright
 
@@ -900,8 +930,17 @@ class DouyinAdapter:
             with contextlib.suppress(Exception):
                 await page.goto("about:blank", wait_until="commit", timeout=3000)
             await page.goto(room_url, wait_until="domcontentloaded", timeout=25000)
-        except Exception as exc:  # noqa: BLE001
-            raise StreamDiscoveryError(f"打开抖音直播间页面失败：{exc}") from exc
+        except Exception as first_exc:  # noqa: BLE001
+            log.warning(
+                "Douyin page navigation failed (%s); restarting anonymous scout context once",
+                first_exc,
+            )
+            self._reset_capture_state()
+            page = await self._ensure_browser(force_restart=True)
+            try:
+                await page.goto(room_url, wait_until="domcontentloaded", timeout=25000)
+            except Exception as exc:  # noqa: BLE001
+                raise StreamDiscoveryError(f"打开抖音直播间页面失败：{exc}") from exc
 
         # Wait for /webcast/room/web/enter/ first (gives full multi-tier stream_data)
         deadline = asyncio.get_running_loop().time() + self._capture_timeout_sec
@@ -981,6 +1020,10 @@ class DouyinAdapter:
             candidates_count=len(ranked),
             live_ended=False,
         )
+
+    async def refresh(self, room_ref: str) -> DiscoveredStream:
+        """Re-enter the Douyin room to fetch fresh highest-quality stream URLs after drop."""
+        return await self.discover(room_ref)
 
     async def check_live_ended(self) -> bool:
         """Check whether the active page displays any configured ``live_ended_marker``."""

@@ -7,13 +7,17 @@ import {
   CheckCircle2,
   Cpu,
   FolderCog,
+  FolderOpen,
+  FolderSearch,
   HardDrive,
   Loader2,
   Pencil,
   RefreshCw,
+  RotateCcw,
   Save,
   Settings as SettingsIcon,
   ShieldAlert,
+  Sparkles,
   Trash2,
   X,
   XCircle,
@@ -22,7 +26,15 @@ import {
 import { api, ApiError } from "@/lib/api";
 import { cn, formatShanghaiTime } from "@/lib/format";
 import { useRecorderStore } from "@/store/useRecorderStore";
+import { toast } from "@/store/useToastStore";
 import type { SavedRoom, SettingsUpdateRequest, SliceMode, ToolCheck } from "@/types/api";
+
+const RETENTION_PRESETS = [
+  { days: 0, label: "仅手动清理" },
+  { days: 7, label: "7 天" },
+  { days: 14, label: "14 天" },
+  { days: 30, label: "30 天" },
+] as const;
 
 interface SettingsFormState {
   recordings_dir: string;
@@ -32,6 +44,7 @@ interface SettingsFormState {
   prebuffer_gop_sec: string;
   disk_warn_gb: string;
   disk_stop_gb: string;
+  raw_retention_days: string;
 }
 
 function ToolCheckCard({
@@ -130,8 +143,34 @@ export function SettingsPage() {
       prebuffer_gop_sec: String(d.prebuffer_gop_sec),
       disk_warn_gb: String(d.disk_warn_gb),
       disk_stop_gb: String(d.disk_stop_gb),
+      raw_retention_days: String(d.raw_retention_days ?? 0),
     });
   }, [settingsQuery.data]);
+
+  const pickDirectoryMutation = useMutation({
+    mutationFn: () => api.settings.pickDirectory(),
+    onSuccess: (res) => {
+      if (res.cancelled || !res.path) {
+        return;
+      }
+      setForm((prev) => (prev ? { ...prev, recordings_dir: res.path! } : prev));
+      setSaveMessage(null);
+      toast.info("已选择新目录，点击下方保存生效（历史场次仍保留原目录不受影响）");
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "打开系统目录选择器失败");
+    },
+  });
+
+  const openRecordingsDirMutation = useMutation({
+    mutationFn: () => api.settings.openRecordingsDir(),
+    onSuccess: () => {
+      toast.success("已在 Finder 中打开录像根目录");
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "打开录像根目录失败");
+    },
+  });
 
   const updateSettingsMutation = useMutation({
     mutationFn: (payload: SettingsUpdateRequest) => api.settings.update(payload),
@@ -184,6 +223,7 @@ export function SettingsPage() {
     const prebuffer = Number(form.prebuffer_gop_sec);
     const warnGb = Number(form.disk_warn_gb);
     const stopGb = Number(form.disk_stop_gb);
+    const retentionDays = Number(form.raw_retention_days);
 
     if (!form.recordings_dir.trim()) {
       setSaveMessage({ kind: "err", text: "录像保存目录不能为空" });
@@ -205,6 +245,10 @@ export function SettingsPage() {
       setSaveMessage({ kind: "err", text: "磁盘硬停阈值必须小于告警阈值" });
       return;
     }
+    if (!Number.isInteger(retentionDays) || retentionDays < 0 || retentionDays > 3650) {
+      setSaveMessage({ kind: "err", text: "母带自动清理天数需为 0 ~ 3650 之间的整数" });
+      return;
+    }
 
     updateSettingsMutation.mutate({
       recordings_dir: form.recordings_dir.trim(),
@@ -214,6 +258,7 @@ export function SettingsPage() {
       prebuffer_gop_sec: prebuffer,
       disk_warn_gb: warnGb,
       disk_stop_gb: stopGb,
+      raw_retention_days: retentionDays,
     });
   };
 
@@ -225,6 +270,14 @@ export function SettingsPage() {
   };
 
   const selfCheck = selfCheckQuery.data;
+  const savedRecordingsDir = settingsQuery.data?.recordings_dir ?? "";
+  const defaultRecordingsDir = settingsQuery.data?.default_recordings_dir ?? "";
+  const isRecordingsDirDirty = Boolean(
+    form && settingsQuery.data && form.recordings_dir.trim() !== savedRecordingsDir
+  );
+  const canResetDefaultDir = Boolean(
+    form && defaultRecordingsDir && form.recordings_dir.trim() !== defaultRecordingsDir
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface-app">
@@ -279,22 +332,100 @@ export function SettingsPage() {
             ) : (
               <form onSubmit={handleSaveSettings} className="mt-4 space-y-4">
                 <div>
-                  <label
-                    htmlFor="recordings-dir"
-                    className="block text-[12.5px] font-medium text-ink"
-                  >
-                    录像保存根目录
-                  </label>
-                  <input
-                    id="recordings-dir"
-                    type="text"
-                    value={form.recordings_dir}
-                    onChange={(e) => setForm({ ...form, recordings_dir: e.target.value })}
-                    className="mt-1.5 h-9 w-full rounded-lg border border-line bg-surface-elevated px-3 font-mono text-[12.5px] text-ink outline-none focus:border-accent focus:bg-white"
-                  />
-                  <p className="mt-1 text-[11.5px] text-ink-muted">
-                    所有场次的母带（raw/*.flv）与独立切片（clips/*.mp4）均落盘于该目录
-                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="recordings-dir"
+                      className="block text-[12.5px] font-medium text-ink"
+                    >
+                      录像保存根目录
+                    </label>
+                    {isRecordingsDirDirty ? (
+                      <span
+                        data-testid="badge-recordings-dir-dirty"
+                        className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800"
+                      >
+                        <AlertTriangle className="h-3 w-3" />
+                        <span>待保存</span>
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                    <input
+                      id="recordings-dir"
+                      data-testid="input-recordings-dir"
+                      type="text"
+                      value={form.recordings_dir}
+                      onChange={(e) => {
+                        setForm({ ...form, recordings_dir: e.target.value });
+                        setSaveMessage(null);
+                      }}
+                      className={cn(
+                        "h-9 min-w-[240px] flex-1 rounded-lg border bg-surface-elevated px-3 font-mono text-[12.5px] text-ink outline-none focus:border-accent focus:bg-white",
+                        isRecordingsDirDirty ? "border-amber-400 bg-amber-50/40" : "border-line"
+                      )}
+                    />
+                    <button
+                      type="button"
+                      data-testid="btn-pick-directory"
+                      disabled={pickDirectoryMutation.isPending}
+                      onClick={() => pickDirectoryMutation.mutate()}
+                      className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-line-strong bg-white px-3 text-[12px] font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
+                    >
+                      {pickDirectoryMutation.isPending ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <FolderSearch className="h-3.5 w-3.5" />
+                      )}
+                      <span>选择文件夹…</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="btn-open-recordings-dir"
+                      disabled={openRecordingsDirMutation.isPending}
+                      onClick={() => openRecordingsDirMutation.mutate()}
+                      title="在 macOS Finder 中打开当前已保存的录像根目录"
+                      className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-surface-elevated px-3 text-[12px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink disabled:opacity-50"
+                    >
+                      {openRecordingsDirMutation.isPending ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <FolderOpen className="h-3.5 w-3.5" />
+                      )}
+                      <span>打开目录</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="btn-reset-default-dir"
+                      disabled={!canResetDefaultDir}
+                      onClick={() => {
+                        if (!defaultRecordingsDir) return;
+                        setForm({ ...form, recordings_dir: defaultRecordingsDir });
+                        setSaveMessage(null);
+                        toast.info("已回填默认目录，点击下方保存生效");
+                      }}
+                      title={
+                        defaultRecordingsDir
+                          ? `恢复默认路径：${defaultRecordingsDir}`
+                          : "当前已是默认路径"
+                      }
+                      className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-surface-elevated px-3 text-[12px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>恢复默认</span>
+                    </button>
+                  </div>
+                  {isRecordingsDirDirty ? (
+                    <p className="mt-1.5 flex items-center gap-1.5 text-[11.5px] font-medium text-amber-800">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                      <span>
+                        已修改目录但尚未保存，请点击下方「保存设置」生效（历史场次仍保留原目录不受影响）
+                      </span>
+                    </p>
+                  ) : (
+                    <p className="mt-1 text-[11.5px] text-ink-muted">
+                      所有新场次的母带（raw/*.flv）与独立切片（clips/*.mp4）均落盘于该目录；修改后仅影响新场次
+                    </p>
+                  )}
                 </div>
 
                 {/* Slice mode selector */}
@@ -311,7 +442,7 @@ export function SettingsPage() {
                         {
                           value: "smart_cut",
                           title: "帧级精准模式（smart_cut）",
-                          desc: "Apple Silicon 硬件编码精准对齐边界，无首尾冗余帧（V1.1）",
+                          desc: "已支持 Apple Silicon VideoToolbox 硬件编码精准对齐边界，无首尾冗余帧",
                         },
                       ] as const
                     ).map((opt) => {
@@ -328,7 +459,12 @@ export function SettingsPage() {
                               : "border-line bg-surface-elevated hover:border-line-strong"
                           )}
                         >
-                          <div className="text-[12.5px] font-semibold">{opt.title}</div>
+                          <div className="flex items-center gap-1.5 text-[12.5px] font-semibold">
+                            {opt.value === "smart_cut" ? (
+                              <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                            ) : null}
+                            <span>{opt.title}</span>
+                          </div>
                           <div
                             className={cn(
                               "mt-1 text-[11.5px] leading-relaxed",
@@ -414,6 +550,65 @@ export function SettingsPage() {
                       onChange={(e) => setForm({ ...form, disk_stop_gb: e.target.value })}
                       className="mt-1.5 h-9 w-full rounded-lg border border-line bg-surface-elevated px-2.5 font-mono text-[12.5px] tabular-nums text-ink outline-none focus:border-accent focus:bg-white"
                     />
+                  </div>
+                </div>
+
+                {/* Raw retention policy */}
+                <div className="rounded-xl border border-line bg-surface-elevated/60 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <label
+                        htmlFor="raw-retention-days"
+                        className="block text-[12.5px] font-medium text-ink"
+                      >
+                        自动清理过期母带（天）
+                      </label>
+                      <p className="mt-0.5 text-[11.5px] text-ink-muted">
+                        服务启动时自动清理超过设定天数的历史 raw/*.flv 母带，保留全部切片与已导出母带 MP4
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {RETENTION_PRESETS.map((preset) => {
+                        const active = Number(form.raw_retention_days) === preset.days;
+                        return (
+                          <button
+                            key={preset.days}
+                            type="button"
+                            data-testid={`btn-retention-${preset.days}`}
+                            onClick={() =>
+                              setForm({ ...form, raw_retention_days: String(preset.days) })
+                            }
+                            className={cn(
+                              "h-8 rounded-full border px-3 text-[12px] font-medium transition-colors",
+                              active
+                                ? "border-zinc-900 bg-zinc-900 text-white"
+                                : "border-line bg-white text-ink-secondary hover:border-line-strong hover:text-ink"
+                            )}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 border-l border-line pl-2.5">
+                      <span className="text-[11.5px] text-ink-muted">自定义</span>
+                      <input
+                        id="raw-retention-days"
+                        data-testid="input-raw-retention-days"
+                        type="number"
+                        min="0"
+                        max="3650"
+                        step="1"
+                        value={form.raw_retention_days}
+                        onChange={(e) => setForm({ ...form, raw_retention_days: e.target.value })}
+                        className="h-8 w-20 rounded-lg border border-line bg-white px-2 font-mono text-[12px] tabular-nums text-ink outline-none focus:border-accent"
+                      />
+                      <span className="text-[11.5px] text-ink-muted">天（0 = 仅手动）</span>
+                    </div>
                   </div>
                 </div>
 

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 
 import { Sidebar, type NavTab } from "@/components/layout/Sidebar";
 import { ToastViewport } from "@/components/ui/ToastViewport";
@@ -8,8 +9,10 @@ import { LibraryPage } from "@/pages/Library/LibraryPage";
 import { SettingsPage } from "@/pages/Settings/SettingsPage";
 import { StudioPage } from "@/pages/Studio/StudioPage";
 import { useRecorderStore } from "@/store/useRecorderStore";
+import { toast } from "@/store/useToastStore";
 
 export function App() {
+  const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<NavTab>("studio");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
@@ -35,12 +38,28 @@ export function App() {
       })
       .catch(() => undefined);
 
+    const unsubscribeMaster = consoleWs.onMasterUpdated((ev) => {
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", ev.session_id] });
+
+      if (ev.master_export_status === "ready") {
+        toast.success("整场母带 MP4 导出完成，可前往素材库回放或定位");
+      } else if (ev.master_export_status === "failed") {
+        toast.error(
+          ev.master_export_error
+            ? `整场母带 MP4 导出失败：${ev.master_export_error}`
+            : "整场母带 MP4 导出失败"
+        );
+      }
+    });
+
     consoleWs.start();
     return () => {
       cancelled = true;
+      unsubscribeMaster();
       consoleWs.stop();
     };
-  }, []);
+  }, [queryClient]);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-surface-app text-ink">

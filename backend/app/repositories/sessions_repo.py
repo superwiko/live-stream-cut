@@ -23,6 +23,11 @@ def _session_row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
         "room_ref": str(row["room_ref"]),
         "room_title": str(row["room_title"]),
         "dir_rel_path": str(row["dir_rel_path"]),
+        "base_dir": (
+            str(row["base_dir"])
+            if "base_dir" in keys and row["base_dir"] is not None
+            else ""
+        ),
         "orientation": str(row["orientation"]),
         "width": int(row["width"]),
         "height": int(row["height"]),
@@ -36,6 +41,21 @@ def _session_row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
         "status": str(row["status"]),
         "duration_ms": int(row["duration_ms"]),
         "raw_purged": bool(row["raw_purged"]),
+        "master_mp4_name": (
+            str(row["master_mp4_name"])
+            if "master_mp4_name" in keys and row["master_mp4_name"] is not None
+            else None
+        ),
+        "master_export_status": (
+            str(row["master_export_status"])
+            if "master_export_status" in keys and row["master_export_status"] is not None
+            else "idle"
+        ),
+        "master_export_error": (
+            str(row["master_export_error"])
+            if "master_export_error" in keys and row["master_export_error"] is not None
+            else None
+        ),
         "started_at": str(row["started_at"]),
         "ended_at": str(row["ended_at"]) if row["ended_at"] is not None else None,
         "created_at": str(row["created_at"]),
@@ -81,6 +101,7 @@ async def create_session(
     room_ref: str,
     room_title: str,
     dir_rel_path: str,
+    base_dir: str = "",
     orientation: str,
     width: int,
     height: int,
@@ -101,11 +122,11 @@ async def create_session(
         await conn.execute(
             """
             INSERT INTO record_sessions (
-              id, platform, room_id, room_ref, room_title, dir_rel_path,
+              id, platform, room_id, room_ref, room_title, dir_rel_path, base_dir,
               orientation, width, height, coded_width, coded_height, rotation,
               fps, video_codec, audio_codec, quality_label, status,
               duration_ms, raw_purged, started_at, ended_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, ?, ?)
             """,
             (
                 sid,
@@ -114,6 +135,7 @@ async def create_session(
                 room_ref,
                 room_title,
                 dir_rel_path,
+                base_dir,
                 orientation,
                 width,
                 height,
@@ -188,6 +210,12 @@ async def update_session(
     raw_purged: bool | None = None,
     ended_at: str | None = None,
     room_title: str | None = None,
+    base_dir: str | None = None,
+    master_mp4_name: str | None = None,
+    clear_master_mp4_name: bool = False,
+    master_export_status: str | None = None,
+    master_export_error: str | None = None,
+    clear_master_export_error: bool = False,
     clock: Clock | None = None,
 ) -> dict[str, Any] | None:
     """Partially update a ``record_sessions`` row."""
@@ -208,6 +236,22 @@ async def update_session(
     if room_title is not None:
         fields.append("room_title = ?")
         values.append(room_title)
+    if base_dir is not None:
+        fields.append("base_dir = ?")
+        values.append(base_dir)
+    if clear_master_mp4_name:
+        fields.append("master_mp4_name = NULL")
+    elif master_mp4_name is not None:
+        fields.append("master_mp4_name = ?")
+        values.append(master_mp4_name)
+    if master_export_status is not None:
+        fields.append("master_export_status = ?")
+        values.append(master_export_status)
+    if clear_master_export_error:
+        fields.append("master_export_error = NULL")
+    elif master_export_error is not None:
+        fields.append("master_export_error = ?")
+        values.append(master_export_error)
     if not fields:
         return await get_session(conn, session_id)
 
@@ -318,6 +362,39 @@ async def update_raw_part(
     return await get_raw_part(conn, part_id)
 
 
+async def delete_session(conn: aiosqlite.Connection, session_id: str) -> bool:
+    """Delete a ``record_sessions`` row (cascades to ``raw_parts`` and ``clips``)."""
+    async with transaction(conn):
+        cur = await conn.execute("DELETE FROM record_sessions WHERE id = ?", (session_id,))
+        return cur.rowcount > 0
+
+
+async def list_expired_raw_sessions(
+    conn: aiosqlite.Connection,
+    *,
+    cutoff_iso: str,
+) -> list[dict[str, Any]]:
+    """Return completed sessions with unpurged raw files older than or equal to ``cutoff_iso``."""
+    async with conn.execute(
+        """
+        SELECT s.*,
+          (SELECT COUNT(*) FROM clips c WHERE c.session_id = s.id) AS clip_count,
+          (SELECT COALESCE(SUM(p.size_bytes), 0) FROM raw_parts p WHERE p.session_id = s.id)
+            AS raw_size_bytes,
+          (SELECT COALESCE(SUM(c.size_bytes), 0) FROM clips c WHERE c.session_id = s.id)
+            AS clips_size_bytes
+        FROM record_sessions s
+        WHERE s.status != 'recording'
+          AND s.raw_purged = 0
+          AND COALESCE(s.ended_at, s.updated_at, s.started_at) <= ?
+        ORDER BY s.started_at ASC
+        """,
+        (cutoff_iso,),
+    ) as cursor:
+        rows = await cursor.fetchall()
+    return [_session_row_to_dict(r) for r in rows]
+
+
 async def recover_crashed_sessions(
     conn: aiosqlite.Connection,
     *,
@@ -326,27 +403,40 @@ async def recover_crashed_sessions(
 ) -> list[str]:
     """Mark leftover ``status='recording'`` sessions as ``crash_recovered`` on startup.
 
-    Also refreshes ``raw_parts.size_bytes`` from disk when ``recordings_root`` is provided.
+    Also refreshes ``raw_parts.size_bytes`` from disk (respecting ``base_dir`` when present)
+    and resets any interrupted ``master_export_status='exporting'`` rows to ``failed``.
     Returns the list of recovered session IDs.
     """
+    now_iso = format_utc_iso((clock or get_clock()).now())
+
     async with conn.execute(
-        "SELECT id, dir_rel_path FROM record_sessions WHERE status = 'recording'"
+        "SELECT id, dir_rel_path, base_dir FROM record_sessions WHERE status = 'recording'"
     ) as cursor:
         stale = await cursor.fetchall()
-    if not stale:
-        return []
 
-    now_iso = format_utc_iso((clock or get_clock()).now())
     recovered_ids: list[str] = []
 
     async with transaction(conn):
+        await conn.execute(
+            """
+            UPDATE record_sessions
+            SET master_export_status = 'failed',
+                master_export_error = '进程重启，母带导出已中断，请重试',
+                updated_at = ?
+            WHERE master_export_status = 'exporting'
+            """,
+            (now_iso,),
+        )
+
         for row in stale:
             sid = str(row["id"])
             dir_rel = str(row["dir_rel_path"])
+            row_base = str(row["base_dir"] or "").strip()
+            effective_root = Path(row_base).expanduser() if row_base else recordings_root
             recovered_ids.append(sid)
 
-            if recordings_root is not None and dir_rel:
-                raw_dir = recordings_root / dir_rel / "raw"
+            if effective_root is not None and dir_rel:
+                raw_dir = effective_root / dir_rel / "raw"
                 if raw_dir.is_dir():
                     async with conn.execute(
                         "SELECT id, file_name FROM raw_parts WHERE session_id = ?",

@@ -17,9 +17,10 @@ import json
 import logging
 import os
 import re
+import shutil
 from collections import deque
-from collections.abc import Callable, Sequence
-from datetime import datetime
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -30,6 +31,7 @@ from app.core.clock import SHANGHAI_TZ, Clock, format_utc_iso, get_clock
 from app.core.events import EventBus
 from app.core.ids import new_id
 from app.core.paths import disk_free_gb
+from app.core.paths import recordings_dir as default_recordings_dir
 from app.repositories import clips_repo, params_repo, rooms_repo, sessions_repo
 from app.schemas import ws_console
 from app.schemas.models import (
@@ -38,12 +40,14 @@ from app.schemas.models import (
     ConnectResponse,
     GapModel,
     MarkModel,
+    MasterExportStatus,
     PurgeRawResponse,
     RecordStartResponse,
     RecordState,
     RecordStopResponse,
     ResetCursorResponse,
     SessionSnapshotModel,
+    SessionSummaryModel,
     SliceMode,
 )
 from app.services.adapters.base import (
@@ -59,7 +63,14 @@ from app.services.adapters.sim import SimAdapter
 from app.services.media.flv import FlvParser, FlvTag, StreamHub
 from app.services.media.ingest_pipe import IngestPipe
 from app.services.media.master_writer import FlvMasterWriter
-from app.services.media.slicer import ClipSlicer, RawPartSliceInput, SliceJob
+from app.services.media.slicer import (
+    ClipSlicer,
+    RawPartSliceInput,
+    SliceJob,
+    SliceMappingError,
+    export_master_mp4,
+    map_interval_to_parts,
+)
 
 log = logging.getLogger("record_runtime")
 
@@ -121,7 +132,7 @@ def build_session_dir_name(
     ts_str = started_at.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d_%H%M%S")
     safe_title = sanitize_filename_component(room_title, fallback="room", max_len=32)
     safe_room = sanitize_filename_component(room_id, fallback="unknown", max_len=40)
-    ulid_part = session_id.split("_", 1)[-1][:8]
+    ulid_part = session_id.split("_", 1)[-1][-8:]
     return f"{ts_str}_{safe_title}_{safe_room}_{ulid_part}"
 
 
@@ -175,6 +186,7 @@ class RecordRuntime:
         first_data_timeout_sec: float = 8.0,
         tick_interval_sec: float = 0.5,
         disk_check_interval_sec: float = 10.0,
+        live_ended_poll_interval_sec: float = 2.0,
         slicer_concurrency: int = 2,
     ) -> None:
         self.conn = conn
@@ -187,6 +199,7 @@ class RecordRuntime:
         self._first_data_timeout_sec = max(1.0, first_data_timeout_sec)
         self._tick_interval_sec = max(0.1, tick_interval_sec)
         self._disk_check_interval_sec = max(0.5, disk_check_interval_sec)
+        self._live_ended_poll_interval_sec = max(0.1, live_ended_poll_interval_sec)
 
         self.stream_hub = StreamHub(max_buffer_sec=2.0, now=self.clock.monotonic)
         self.master_writer = FlvMasterWriter(prebuffer_gop_sec=3.0)
@@ -230,7 +243,10 @@ class RecordRuntime:
         self._pipe: IngestPipe | None = None
         self._pump_task: asyncio.Task[None] | None = None
         self._tick_task: asyncio.Task[None] | None = None
+        self._watch_task: asyncio.Task[None] | None = None
         self._drop_task: asyncio.Task[None] | None = None
+        self._sim_drop_active: bool = False
+        self._master_export_tasks: dict[str, asyncio.Task[None]] = {}
 
         self._bitrate_samples: deque[tuple[float, int]] = deque()
         self._recordings_root: Path = (config.data_root / "recordings").resolve()
@@ -240,6 +256,8 @@ class RecordRuntime:
         self._prebuffer_gop_sec: float = 3.0
         self._disk_warn_gb: float = 5.0
         self._disk_stop_gb: float = 1.0
+        self._reconnect_backoff_sec: tuple[float, float] = (1.0, 30.0)
+        self._raw_retention_days: int = 0
         self._last_disk_check_mono: float = 0.0
         self._disk_warn_active: bool = False
 
@@ -281,6 +299,32 @@ class RecordRuntime:
         self.master_writer.set_prebuffer_sec(self._prebuffer_gop_sec)
         self._disk_warn_gb = float(params.get("disk_warn_gb", 5.0))
         self._disk_stop_gb = float(params.get("disk_stop_gb", 1.0))
+        raw_backoff = params.get("reconnect_backoff_sec", [1, 30])
+        if isinstance(raw_backoff, (list, tuple)) and len(raw_backoff) == 2:
+            lo = max(0.05, float(raw_backoff[0]))
+            hi = max(lo, float(raw_backoff[1]))
+            self._reconnect_backoff_sec = (lo, hi)
+        else:
+            self._reconnect_backoff_sec = (1.0, 30.0)
+        self._raw_retention_days = max(0, int(params.get("raw_retention_days", 0)))
+
+    def _resolve_session_dir(self, session: Mapping[str, Any]) -> Path:
+        """Resolve a session's on-disk directory with ``base_dir`` isolation & legacy fallback."""
+        dir_rel = str(session["dir_rel_path"])
+        base_dir_str = str(session.get("base_dir") or "").strip()
+        if base_dir_str:
+            return resolve_safe_subpath(Path(base_dir_str).expanduser(), dir_rel)
+
+        # Legacy sessions (empty base_dir): check current recordings_root first, then default root.
+        primary = resolve_safe_subpath(self._recordings_root, dir_rel)
+        if primary.is_dir():
+            return primary
+        fallback_root = default_recordings_dir(self.config.data_root)
+        if fallback_root.resolve() != self._recordings_root.resolve():
+            secondary = resolve_safe_subpath(fallback_root, dir_rel)
+            if secondary.is_dir():
+                return secondary
+        return primary
 
     def _create_adapter(self, room_ref: str) -> PlatformAdapter:
         if self._adapter_factory is not None:
@@ -352,6 +396,22 @@ class RecordRuntime:
         ev = ws_console.ClipUpdatedEvent(clip=clip)
         self.events.publish("clip_updated", ws_console.frame_data(ev))
 
+    def _publish_session_master_updated(
+        self,
+        *,
+        session_id: str,
+        status: MasterExportStatus,
+        mp4_name: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        ev = ws_console.SessionMasterUpdatedEvent(
+            session_id=session_id,
+            master_export_status=status,
+            master_mp4_name=mp4_name,
+            master_export_error=error,
+        )
+        self.events.publish("session_master_updated", ws_console.frame_data(ev))
+
     def snapshot(self) -> SessionSnapshotModel:
         free_gb = self._disk_free_fn(self._recordings_root)
         elapsed_ms = (
@@ -387,9 +447,7 @@ class RecordRuntime:
             if session is None:
                 return
             try:
-                session_dir = resolve_safe_subpath(
-                    self._recordings_root, str(session["dir_rel_path"])
-                )
+                session_dir = self._resolve_session_dir(session)
             except PathSecurityError:
                 log.warning("Refusing to write session.json for unsafe path: %s", session)
                 return
@@ -517,6 +575,7 @@ class RecordRuntime:
                 output_mp4_path=output_mp4,
                 video_codec=self._stream_meta.video_codec,
                 mode=self._slice_mode,
+                bitrate_bps=self._stream_meta.bitrate_bps,
             )
         )
         return clip_model
@@ -671,6 +730,299 @@ class RecordRuntime:
                 await pump
         self._bitrate_samples.clear()
 
+    async def _finalize_active_part_for_drop_unlocked(self) -> tuple[int, float]:
+        """Close active recording part cleanly upon stream drop; return (gap_start_ms, mono)."""
+        gap_start_mono = self.clock.monotonic()
+        if self._record_state != "recording" or self._session_id is None:
+            self.master_writer.reset()
+            return 0, gap_start_mono
+
+        part_id = self._active_part_id
+        part_logical_start = self._active_part_logical_start_ms
+        if part_id is not None:
+            dur_ms, size_bytes, keyframes_ms = await self.master_writer.stop_part()
+            part_end_ms = max(self._elapsed_ms, part_logical_start + dur_ms)
+            self._elapsed_ms = part_end_ms
+            part_duration = max(dur_ms, part_end_ms - part_logical_start)
+            await sessions_repo.update_raw_part(
+                self.conn,
+                part_id,
+                logical_end_ms=part_logical_start + part_duration,
+                duration_ms=part_duration,
+                size_bytes=size_bytes,
+                keyframes_ms=keyframes_ms,
+            )
+            self._active_part_id = None
+
+        self.master_writer.reset()
+        await self._write_session_json(self._session_id)
+        return self._elapsed_ms, gap_start_mono
+
+    async def _open_reconnected_part_unlocked(
+        self,
+        *,
+        gap_start_ms: int,
+        gap_start_mono: float,
+    ) -> None:
+        """Record a stream-drop gap and start ``part_{N+1}.flv`` on recording reconnect."""
+        if (
+            self._record_state != "recording"
+            or self._session_id is None
+            or self._session_dir is None
+        ):
+            return
+
+        gap_ms = max(1, int(round((self.clock.monotonic() - gap_start_mono) * 1000)))
+        next_logical_start = gap_start_ms + gap_ms
+        self._gaps.append(
+            GapModel(
+                start_ms=gap_start_ms,
+                end_ms=next_logical_start,
+                duration_ms=gap_ms,
+            )
+        )
+
+        self._active_part_index += 1
+        part_file_name = f"part_{self._active_part_index:03d}.flv"
+        part_row = await sessions_repo.create_raw_part(
+            self.conn,
+            session_id=self._session_id,
+            part_index=self._active_part_index,
+            file_name=part_file_name,
+            logical_start_ms=next_logical_start,
+            gap_before_ms=gap_ms,
+            clock=self.clock,
+        )
+        self._active_part_id = str(part_row["id"])
+        self._active_part_file_name = part_file_name
+        self._active_part_logical_start_ms = next_logical_start
+        self._elapsed_ms = max(self._elapsed_ms, next_logical_start)
+
+        part_path = self._session_dir / "raw" / part_file_name
+        await self.master_writer.start_part(part_path, logical_start_ms=next_logical_start)
+        await self._write_session_json(self._session_id)
+
+    async def _handle_live_ended_unlocked(self, message: str) -> None:
+        """Finalize recording (if active), stop ingest, and transition to ``ended``."""
+        if self._record_state == "recording":
+            with contextlib.suppress(RecorderStateError):
+                await self._stop_record_unlocked(export_tail=None, ended=True)
+
+        tick_task = self._tick_task
+        self._tick_task = None
+        if tick_task is not None and not tick_task.done():
+            tick_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await tick_task
+
+        await self._stop_pipe_and_pump()
+        self.stream_hub.reset()
+        self.master_writer.reset()
+
+        adapter = self._adapter
+        self._adapter = None
+        if adapter is not None:
+            with contextlib.suppress(Exception):
+                await adapter.close()
+
+        self._connection_state = "ended"
+        self._publish_session_state()
+        self._publish_alert(
+            alert_id="stream_reconnect",
+            kind="stream_reconnecting",
+            message="直播已结束",
+            level="info",
+            active=False,
+        )
+        self._publish_alert(
+            alert_id="live_ended",
+            kind="live_ended",
+            message=message,
+            level="info",
+            active=True,
+        )
+
+    async def _handle_unexpected_drop(self, dropped_pipe: IngestPipe) -> None:
+        """Handle real/unexpected pipe exit with exponential backoff reconnect & part rollover."""
+        async with self._op_lock:
+            if (
+                self._pipe is not dropped_pipe
+                or self._connection_state != "previewing"
+                or self._sim_drop_active
+            ):
+                return
+
+            await self._stop_pipe_and_pump()
+            self.stream_hub.reset()
+            gap_start_ms, gap_start_mono = await self._finalize_active_part_for_drop_unlocked()
+            self._connection_state = "reconnecting"
+            room_ref = self._room_ref
+            adapter = self._adapter
+            self._publish_session_state()
+            self._publish_alert(
+                alert_id="stream_reconnect",
+                kind="stream_reconnecting",
+                message="直播流中断，正在自动重连…",
+                level="warning",
+                active=True,
+            )
+
+        if adapter is None or not room_ref:
+            async with self._op_lock:
+                if self._connection_state == "reconnecting":
+                    await self._handle_live_ended_unlocked("直播已结束，已自动保存全部片段")
+            return
+
+        min_backoff, max_backoff = self._reconnect_backoff_sec
+        delay = max(0.05, min_backoff)
+        consecutive_failures = 0
+        max_failures = 3
+
+        while self._connection_state == "reconnecting" and self._adapter is adapter:
+            live_ended = False
+            with contextlib.suppress(Exception):
+                live_ended = await adapter.check_live_ended()
+            if live_ended:
+                async with self._op_lock:
+                    if self._connection_state == "reconnecting" and self._adapter is adapter:
+                        await self._handle_live_ended_unlocked("直播已结束，已自动保存全部片段")
+                return
+
+            await asyncio.sleep(delay)
+            if self._connection_state != "reconnecting" or self._adapter is not adapter:
+                return
+
+            try:
+                discovered = await adapter.discover(room_ref)
+                new_pipe = await self._start_pipe_for_source(discovered.source)
+            except LiveEndedError:
+                async with self._op_lock:
+                    if self._connection_state == "reconnecting" and self._adapter is adapter:
+                        await self._handle_live_ended_unlocked("直播已结束，已自动保存全部片段")
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                consecutive_failures += 1
+                log.warning(
+                    "Stream reconnect attempt %d/%d failed for %s: %s",
+                    consecutive_failures,
+                    max_failures,
+                    room_ref,
+                    exc,
+                )
+                ended_after_fail = False
+                with contextlib.suppress(Exception):
+                    ended_after_fail = await adapter.check_live_ended()
+                if ended_after_fail or consecutive_failures >= max_failures:
+                    async with self._op_lock:
+                        if self._connection_state == "reconnecting" and self._adapter is adapter:
+                            self._last_error = (
+                                None
+                                if ended_after_fail
+                                else f"连续 {max_failures} 次刷新流地址失败：{exc}"
+                            )
+                            msg = (
+                                "直播已结束，已自动保存全部片段"
+                                if ended_after_fail
+                                else "直播已结束或断流重连失败，已自动保存全部片段"
+                            )
+                            await self._handle_live_ended_unlocked(msg)
+                    return
+
+                self._publish_alert(
+                    alert_id="stream_reconnect",
+                    kind="stream_reconnecting",
+                    message=(
+                        f"断流重连失败（第 {consecutive_failures}/{max_failures} 次），"
+                        f"{delay:g} 秒后重试…"
+                    ),
+                    level="warning",
+                    active=True,
+                )
+                delay = min(max_backoff, delay * 2.0)
+                continue
+
+            async with self._op_lock:
+                if self._connection_state != "reconnecting" or self._adapter is not adapter:
+                    await new_pipe.stop()
+                    return
+                self._stream_meta = discovered.meta
+                self._source = discovered.source
+                self._pipe = new_pipe
+                await self._open_reconnected_part_unlocked(
+                    gap_start_ms=gap_start_ms,
+                    gap_start_mono=gap_start_mono,
+                )
+                self._connection_state = "previewing"
+                self._last_error = None
+                self._pump_task = asyncio.get_running_loop().create_task(
+                    self._pump_flv(new_pipe)
+                )
+                self._publish_session_state()
+                self._publish_alert(
+                    alert_id="stream_reconnect",
+                    kind="stream_reconnecting",
+                    message="断流重连成功，已自动续录",
+                    level="info",
+                    active=False,
+                )
+            return
+
+    async def _watch_stream_loop(self) -> None:
+        """Supervise live ingest pipe exit and periodic ``check_live_ended()`` polling."""
+        try:
+            while self._connection_state in ("previewing", "reconnecting"):
+                if self._sim_drop_active or self._connection_state != "previewing":
+                    await asyncio.sleep(0.15)
+                    continue
+
+                pipe = self._pipe
+                adapter = self._adapter
+                if pipe is None:
+                    await asyncio.sleep(0.15)
+                    continue
+
+                try:
+                    await asyncio.wait_for(
+                        pipe.exited.wait(),
+                        timeout=self._live_ended_poll_interval_sec,
+                    )
+                except TimeoutError:
+                    if (
+                        adapter is not None
+                        and self._connection_state == "previewing"
+                        and not self._sim_drop_active
+                    ):
+                        ended = False
+                        with contextlib.suppress(Exception):
+                            ended = await adapter.check_live_ended()
+                        if ended:
+                            async with self._op_lock:
+                                if (
+                                    self._connection_state in ("previewing", "reconnecting")
+                                    and self._adapter is adapter
+                                ):
+                                    await self._handle_live_ended_unlocked(
+                                        "直播已结束，已自动保存全部片段"
+                                    )
+                            return
+                    continue
+
+                # Pipe exited
+                if (
+                    self._sim_drop_active
+                    or self._pipe is not pipe
+                    or self._connection_state != "previewing"
+                ):
+                    continue
+
+                await self._handle_unexpected_drop(pipe)
+                if self._connection_state not in ("previewing", "reconnecting"):
+                    return
+        except asyncio.CancelledError:
+            raise
+
     async def _stop_record_unlocked(
         self,
         *,
@@ -689,16 +1041,17 @@ class RecordRuntime:
         part_logical_start = self._active_part_logical_start_ms
         had_written_media = self.master_writer.has_written_media
 
-        dur_ms, size_bytes, keyframes_ms = await self.master_writer.stop_part()
-        end_ms = max(self._elapsed_ms, part_logical_start + dur_ms)
-        if not had_written_media and dur_ms == 0 and self._record_mono_start is not None:
-            mono_ms = max(
-                0, int(round((self.clock.monotonic() - self._record_mono_start) * 1000))
-            )
-            end_ms = max(end_ms, mono_ms)
-        self._elapsed_ms = end_ms
-
+        size_bytes = 0
         if part_id is not None:
+            dur_ms, size_bytes, keyframes_ms = await self.master_writer.stop_part()
+            end_ms = max(self._elapsed_ms, part_logical_start + dur_ms)
+            if not had_written_media and dur_ms == 0 and self._record_mono_start is not None:
+                mono_ms = max(
+                    0, int(round((self.clock.monotonic() - self._record_mono_start) * 1000))
+                )
+                end_ms = max(end_ms, mono_ms)
+            self._elapsed_ms = end_ms
+
             part_duration = max(dur_ms, end_ms - part_logical_start)
             await sessions_repo.update_raw_part(
                 self.conn,
@@ -708,11 +1061,20 @@ class RecordRuntime:
                 size_bytes=size_bytes,
                 keyframes_ms=keyframes_ms,
             )
+        else:
+            # Recording stopped/ended while reconnecting after previous part was already closed.
+            await self.master_writer.stop_part()
+            end_ms = self._elapsed_ms
+
+        has_raw_media = size_bytes > 0
+        if not has_raw_media:
+            existing_parts = await sessions_repo.list_raw_parts(self.conn, sid)
+            has_raw_media = any(int(p["size_bytes"]) > 0 for p in existing_parts)
 
         should_export_tail = self._auto_export_tail if export_tail is None else export_tail
         min_clip_ms = int(round(self._min_clip_sec * 1000))
         tail_clip: ClipModel | None = None
-        if should_export_tail and end_ms - self._cursor_ms >= min_clip_ms and size_bytes > 0:
+        if should_export_tail and end_ms - self._cursor_ms >= min_clip_ms and has_raw_media:
             tail_clip = await self._create_and_enqueue_clip_unlocked(
                 start_ms=self._cursor_ms,
                 end_ms=end_ms,
@@ -743,16 +1105,26 @@ class RecordRuntime:
         )
 
     async def _disconnect_unlocked(self, *, reset_error: bool = True) -> None:
+        self._sim_drop_active = False
+        current = asyncio.current_task()
+
+        watch_task = self._watch_task
+        self._watch_task = None
+        if watch_task is not None and watch_task is not current and not watch_task.done():
+            watch_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await watch_task
+
         drop_task = self._drop_task
         self._drop_task = None
-        if drop_task is not None and not drop_task.done():
+        if drop_task is not None and drop_task is not current and not drop_task.done():
             drop_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await drop_task
 
         tick_task = self._tick_task
         self._tick_task = None
-        if tick_task is not None and not tick_task.done():
+        if tick_task is not None and tick_task is not current and not tick_task.done():
             tick_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await tick_task
@@ -853,6 +1225,7 @@ class RecordRuntime:
             loop = asyncio.get_running_loop()
             self._pump_task = loop.create_task(self._pump_flv(pipe))
             self._tick_task = loop.create_task(self._tick_loop())
+            self._watch_task = loop.create_task(self._watch_stream_loop())
             self._publish_session_state()
 
             return ConnectResponse(
@@ -908,6 +1281,7 @@ class RecordRuntime:
                 room_ref=self._room_ref,
                 room_title=self._room_title,
                 dir_rel_path=dir_rel_path,
+                base_dir=str(self._recordings_root),
                 orientation=meta.orientation,
                 width=meta.display_width,
                 height=meta.display_height,
@@ -1052,7 +1426,7 @@ class RecordRuntime:
             raise RecorderStateError("该场次母带已清理，无法重试切片")
 
         await self.refresh_settings_cache()
-        session_dir = resolve_safe_subpath(self._recordings_root, str(session["dir_rel_path"]))
+        session_dir = self._resolve_session_dir(session)
         parts = await self._build_slice_parts(str(session["id"]), session_dir)
         output_mp4 = resolve_safe_subpath(session_dir / "clips", str(clip["file_name"]))
 
@@ -1068,6 +1442,11 @@ class RecordRuntime:
         await self._on_clip_updated(clip_model)
 
         mode: SliceMode = "smart_cut" if clip["mode"] == "smart_cut" else "copy"
+        bitrate_bps = (
+            self._stream_meta.bitrate_bps
+            if (self._stream_meta is not None and self._session_id == clip_model.session_id)
+            else 0
+        )
         self.slicer.enqueue(
             SliceJob(
                 clip_id=clip_model.id,
@@ -1078,6 +1457,153 @@ class RecordRuntime:
                 output_mp4_path=output_mp4,
                 video_codec=str(session["video_codec"]),
                 mode=mode,
+                bitrate_bps=bitrate_bps,
+            )
+        )
+        return clip_model
+
+    def _pick_unique_clip_stem(
+        self,
+        clips_dir: Path,
+        base_stem: str,
+        *,
+        exclude_mp4: Path | None = None,
+    ) -> str:
+        """Pick a non-colliding filename stem (without extension) in ``clips_dir``."""
+        candidate = base_stem
+        suffix_idx = 2
+        while True:
+            mp4 = resolve_safe_subpath(clips_dir, f"{candidate}.mp4")
+            if exclude_mp4 is not None and mp4 == exclude_mp4:
+                return candidate
+            if not mp4.exists():
+                return candidate
+            candidate = f"{base_stem}_{suffix_idx}"
+            suffix_idx += 1
+
+    async def recut_clip(
+        self,
+        clip_id: str,
+        *,
+        start_ms: int,
+        end_ms: int,
+        mode: SliceMode | None = None,
+        create_new: bool = False,
+    ) -> ClipModel:
+        """Adjust a clip's ``[start_ms, end_ms]`` (and optional mode) and re-export from raw."""
+        clip = await clips_repo.get_clip(self.conn, clip_id)
+        if clip is None:
+            raise ResourceNotFoundError(f"未找到切片 {clip_id}")
+
+        session_id = str(clip["session_id"])
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            raise ResourceNotFoundError(f"未找到所属场次 {session_id}")
+        if session["raw_purged"]:
+            raise RecorderStateError("该场次母带已清理，无法微调重切")
+
+        await self.refresh_settings_cache()
+        min_clip_ms = int(round(self._min_clip_sec * 1000))
+        if end_ms <= start_ms or end_ms - start_ms < min_clip_ms:
+            span_sec = (end_ms - start_ms) / 1000.0
+            raise ClipTooShortError(
+                f"重切区间不能小于 {self._min_clip_sec:g} 秒（当前 {span_sec:.2f} 秒）"
+            )
+
+        session_dir = self._resolve_session_dir(session)
+        if not session_dir.is_dir():
+            raise ResourceNotFoundError(f"场次目录不存在：{session_dir.name}")
+
+        # Flush active master part if recutting within an ongoing recording session
+        if self._record_state == "recording" and self._session_id == session_id:
+            await self.master_writer.flush()
+            if self._active_part_id is not None:
+                now_ms = self._current_record_ms()
+                flushed_dur = max(
+                    self.master_writer.duration_ms,
+                    now_ms - self._active_part_logical_start_ms,
+                )
+                await sessions_repo.update_raw_part(
+                    self.conn,
+                    self._active_part_id,
+                    logical_end_ms=self._active_part_logical_start_ms + flushed_dur,
+                    duration_ms=flushed_dur,
+                    size_bytes=self.master_writer.size_bytes,
+                    keyframes_ms=self.master_writer.keyframes_ms,
+                )
+
+        parts = await self._build_slice_parts(session_id, session_dir)
+        # Validate interval overlap up front so caller gets immediate 400 if out of range
+        try:
+            mapped = map_interval_to_parts(start_ms, end_ms, parts)
+        except SliceMappingError as exc:
+            raise ClipTooShortError(str(exc)) from exc
+
+        eff_mode: SliceMode = (
+            mode if mode is not None else ("smart_cut" if clip["mode"] == "smart_cut" else "copy")
+        )
+        bitrate_bps = (
+            self._stream_meta.bitrate_bps
+            if (self._stream_meta is not None and self._session_id == session_id)
+            else 0
+        )
+
+        clips_dir = session_dir / "clips"
+        clips_dir.mkdir(parents=True, exist_ok=True)
+
+        if create_new:
+            seq_no = await clips_repo.next_seq_no(self.conn, session_id)
+            base_stem = f"{seq_no:03d}_{format_ms_hms(start_ms)}-{format_ms_hms(end_ms)}"
+            unique_stem = self._pick_unique_clip_stem(clips_dir, base_stem)
+            file_name = f"{unique_stem}.mp4"
+            orig_title = str(clip["title"] or "").strip()
+            new_title = f"{orig_title} (微调)" if orig_title else ""
+            created = await clips_repo.create_clip(
+                self.conn,
+                session_id=session_id,
+                seq_no=seq_no,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                file_name=file_name,
+                mode=eff_mode,
+                title=new_title,
+                has_gap=mapped.has_gap,
+                gap_ms=mapped.gap_ms,
+                status="queued",
+                clock=self.clock,
+            )
+            clip_model = ClipModel.model_validate(created)
+            output_mp4 = resolve_safe_subpath(clips_dir, file_name)
+        else:
+            updated = await clips_repo.update_clip(
+                self.conn,
+                clip_id,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                mode=eff_mode,
+                has_gap=mapped.has_gap,
+                gap_ms=mapped.gap_ms,
+                status="queued",
+                clear_error=True,
+                clock=self.clock,
+            )
+            assert updated is not None
+            clip_model = ClipModel.model_validate(updated)
+            output_mp4 = resolve_safe_subpath(clips_dir, str(clip["file_name"]))
+
+        await self._on_clip_updated(clip_model)
+
+        self.slicer.enqueue(
+            SliceJob(
+                clip_id=clip_model.id,
+                session_id=session_id,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                parts=parts,
+                output_mp4_path=output_mp4,
+                video_codec=str(session["video_codec"]),
+                mode=eff_mode,
+                bitrate_bps=bitrate_bps,
             )
         )
         return clip_model
@@ -1088,7 +1614,7 @@ class RecordRuntime:
         if session is None:
             raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
         await self.refresh_settings_cache()
-        session_dir = resolve_safe_subpath(self._recordings_root, str(session["dir_rel_path"]))
+        session_dir = self._resolve_session_dir(session)
         if not session_dir.is_dir():
             raise ResourceNotFoundError(f"场次目录不存在：{session_dir.name}")
         return session_dir
@@ -1099,7 +1625,7 @@ class RecordRuntime:
         *,
         kind: Literal["media", "thumb"] = "media",
     ) -> tuple[dict[str, Any], Path]:
-        """Resolve and validate a clip's ``.mp4`` or ``.jpg`` path inside ``recordings_dir``."""
+        """Resolve and validate a clip's ``.mp4`` or ``.jpg`` path inside its session root."""
         clip = await clips_repo.get_clip(self.conn, clip_id)
         if clip is None:
             raise ResourceNotFoundError(f"未找到切片 {clip_id}")
@@ -1107,7 +1633,7 @@ class RecordRuntime:
         if session is None:
             raise ResourceNotFoundError(f"未找到所属场次 {clip['session_id']}")
         await self.refresh_settings_cache()
-        session_dir = resolve_safe_subpath(self._recordings_root, str(session["dir_rel_path"]))
+        session_dir = self._resolve_session_dir(session)
         name = str(clip["file_name"]) if kind == "media" else (clip["thumb_name"] or "")
         if not name:
             msg = "切片缩略图尚未生成" if kind == "thumb" else "切片文件不存在"
@@ -1124,7 +1650,7 @@ class RecordRuntime:
         title: str,
         rename_file: bool = False,
     ) -> ClipModel:
-        """Update clip title (and optionally rename ``.mp4`` / ``.jpg`` on disk)."""
+        """Update clip title and optionally rename ``.mp4`` / ``.jpg`` safely."""
         clip = await clips_repo.get_clip(self.conn, clip_id)
         if clip is None:
             raise ResourceNotFoundError(f"未找到切片 {clip_id}")
@@ -1138,20 +1664,22 @@ class RecordRuntime:
 
         if rename_file and cleaned_title and clip["status"] == "ready":
             await self.refresh_settings_cache()
-            session_dir = resolve_safe_subpath(self._recordings_root, str(session["dir_rel_path"]))
+            session_dir = self._resolve_session_dir(session)
             clips_dir = session_dir / "clips"
             safe_stem = sanitize_filename_component(cleaned_title, fallback="clip", max_len=64)
-            candidate_mp4_name = f"{int(clip['seq_no']):03d}_{safe_stem}.mp4"
+            base_stem = f"{int(clip['seq_no']):03d}_{safe_stem}"
             old_mp4 = resolve_safe_subpath(clips_dir, str(clip["file_name"]))
+            unique_stem = self._pick_unique_clip_stem(clips_dir, base_stem, exclude_mp4=old_mp4)
+            candidate_mp4_name = f"{unique_stem}.mp4"
             new_mp4 = resolve_safe_subpath(clips_dir, candidate_mp4_name)
-            if old_mp4 != new_mp4 and old_mp4.is_file() and not new_mp4.exists():
+            if old_mp4 != new_mp4 and old_mp4.is_file():
                 os.replace(old_mp4, new_mp4)
                 new_file_name = candidate_mp4_name
                 if clip["thumb_name"]:
                     old_thumb = resolve_safe_subpath(clips_dir, str(clip["thumb_name"]))
-                    candidate_thumb_name = f"{new_mp4.stem}.jpg"
+                    candidate_thumb_name = f"{unique_stem}.jpg"
                     new_thumb = resolve_safe_subpath(clips_dir, candidate_thumb_name)
-                    if old_thumb.is_file() and not new_thumb.exists():
+                    if old_thumb.is_file() and old_thumb != new_thumb:
                         os.replace(old_thumb, new_thumb)
                         new_thumb_name = candidate_thumb_name
 
@@ -1178,9 +1706,7 @@ class RecordRuntime:
         if session is not None:
             await self.refresh_settings_cache()
             try:
-                session_dir = resolve_safe_subpath(
-                    self._recordings_root, str(session["dir_rel_path"])
-                )
+                session_dir = self._resolve_session_dir(session)
                 clips_dir = session_dir / "clips"
                 mp4_path = resolve_safe_subpath(clips_dir, str(clip["file_name"]))
                 with contextlib.suppress(OSError):
@@ -1198,16 +1724,19 @@ class RecordRuntime:
         await self._write_session_json(session_id)
 
     async def purge_session_raw(self, session_id: str) -> PurgeRawResponse:
-        """Delete ``raw/*.flv`` files for ``session_id`` while keeping all exported clips intact."""
+        """Delete ``raw/*.flv`` files for ``session_id`` while keeping clips and master MP4."""
         if self._record_state == "recording" and self._session_id == session_id:
             raise RecorderStateError("当前场次正在录制中，无法清理母带")
+        export_task = self._master_export_tasks.get(session_id)
+        if export_task is not None and not export_task.done():
+            raise RecorderStateError("当前场次正在导出整场母带 MP4，请稍后再清理原始母带")
 
         session = await sessions_repo.get_session(self.conn, session_id)
         if session is None:
             raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
 
         await self.refresh_settings_cache()
-        session_dir = resolve_safe_subpath(self._recordings_root, str(session["dir_rel_path"]))
+        session_dir = self._resolve_session_dir(session)
         raw_dir = session_dir / "raw"
 
         freed_bytes = 0
@@ -1238,6 +1767,192 @@ class RecordRuntime:
             removed_files=removed_files,
         )
 
+    async def export_session_master(self, session_id: str) -> SessionSummaryModel:
+        """Start background lossless remux/concat of ``raw/part_*.flv`` into ``master_*.mp4``."""
+        if self._record_state == "recording" and self._session_id == session_id:
+            raise RecorderStateError("当前场次正在录制中，请先停止录制后再导出整场母带")
+
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
+        if session["raw_purged"]:
+            raise RecorderStateError("该场次母带已清理，无法导出整场母带 MP4")
+
+        existing_task = self._master_export_tasks.get(session_id)
+        if (
+            session["master_export_status"] == "exporting"
+            and existing_task is not None
+            and not existing_task.done()
+        ):
+            return SessionSummaryModel.model_validate(session)
+
+        await self.refresh_settings_cache()
+        session_dir = self._resolve_session_dir(session)
+        if not session_dir.is_dir():
+            raise ResourceNotFoundError(f"场次目录不存在：{session_dir.name}")
+
+        parts = await self._build_slice_parts(session_id, session_dir)
+        valid_parts = tuple(
+            p for p in parts if p.file_path.is_file() and p.file_path.stat().st_size > 0
+        )
+        if not valid_parts:
+            raise RecorderStateError("未找到可用的原始母带分段文件")
+
+        safe_title = sanitize_filename_component(
+            str(session["room_title"]),
+            fallback=str(session["room_id"] or "session"),
+            max_len=40,
+        )
+        mp4_name = f"master_{safe_title}.mp4"
+        output_mp4 = resolve_safe_subpath(session_dir, mp4_name)
+        video_codec = str(session["video_codec"])
+
+        updated = await sessions_repo.update_session(
+            self.conn,
+            session_id,
+            master_mp4_name=mp4_name,
+            master_export_status="exporting",
+            clear_master_export_error=True,
+            clock=self.clock,
+        )
+        assert updated is not None
+        await self._write_session_json(session_id)
+        self._publish_session_master_updated(
+            session_id=session_id,
+            status="exporting",
+            mp4_name=mp4_name,
+            error=None,
+        )
+
+        async def _run_export() -> None:
+            try:
+                await export_master_mp4(
+                    parts=valid_parts,
+                    output_mp4_path=output_mp4,
+                    video_codec=video_codec,
+                    temp_tag=session_id,
+                )
+            except asyncio.CancelledError:
+                log.info("Master export for session %s cancelled", session_id)
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Master export failed for session %s: %s", session_id, exc)
+                await sessions_repo.update_session(
+                    self.conn,
+                    session_id,
+                    master_export_status="failed",
+                    master_export_error=str(exc),
+                    clock=self.clock,
+                )
+                await self._write_session_json(session_id)
+                self._publish_session_master_updated(
+                    session_id=session_id,
+                    status="failed",
+                    mp4_name=mp4_name,
+                    error=str(exc),
+                )
+                return
+
+            await sessions_repo.update_session(
+                self.conn,
+                session_id,
+                master_mp4_name=mp4_name,
+                master_export_status="ready",
+                clear_master_export_error=True,
+                clock=self.clock,
+            )
+            await self._write_session_json(session_id)
+            self._publish_session_master_updated(
+                session_id=session_id,
+                status="ready",
+                mp4_name=mp4_name,
+                error=None,
+            )
+
+        task = asyncio.get_running_loop().create_task(
+            _run_export(), name=f"master-export-{session_id}"
+        )
+        self._master_export_tasks[session_id] = task
+
+        def _cleanup_master_task(_t: asyncio.Task[None]) -> None:
+            self._master_export_tasks.pop(session_id, None)
+
+        task.add_done_callback(_cleanup_master_task)
+        return SessionSummaryModel.model_validate(updated)
+
+    async def resolve_session_master_file(self, session_id: str) -> tuple[dict[str, Any], Path]:
+        """Resolve and validate the exported ``master_*.mp4`` file for ``session_id``."""
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
+        mp4_name = session.get("master_mp4_name")
+        if not mp4_name or session.get("master_export_status") != "ready":
+            raise ResourceNotFoundError("整场母带 MP4 尚未导出就绪")
+        await self.refresh_settings_cache()
+        session_dir = self._resolve_session_dir(session)
+        target = resolve_safe_subpath(session_dir, str(mp4_name))
+        if not target.is_file():
+            raise ResourceNotFoundError(f"整场母带 MP4 文件不存在：{target.name}")
+        return session, target
+
+    async def delete_session(self, session_id: str) -> None:
+        """Delete a completed session's DB rows (cascade) and its entire on-disk directory."""
+        if self._record_state == "recording" and self._session_id == session_id:
+            raise RecorderStateError("当前场次正在录制中，无法删除")
+        export_task = self._master_export_tasks.get(session_id)
+        if export_task is not None and not export_task.done():
+            raise RecorderStateError("当前场次正在导出整场母带，请稍后再删除")
+
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
+
+        await self.refresh_settings_cache()
+        session_dir = self._resolve_session_dir(session)
+        if session_dir.exists():
+            await asyncio.to_thread(shutil.rmtree, session_dir, True)
+
+        await sessions_repo.delete_session(self.conn, session_id)
+        if self._session_id == session_id:
+            self._session_id = None
+            self._session_dir = None
+            self._session_dir_rel = None
+            self._marks.clear()
+            self._gaps.clear()
+            self._clips.clear()
+
+    async def purge_expired_raw_sessions(self) -> list[str]:
+        """Auto-purge ``raw/*.flv`` for completed sessions older than ``raw_retention_days``."""
+        await self.refresh_settings_cache()
+        days = self._raw_retention_days
+        if days <= 0:
+            return []
+
+        cutoff = self.clock.now() - timedelta(days=days)
+        cutoff_iso = format_utc_iso(cutoff)
+        candidates = await sessions_repo.list_expired_raw_sessions(
+            self.conn, cutoff_iso=cutoff_iso
+        )
+        purged_ids: list[str] = []
+        for session in candidates:
+            sid = str(session["id"])
+            if self._record_state == "recording" and self._session_id == sid:
+                continue
+            try:
+                res = await self.purge_session_raw(sid)
+                purged_ids.append(sid)
+                log.info(
+                    "Auto-purged expired raw files for session %s (retention=%dd, "
+                    "removed=%d, freed=%d bytes)",
+                    sid,
+                    days,
+                    res.removed_files,
+                    res.freed_bytes,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Failed auto-purging expired raw session %s: %s", sid, exc)
+        return purged_ids
+
     async def disconnect(self) -> SessionSnapshotModel:
         """Auto-stop active recording (saving tail), stop ingest pipe, and return idle snapshot."""
         async with self._op_lock:
@@ -1248,15 +1963,17 @@ class RecordRuntime:
             return self.snapshot()
 
     async def simulate_drop(self, duration_sec: float = 5.0) -> None:
-        """Sim-mode helper: drop the active FLV pipe for ``duration_sec`` and reconnect."""
+        """Sim-mode helper: drop the active FLV pipe (even while recording) and auto-rollover."""
         if not self.config.is_sim:
             raise RuntimeError("simulate_drop is only supported in sim mode")
         async with self._op_lock:
             if self._connection_state != "previewing" or self._source is None:
                 raise RuntimeError("当前未处于预览连接状态，无法模拟断流")
+            self._sim_drop_active = True
             source = self._source
             await self._stop_pipe_and_pump()
             self.stream_hub.reset()
+            gap_start_ms, gap_start_mono = await self._finalize_active_part_for_drop_unlocked()
             self._connection_state = "reconnecting"
             self._publish_session_state()
             self._publish_alert(
@@ -1275,7 +1992,12 @@ class RecordRuntime:
                             return
                         pipe = await self._start_pipe_for_source(source)
                         self._pipe = pipe
+                        await self._open_reconnected_part_unlocked(
+                            gap_start_ms=gap_start_ms,
+                            gap_start_mono=gap_start_mono,
+                        )
                         self._connection_state = "previewing"
+                        self._sim_drop_active = False
                         self._pump_task = asyncio.get_running_loop().create_task(
                             self._pump_flv(pipe)
                         )
@@ -1291,10 +2013,20 @@ class RecordRuntime:
                     raise
                 except Exception as exc:  # noqa: BLE001
                     log.warning("Sim drop recovery failed: %s", exc)
+                finally:
+                    self._sim_drop_active = False
 
             self._drop_task = asyncio.get_running_loop().create_task(_recover())
 
     async def shutdown(self) -> None:
-        """Disconnect active room (saving active recording) and drain ClipSlicer workers."""
+        """Disconnect active room (saving active recording) and drain background tasks."""
         await self.disconnect()
+        if self._master_export_tasks:
+            tasks = tuple(self._master_export_tasks.values())
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self._master_export_tasks.clear()
         await self.slicer.shutdown(wait_timeout_sec=10.0)

@@ -69,6 +69,13 @@ def create_app(
             pipe_factory=pipe_factory,
         )
         await runtime.refresh_settings_cache()
+        purged = await runtime.purge_expired_raw_sessions()
+        if purged:
+            log.info(
+                "Startup auto-purged raw FLV for %d expired session(s): %s",
+                len(purged),
+                purged,
+            )
 
         app.state.config = cfg
         app.state.clock = clk

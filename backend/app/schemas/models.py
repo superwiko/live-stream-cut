@@ -14,6 +14,7 @@ ConnectionState = Literal["idle", "connecting", "previewing", "reconnecting", "e
 RecordState = Literal["stopped", "recording"]
 SessionStatus = Literal["recording", "stopped", "ended", "crash_recovered"]
 ClipStatus = Literal["queued", "exporting", "ready", "failed"]
+MasterExportStatus = Literal["idle", "exporting", "ready", "failed"]
 MarkKind = Literal["cut", "skip"]
 
 
@@ -106,6 +107,7 @@ class SessionSummaryModel(BaseModel):
     room_ref: str
     room_title: str = ""
     dir_rel_path: str
+    base_dir: str = ""
     orientation: Orientation
     width: int
     height: int
@@ -119,6 +121,9 @@ class SessionSummaryModel(BaseModel):
     status: SessionStatus
     duration_ms: int = 0
     raw_purged: bool = False
+    master_mp4_name: str | None = None
+    master_export_status: MasterExportStatus = "idle"
+    master_export_error: str | None = None
     started_at: str
     ended_at: str | None = None
     created_at: str
@@ -195,6 +200,18 @@ class ClipUpdateRequest(BaseModel):
     rename_file: bool = False
 
 
+class ClipRecutRequest(BaseModel):
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(gt=0)
+    mode: SliceMode | None = None
+    create_new: bool = False
+
+
+class PickDirectoryResponse(BaseModel):
+    path: str | None = None
+    cancelled: bool = False
+
+
 class PurgeRawResponse(BaseModel):
     session_id: str
     freed_bytes: int
@@ -211,6 +228,7 @@ def _default_backoff() -> list[int | float]:
 
 class SettingsModel(BaseModel):
     recordings_dir: str
+    default_recordings_dir: str = ""
     slice_mode: SliceMode = "copy"
     min_clip_sec: float = 1.0
     auto_export_tail: bool = True
@@ -218,6 +236,7 @@ class SettingsModel(BaseModel):
     disk_warn_gb: float = 5.0
     disk_stop_gb: float = 1.0
     reconnect_backoff_sec: list[int | float] = Field(default_factory=_default_backoff)
+    raw_retention_days: int = 0
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -229,6 +248,7 @@ class SettingsUpdateRequest(BaseModel):
     disk_warn_gb: float | None = Field(default=None, ge=0.5)
     disk_stop_gb: float | None = Field(default=None, ge=0.2)
     reconnect_backoff_sec: list[int | float] | None = None
+    raw_retention_days: int | None = Field(default=None, ge=0, le=3650)
 
 
 class ToolCheckModel(BaseModel):

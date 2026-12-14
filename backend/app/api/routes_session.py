@@ -6,6 +6,7 @@ import asyncio
 import platform
 
 from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi.responses import FileResponse
 
 from app.repositories import clips_repo, sessions_repo
 from app.schemas.models import (
@@ -173,3 +174,75 @@ async def purge_session_raw(session_id: str, request: Request) -> PurgeRawRespon
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except PathSecurityError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.post("/sessions/{session_id}/export-master", response_model=SessionSummaryModel)
+async def export_session_master(session_id: str, request: Request) -> SessionSummaryModel:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        return await rt.export_session_master(session_id)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RecorderStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.get("/sessions/{session_id}/master/media")
+async def get_session_master_media(session_id: str, request: Request) -> FileResponse:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        session, mp4_path = await rt.resolve_session_master_file(session_id)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    return FileResponse(
+        path=mp4_path,
+        media_type="video/mp4",
+        filename=str(session.get("master_mp4_name") or mp4_path.name),
+    )
+
+
+@router.post("/sessions/{session_id}/master/reveal", response_model=OkResponse)
+async def reveal_session_master(session_id: str, request: Request) -> OkResponse:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        _, mp4_path = await rt.resolve_session_master_file(session_id)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    if platform.system() != "Darwin":
+        raise HTTPException(status_code=501, detail="当前系统不支持 Finder 定位文件")
+
+    proc = await asyncio.create_subprocess_exec(
+        "open",
+        "-R",
+        str(mp4_path),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+    if proc.returncode != 0:
+        err = stderr_bytes.decode("utf-8", errors="replace").strip()
+        raise HTTPException(status_code=500, detail=f"Finder 定位失败：{err or proc.returncode}")
+    return OkResponse(ok=True)
+
+
+@router.delete("/sessions/{session_id}", response_model=OkResponse)
+async def delete_session(session_id: str, request: Request) -> OkResponse:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        await rt.delete_session(session_id)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RecorderStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return OkResponse(ok=True)

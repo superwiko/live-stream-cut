@@ -85,7 +85,6 @@ interface SettingsFormState {
   asr_model_name: string;
   asr_hotwords_text: string;
   asr_auto_transcribe: boolean;
-  update_repo: string;
 }
 
 interface SettingsPageProps {
@@ -222,7 +221,6 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
       asr_model_name: d.asr_model_name || "Qwen3-ASR-1.7B-6bit",
       asr_hotwords_text: (d.asr_hotwords ?? []).join("\n"),
       asr_auto_transcribe: Boolean(d.asr_auto_transcribe),
-      update_repo: d.update_repo ?? "",
     });
   }, [settingsQuery.data]);
 
@@ -348,17 +346,6 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
     },
   });
 
-  const saveUpdateRepoMutation = useMutation({
-    mutationFn: (repo: string) => api.settings.update({ update_repo: repo }),
-    onSuccess: (updated) => {
-      queryClient.setQueryData(["settings"], updated);
-      toast.success("更新仓库配置已保存");
-    },
-    onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "保存更新仓库配置失败");
-    },
-  });
-
   const startAsrDownloadMutation = useMutation({
     mutationFn: () => api.settings.downloadAsrModels({ use_mirror: useMirror }),
     onSuccess: (status) => {
@@ -468,7 +455,6 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
       asr_model_name: FIXED_ASR_MODEL_NAME,
       asr_hotwords: parsedHotwords,
       asr_auto_transcribe: form.asr_auto_transcribe,
-      update_repo: form.update_repo.trim(),
     });
   };
 
@@ -555,10 +541,6 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
   const asrModelStatus = asrModelStatusQuery.data;
   const browserInstallStatus = setupStatusQuery.data?.browser;
   const savedRecordingsDir = settingsQuery.data?.recordings_dir ?? "";
-  const savedUpdateRepo = (settingsQuery.data?.update_repo ?? "").trim();
-  const isUpdateRepoDirty = Boolean(
-    form && settingsQuery.data && form.update_repo.trim() !== savedUpdateRepo
-  );
   const currentVersionTag = formatVersionTag(updateResult?.current_version);
   const defaultRecordingsDir = settingsQuery.data?.default_recordings_dir ?? "";
   const defaultAsrModelsDir = settingsQuery.data?.default_asr_models_dir ?? "";
@@ -626,7 +608,12 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
             data-testid="section-app-update"
             className="rounded-xl border border-line bg-surface-panel p-5 shadow-sm"
           >
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
+            <div
+              className={cn(
+                "flex flex-wrap items-center justify-between gap-3",
+                updateResult ? "border-b border-line pb-3" : ""
+              )}
+            >
               <div className="flex items-center gap-2">
                 <ArrowUpCircle className="h-4 w-4 text-ink-secondary" />
                 <div>
@@ -640,98 +627,43 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
                     </span>
                   </div>
                   <p className="text-[12px] text-ink-muted">
-                    通过 GitHub Releases 检测新版本，或随时重新打开首次启动环境向导
+                    检测 GitHub Releases 最新版本，或随时重新打开环境引导向导
                   </p>
                 </div>
               </div>
 
-              {onOpenSetupWizard ? (
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  data-testid="btn-open-setup-wizard"
-                  onClick={onOpenSetupWizard}
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-surface-elevated px-3 text-[12px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink"
+                  data-testid="btn-check-update"
+                  disabled={checkUpdateMutation.isPending}
+                  onClick={() => checkUpdateMutation.mutate(undefined)}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 disabled:opacity-50"
                 >
-                  <Wand2 className="h-3.5 w-3.5" />
-                  <span>重新打开环境向导</span>
+                  {checkUpdateMutation.isPending ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  <span>检查更新</span>
                 </button>
-              ) : null}
-            </div>
-
-            <div className="mt-4 space-y-3">
-              <div>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label
-                    htmlFor="update-repo"
-                    className="block text-[12.5px] font-medium text-ink"
-                  >
-                    GitHub Releases 仓库
-                  </label>
-                  {isUpdateRepoDirty ? (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
-                      <AlertTriangle className="h-3 w-3" />
-                      <span>待保存</span>
-                    </span>
-                  ) : null}
-                </div>
-                <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                  <input
-                    id="update-repo"
-                    data-testid="input-update-repo"
-                    type="text"
-                    value={form?.update_repo ?? ""}
-                    disabled={!form}
-                    onChange={(e) => {
-                      if (!form) return;
-                      setForm({ ...form, update_repo: e.target.value });
-                      setSaveMessage(null);
-                    }}
-                    placeholder="owner/repo，例如 yourname/live-stream-cut"
-                    className={cn(
-                      "h-9 min-w-[240px] flex-1 rounded-lg border bg-surface-elevated px-3 font-mono text-[12.5px] text-ink placeholder:font-sans placeholder:text-ink-muted outline-none focus:border-accent focus:bg-white disabled:opacity-60",
-                      isUpdateRepoDirty ? "border-amber-400 bg-amber-50/40" : "border-line"
-                    )}
-                  />
-                  {isUpdateRepoDirty && form ? (
-                    <button
-                      type="button"
-                      data-testid="btn-save-update-repo"
-                      disabled={saveUpdateRepoMutation.isPending}
-                      onClick={() => saveUpdateRepoMutation.mutate(form.update_repo.trim())}
-                      className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-line-strong bg-white px-3 text-[12px] font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
-                    >
-                      {saveUpdateRepoMutation.isPending ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Save className="h-3.5 w-3.5" />
-                      )}
-                      <span>保存</span>
-                    </button>
-                  ) : null}
+                {onOpenSetupWizard ? (
                   <button
                     type="button"
-                    data-testid="btn-check-update"
-                    disabled={checkUpdateMutation.isPending}
-                    onClick={() =>
-                      checkUpdateMutation.mutate(form?.update_repo.trim() || undefined)
-                    }
-                    className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 disabled:opacity-50"
+                    data-testid="btn-open-setup-wizard"
+                    onClick={onOpenSetupWizard}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-surface-elevated px-3 text-[12px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink"
                   >
-                    {checkUpdateMutation.isPending ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <RefreshCw className="h-3.5 w-3.5" />
-                    )}
-                    <span>检查更新</span>
+                    <Wand2 className="h-3.5 w-3.5" />
+                    <span>重新打开环境向导</span>
                   </button>
-                </div>
-                <p className="mt-1 text-[11.5px] text-ink-muted">
-                  仓库地址可随下方「保存设置」一并持久化，也可输入后直接点击「检查更新」即时检测
-                </p>
+                ) : null}
               </div>
+            </div>
 
-              {updateResult ? (
-                updateResult.has_update ? (
+            {updateResult ? (
+              <div className="mt-3">
+                {updateResult.has_update ? (
                   <div
                     data-testid="card-update-available"
                     className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/80 p-4"
@@ -838,9 +770,9 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
                       ) : null}
                     </div>
                   </div>
-                )
-              ) : null}
-            </div>
+                )}
+              </div>
+            ) : null}
           </section>
 
           {/* 1. Storage & Recording Parameters */}

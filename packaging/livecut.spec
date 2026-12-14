@@ -297,18 +297,20 @@ coll = COLLECT(
     name="LiveCut",
 )
 
+APP_VERSION = os.environ.get("LIVE_CUT_VERSION", "0.1.0").strip() or "0.1.0"
+
 app = BUNDLE(
     coll,
     name="LiveCut.app",
     icon=str(ICON_PATH),
     bundle_identifier="com.livecut.desktop",
-    version="1.0.0",
+    version=APP_VERSION,
     info_plist={
         "CFBundleName": "LiveCut",
         "CFBundleDisplayName": "LiveCut",
         "CFBundleIdentifier": "com.livecut.desktop",
-        "CFBundleVersion": "1.0.0",
-        "CFBundleShortVersionString": "1.0.0",
+        "CFBundleVersion": APP_VERSION,
+        "CFBundleShortVersionString": APP_VERSION,
         "CFBundlePackageType": "APPL",
         "NSHighResolutionCapable": True,
         "LSUIElement": False,

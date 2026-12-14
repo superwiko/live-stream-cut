@@ -19,6 +19,7 @@ from app.schemas.models import BrowserInstallState, BrowserInstallStatusModel
 log = logging.getLogger("browser_installer")
 
 ESTIMATED_CHROMIUM_SIZE_MB = 160
+PLAYWRIGHT_CHINA_MIRROR_HOST = "https://npmmirror.com/mirrors/playwright"
 _PERCENT_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)\s*%")
 
 ProgressCallback = Callable[[float, str], None]
@@ -77,26 +78,15 @@ async def _reap_process(proc: asyncio.subprocess.Process, *, grace_sec: float = 
         await proc.wait()
 
 
-async def _default_install_chromium(
-    target_browsers_dir: Path,
+async def _run_playwright_install_once(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    source_label: str,
     on_progress: ProgressCallback,
     cancel_event: asyncio.Event,
 ) -> None:
-    """Invoke Playwright's bundled driver CLI to install Chromium into ``target_browsers_dir``.
-
-    Preserves system proxy environment variables so corporate/domestic proxies work during download.
-    """
-    if cancel_event.is_set():
-        raise BrowserInstallCancelledError("已取消内置 Chromium 安装")
-
-    target_browsers_dir.mkdir(parents=True, exist_ok=True)
-    cmd = resolve_playwright_driver_cmd()
-
-    # Preserve system proxy settings (do NOT strip_proxy_env) for downloading Chromium.
-    env = dict(os.environ)
-    env["PLAYWRIGHT_BROWSERS_PATH"] = str(target_browsers_dir.expanduser().resolve())
-
-    on_progress(0.0, "正在启动 Playwright Chromium 安装程序…")
+    on_progress(0.0, f"正在通过{source_label}启动内置 Chromium 安装…")
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdin=asyncio.subprocess.DEVNULL,
@@ -136,9 +126,12 @@ async def _default_install_chromium(
                     pct = extract_progress_percent(cleaned)
                     if pct is not None:
                         capped = min(99.0, pct)
-                        on_progress(capped, f"正在下载内置 Chromium（{capped:.0f}%）…")
+                        on_progress(
+                            capped,
+                            f"正在通过{source_label}下载内置 Chromium（{capped:.0f}%）…",
+                        )
                     elif "downloading" in cleaned.lower():
-                        on_progress(0.0, "正在下载内置 Chromium…")
+                        on_progress(0.0, f"正在通过{source_label}下载内置 Chromium…")
 
         if buffer.strip():
             cleaned = buffer.strip()
@@ -146,7 +139,7 @@ async def _default_install_chromium(
             pct = extract_progress_percent(cleaned)
             if pct is not None:
                 capped = min(99.0, pct)
-                on_progress(capped, f"正在下载内置 Chromium（{capped:.0f}%）…")
+                on_progress(capped, f"正在通过{source_label}下载内置 Chromium（{capped:.0f}%）…")
 
         rc = await proc.wait()
         if cancel_event.is_set():
@@ -161,6 +154,69 @@ async def _default_install_chromium(
         cancel_watcher.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await cancel_watcher
+
+
+async def _default_install_chromium(
+    target_browsers_dir: Path,
+    on_progress: ProgressCallback,
+    cancel_event: asyncio.Event,
+) -> None:
+    """Invoke Playwright's bundled driver CLI to install Chromium into ``target_browsers_dir``.
+
+    Tries China domestic npmmirror first (no VPN required) and falls back to the official CDN.
+    Preserves system proxy environment variables so corporate/local proxies also work.
+    """
+    if cancel_event.is_set():
+        raise BrowserInstallCancelledError("已取消内置 Chromium 安装")
+
+    target_browsers_dir.mkdir(parents=True, exist_ok=True)
+    cmd = resolve_playwright_driver_cmd()
+
+    # Preserve system proxy settings (do NOT strip_proxy_env) for downloading Chromium.
+    base_env = dict(os.environ)
+    base_env["PLAYWRIGHT_BROWSERS_PATH"] = str(target_browsers_dir.expanduser().resolve())
+
+    # If the user explicitly configured PLAYWRIGHT_DOWNLOAD_HOST, honor it directly.
+    if base_env.get("PLAYWRIGHT_DOWNLOAD_HOST", "").strip():
+        await _run_playwright_install_once(
+            cmd,
+            env=base_env,
+            source_label="自定义源",
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
+        return
+
+    attempts: list[tuple[str, str | None]] = [
+        ("国内镜像", PLAYWRIGHT_CHINA_MIRROR_HOST),
+        ("官方源", None),
+    ]
+    last_err: Exception | None = None
+    for idx, (label, host_override) in enumerate(attempts):
+        if cancel_event.is_set():
+            raise BrowserInstallCancelledError("已取消内置 Chromium 安装")
+        attempt_env = dict(base_env)
+        if host_override is not None:
+            attempt_env["PLAYWRIGHT_DOWNLOAD_HOST"] = host_override
+        else:
+            attempt_env.pop("PLAYWRIGHT_DOWNLOAD_HOST", None)
+        try:
+            await _run_playwright_install_once(
+                cmd,
+                env=attempt_env,
+                source_label=label,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            )
+            return
+        except (asyncio.CancelledError, BrowserInstallCancelledError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            log.warning("Chromium install failed via %s: %s", label, exc)
+            if idx + 1 < len(attempts):
+                on_progress(0.0, f"{label}下载失败，正在回退官方源重试…")
+    raise RuntimeError(str(last_err or "内置 Chromium 安装失败"))
 
 
 class BrowserInstaller:

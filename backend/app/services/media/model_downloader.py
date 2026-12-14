@@ -31,9 +31,15 @@ QWEN_17B_REPO = "mlx-community/Qwen3-ASR-1.7B-6bit"
 QWEN_17B_DIRNAME = DEFAULT_ASR_MODEL_NAME
 HF_MIRROR_ENDPOINT = "https://hf-mirror.com"
 HF_OFFICIAL_ENDPOINT = "https://huggingface.co"
+SILERO_VAD_MIRROR_URL = (
+    "https://hf-mirror.com/onnx-community/silero-vad/resolve/main/onnx/model.onnx"
+)
+SILERO_VAD_OFFICIAL_URL = (
+    "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
+)
 SILERO_VAD_URLS: tuple[str, ...] = (
-    "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx",
-    "https://hf-mirror.com/onnx-community/silero-vad/resolve/main/onnx/model.onnx",
+    SILERO_VAD_MIRROR_URL,
+    SILERO_VAD_OFFICIAL_URL,
 )
 
 ESTIMATED_QWEN_17B_BYTES = 1_980_000_000
@@ -442,8 +448,13 @@ class AsrModelDownloader:
                         last_emit_mono = now
                         self._emit_status(models_dir)
 
+                vad_urls = (
+                    (SILERO_VAD_MIRROR_URL, SILERO_VAD_OFFICIAL_URL)
+                    if use_mirror
+                    else (SILERO_VAD_OFFICIAL_URL, SILERO_VAD_MIRROR_URL)
+                )
                 last_vad_err: Exception | None = None
-                for idx, url in enumerate(SILERO_VAD_URLS):
+                for idx, url in enumerate(vad_urls):
                     if cancel_event.is_set():
                         raise ModelDownloadCancelledError("模型下载已取消")
                     try:
@@ -457,8 +468,12 @@ class AsrModelDownloader:
                     except Exception as exc:  # noqa: BLE001
                         last_vad_err = exc
                         log.warning("Silero VAD download failed from %s: %s", url, exc)
-                        if idx + 1 < len(SILERO_VAD_URLS):
-                            self._message = "Silero VAD 主源失败，正在切换镜像源重试…"
+                        if idx + 1 < len(vad_urls):
+                            self._message = (
+                                "Silero VAD 国内镜像失败，正在回退官方源重试…"
+                                if use_mirror
+                                else "Silero VAD 官方源失败，正在切换国内镜像重试…"
+                            )
                             self._emit_status(models_dir)
 
                 if not _is_vad_ready(models_dir):

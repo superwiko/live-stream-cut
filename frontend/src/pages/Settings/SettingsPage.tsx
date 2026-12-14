@@ -52,7 +52,7 @@ const RETENTION_PRESETS = [
 
 const FIXED_ASR_MODEL_NAME = "Qwen3-ASR-1.7B-6bit";
 const MAX_ASR_HOTWORDS = 150;
-const FALLBACK_APP_VERSION = "1.0.0";
+const FALLBACK_APP_VERSION = "0.1.0";
 
 function formatVersionTag(version: string | null | undefined): string {
   const cleaned = (version || FALLBACK_APP_VERSION).trim().replace(/^[vV]+/, "");

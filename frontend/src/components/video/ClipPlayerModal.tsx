@@ -1,55 +1,96 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Captions,
   Clock,
   Film,
   FolderSearch,
   HardDrive,
   Loader2,
   Monitor,
+  PanelRightClose,
+  PanelRightOpen,
   Smartphone,
   Sparkles,
   X,
 } from "lucide-react";
 
+import {
+  findActiveSubtitleSegment,
+  SubtitlePanel,
+  useSubtitleDetail,
+  type SubtitleTarget,
+} from "@/components/video/SubtitlePanel";
 import { api, ApiError } from "@/lib/api";
 import { cn, formatBytes, formatDurationMs } from "@/lib/format";
 import { toast } from "@/store/useToastStore";
 import type { Clip, Orientation } from "@/types/api";
 
+export type { SubtitleTarget };
+
+interface ClipPlayerModalCommonProps {
+  orientation?: Orientation;
+  resolution?: string;
+  subtitleTarget?: SubtitleTarget;
+  defaultSubtitlesOpen?: boolean;
+  onClose: () => void;
+}
+
 export type ClipPlayerModalProps =
-  | {
+  | (ClipPlayerModalCommonProps & {
       clip: Clip | null;
       mediaUrl?: undefined;
       title?: undefined;
       subtitle?: undefined;
       badge?: undefined;
-      orientation?: Orientation;
-      resolution?: string;
-      onClose: () => void;
       onReveal?: (clip: Clip) => Promise<void> | void;
-    }
-  | {
+    })
+  | (ClipPlayerModalCommonProps & {
       clip?: null | undefined;
       mediaUrl: string | null;
       title: string;
       subtitle?: string;
       badge?: string;
-      orientation?: Orientation;
-      resolution?: string;
-      onClose: () => void;
       onReveal?: () => Promise<void> | void;
-    };
+    });
 
 export function ClipPlayerModal(props: ClipPlayerModalProps) {
-  const { orientation = "landscape", resolution, onClose } = props;
+  const {
+    orientation = "landscape",
+    resolution,
+    subtitleTarget,
+    defaultSubtitlesOpen = true,
+    onClose,
+  } = props;
+
   const [revealing, setRevealing] = useState(false);
+  const [subtitlesOpen, setSubtitlesOpen] = useState(defaultSubtitlesOpen);
+  const [ccEnabled, setCcEnabled] = useState(true);
+  const [currentTimeMs, setCurrentTimeMs] = useState<number>(0);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
 
   const activeClip = props.clip ?? null;
+  // Key video playback strictly on media-content attributes so subtitle status updates
+  // or title edits never reload <video> and reset playback back to 00:00.
+  const mediaFingerprint = activeClip
+    ? `${activeClip.file_name}-${activeClip.size_bytes}-${activeClip.start_ms}-${activeClip.end_ms}-${activeClip.mode}`
+    : "";
   const activeMediaUrl = activeClip
-    ? api.clips.mediaUrl(activeClip.id, activeClip.updated_at)
+    ? api.clips.mediaUrl(activeClip.id, mediaFingerprint)
     : (props.mediaUrl ?? null);
   const isOpen = Boolean(activeClip || activeMediaUrl);
+
+  const videoKey = activeClip
+    ? `${activeClip.id}-${mediaFingerprint}`
+    : (activeMediaUrl ?? "");
+
+  // Reset playback time & panel state when opening a different media item
+  useEffect(() => {
+    if (!isOpen) return;
+    setCurrentTimeMs(0);
+    setSubtitlesOpen(defaultSubtitlesOpen);
+  }, [isOpen, videoKey, defaultSubtitlesOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -64,16 +105,40 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
     return () => window.removeEventListener("keydown", handleKeyDown, true);
   }, [isOpen, onClose]);
 
+  const subtitleQuery = useSubtitleDetail(subtitleTarget, isOpen && Boolean(subtitleTarget));
+  const subtitleDetail = subtitleQuery.data;
+  const subtitleSegments = subtitleDetail?.segments ?? [];
+  const subtitleReady =
+    (subtitleDetail?.subtitle_status ?? subtitleTarget?.status) === "ready" &&
+    subtitleSegments.length > 0;
+  const activeCcSegment =
+    subtitleReady && ccEnabled
+      ? findActiveSubtitleSegment(subtitleSegments, currentTimeMs)
+      : null;
+
   if (!isOpen || !activeMediaUrl) return null;
 
   const isPortrait = orientation === "portrait";
+  const hasSubtitlePanel = Boolean(subtitleTarget);
+  const showSubtitlePanel = hasSubtitlePanel && subtitlesOpen;
   const displayTitle = activeClip
     ? activeClip.title || activeClip.file_name
     : (props.title ?? "视频回放");
-  const videoKey = activeClip
-    ? `${activeClip.id}-${activeClip.updated_at}`
-    : activeMediaUrl;
   const canReveal = Boolean(activeClip || props.onReveal);
+
+  const handleTimeSync = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    setCurrentTimeMs(Math.round(video.currentTime * 1000));
+  };
+
+  const handleSeekToMs = (startMs: number) => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.currentTime = Math.max(0, startMs / 1000);
+    setCurrentTimeMs(startMs);
+    void video.play().catch(() => undefined);
+  };
 
   const handleReveal = async () => {
     if (revealing || !canReveal) return;
@@ -109,8 +174,14 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
       <div
         onClick={(e) => e.stopPropagation()}
         className={cn(
-          "flex max-h-[92vh] w-full flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 text-zinc-100 shadow-2xl",
-          isPortrait ? "max-w-[500px]" : "max-w-4xl"
+          "flex max-h-[92vh] w-full flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 text-zinc-100 shadow-2xl transition-[max-width] duration-200",
+          showSubtitlePanel
+            ? isPortrait
+              ? "max-w-4xl"
+              : "max-w-6xl"
+            : isPortrait
+              ? "max-w-[500px]"
+              : "max-w-4xl"
         )}
       >
         {/* Top bar */}
@@ -143,33 +214,104 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
             ) : null}
           </div>
 
-          <button
-            type="button"
-            data-testid="btn-close-player-modal"
-            onClick={onClose}
-            aria-label="关闭回放弹窗"
-            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/10 hover:text-white"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {subtitleReady ? (
+              <button
+                type="button"
+                data-testid="btn-toggle-cc-overlay"
+                onClick={() => setCcEnabled((v) => !v)}
+                title={ccEnabled ? "隐藏画面底部悬浮字幕" : "显示画面底部悬浮字幕"}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1 rounded-lg border px-2 font-mono text-[11px] font-semibold transition-colors",
+                  ccEnabled
+                    ? "border-emerald-400/40 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
+                    : "border-white/10 bg-white/5 text-zinc-400 hover:bg-white/10 hover:text-zinc-200"
+                )}
+              >
+                <Captions className="h-3.5 w-3.5" />
+                <span>CC</span>
+              </button>
+            ) : null}
+
+            {hasSubtitlePanel ? (
+              <button
+                type="button"
+                data-testid="btn-toggle-subtitle-panel"
+                onClick={() => setSubtitlesOpen((v) => !v)}
+                title={subtitlesOpen ? "收起离线字幕面板" : "展开离线字幕面板"}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors",
+                  subtitlesOpen
+                    ? "border-white/20 bg-white/15 text-white hover:bg-white/20"
+                    : "border-white/10 bg-white/5 text-zinc-300 hover:bg-white/15 hover:text-white"
+                )}
+              >
+                {subtitlesOpen ? (
+                  <PanelRightClose className="h-3.5 w-3.5" />
+                ) : (
+                  <PanelRightOpen className="h-3.5 w-3.5" />
+                )}
+                <span>字幕</span>
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              data-testid="btn-close-player-modal"
+              onClick={onClose}
+              aria-label="关闭回放弹窗"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
-        {/* Video stage */}
-        <div className="relative flex min-h-0 flex-1 items-center justify-center bg-black p-3">
-          <video
-            key={videoKey}
-            data-testid="clip-player-video"
-            src={activeMediaUrl}
-            controls
-            autoPlay
-            playsInline
-            className={cn(
-              "rounded-lg bg-black object-contain outline-none",
-              isPortrait
-                ? "max-h-[70vh] w-auto max-w-full"
-                : "max-h-[68vh] w-full max-w-full"
-            )}
-          />
+        {/* Main body: Video Stage + Collapsible Interactive Subtitle Panel */}
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
+          {/* Video stage */}
+          <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black p-3">
+            <video
+              ref={videoRef}
+              key={videoKey}
+              data-testid="clip-player-video"
+              src={activeMediaUrl}
+              controls
+              autoPlay
+              playsInline
+              onTimeUpdate={handleTimeSync}
+              onSeeked={handleTimeSync}
+              className={cn(
+                "rounded-lg bg-black object-contain outline-none",
+                isPortrait
+                  ? "max-h-[66vh] w-auto max-w-full"
+                  : "max-h-[66vh] w-full max-w-full"
+              )}
+            />
+
+            {/* Optional CC floating subtitle overlay */}
+            {activeCcSegment ? (
+              <div
+                data-testid="video-cc-overlay"
+                className="pointer-events-none absolute inset-x-4 bottom-14 z-10 flex justify-center"
+              >
+                <div className="max-w-[92%] rounded-lg bg-black/75 px-3.5 py-1.5 text-center text-[13.5px] font-medium leading-snug text-white shadow-lg ring-1 ring-white/10 backdrop-blur-sm">
+                  {activeCcSegment.text}
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Right docked Subtitle Panel */}
+          {showSubtitlePanel && subtitleTarget ? (
+            <SubtitlePanel
+              target={subtitleTarget}
+              enabled={isOpen}
+              currentTimeMs={currentTimeMs}
+              onSeek={handleSeekToMs}
+              className="h-[280px] shrink-0 border-t border-white/10 lg:h-auto lg:w-[368px] lg:border-l lg:border-t-0 xl:w-[400px]"
+            />
+          ) : null}
         </div>
 
         {/* Metadata & Footer actions */}
@@ -199,7 +341,7 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
 
             {resolution ? (
               <>
-                {(activeClip || props.subtitle) ? <span className="text-zinc-600">·</span> : null}
+                {activeClip || props.subtitle ? <span className="text-zinc-600">·</span> : null}
                 <span className="inline-flex items-center gap-1">
                   {isPortrait ? (
                     <Smartphone className="h-3.5 w-3.5 text-zinc-400" />

@@ -2,7 +2,9 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
   AlertCircle,
   AlertTriangle,
+  Captions,
   Check,
+  Download,
   Film,
   FolderSearch,
   Loader2,
@@ -37,6 +39,8 @@ export interface ClipCardProps {
   onReveal: (clip: Clip) => Promise<void> | void;
   onDelete: (clip: Clip) => Promise<void> | void;
   onRecut?: (clip: Clip) => void;
+  onTranscribe?: (clip: Clip) => Promise<void> | void;
+  onOpenSubtitles?: (clip: Clip) => void;
 }
 
 export function ClipCard({
@@ -50,12 +54,16 @@ export function ClipCard({
   onReveal,
   onDelete,
   onRecut,
+  onTranscribe,
+  onOpenSubtitles,
 }: ClipCardProps) {
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState(clip.title);
   const [savingTitle, setSavingTitle] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [busyAction, setBusyAction] = useState<"retry" | "reveal" | "delete" | null>(null);
+  const [busyAction, setBusyAction] = useState<
+    "retry" | "reveal" | "delete" | "transcribe" | null
+  >(null);
   const [thumbError, setThumbError] = useState(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -160,6 +168,21 @@ export function ClipCard({
       setConfirmDelete(false);
     }
   };
+
+  const handleTranscribe = async () => {
+    if (busyAction || !onTranscribe) return;
+    setBusyAction("transcribe");
+    try {
+      await onTranscribe(clip);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const subtitleStatus = clip.subtitle_status ?? "idle";
+  const isSubtitleBusy = subtitleStatus === "queued" || subtitleStatus === "running";
+  const isSubtitleReady = subtitleStatus === "ready";
+  const isSubtitleFailed = subtitleStatus === "failed";
 
   return (
     <article
@@ -318,6 +341,20 @@ export function ClipCard({
               {clip.error}
             </p>
           ) : null}
+
+          {/* Subtitle error hint if clip ready but subtitle failed */}
+          {isReady && isSubtitleFailed ? (
+            <p
+              data-testid={`clip-subtitle-error-${clip.seq_no}`}
+              className="mt-1.5 line-clamp-1 flex items-center gap-1 rounded bg-red-50 px-2 py-0.5 text-[10.5px] text-red-700"
+              title={clip.subtitle_error || "字幕识别失败，请点击识别字幕重试"}
+            >
+              <AlertCircle className="h-3 w-3 shrink-0" />
+              <span className="truncate">
+                字幕失败：{clip.subtitle_error || "请重试识别"}
+              </span>
+            </p>
+          ) : null}
         </div>
       </div>
 
@@ -390,6 +427,65 @@ export function ClipCard({
                     >
                       <SlidersHorizontal className="h-3 w-3" />
                       <span>微调重切</span>
+                    </button>
+                  ) : null}
+
+                  {/* Subtitle trigger / status / quick SRT download */}
+                  {isSubtitleBusy ? (
+                    <span
+                      data-testid={`badge-clip-subtitles-running-${clip.seq_no}`}
+                      className="inline-flex h-6 items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2 text-[11px] font-medium text-sky-800"
+                    >
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <span>字幕识别中…</span>
+                    </span>
+                  ) : isSubtitleReady ? (
+                    <>
+                      <button
+                        type="button"
+                        data-testid={`btn-open-subtitles-clip-${clip.seq_no}`}
+                        onClick={() => (onOpenSubtitles ? onOpenSubtitles(clip) : onPlay(clip))}
+                        title="打开回放弹窗并查看互动字幕"
+                        className="inline-flex h-6 items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-medium text-emerald-800 transition-colors hover:border-emerald-300 hover:bg-emerald-100"
+                      >
+                        <Captions className="h-3 w-3" />
+                        <span>字幕就绪</span>
+                      </button>
+                      <a
+                        href={api.clips.subtitleDownloadUrl(clip.id, "srt")}
+                        download={clip.subtitle_srt_name ?? undefined}
+                        data-testid={`btn-download-srt-clip-${clip.seq_no}`}
+                        title="下载该切片 .SRT 字幕文件"
+                        className="inline-flex h-6 items-center gap-0.5 rounded-md border border-line bg-surface-elevated px-1.5 font-mono text-[10.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink"
+                      >
+                        <Download className="h-2.5 w-2.5" />
+                        <span>.SRT</span>
+                      </a>
+                    </>
+                  ) : onTranscribe ? (
+                    <button
+                      type="button"
+                      data-testid={`btn-transcribe-clip-${clip.seq_no}`}
+                      disabled={busyAction === "transcribe"}
+                      onClick={() => void handleTranscribe()}
+                      title={
+                        isSubtitleFailed
+                          ? `上次字幕识别失败：${clip.subtitle_error || "未知错误"}（点击重试）`
+                          : "使用本机 Qwen3-ASR 离线生成高精度字幕"
+                      }
+                      className={cn(
+                        "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors disabled:opacity-50",
+                        isSubtitleFailed
+                          ? "border-red-200 bg-red-50 text-red-700 hover:border-red-300 hover:bg-red-100"
+                          : "border-line bg-surface-elevated text-ink-secondary hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800"
+                      )}
+                    >
+                      {busyAction === "transcribe" ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Captions className="h-3 w-3" />
+                      )}
+                      <span>识别字幕</span>
                     </button>
                   ) : null}
                 </>

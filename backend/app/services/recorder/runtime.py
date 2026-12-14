@@ -49,6 +49,11 @@ from app.schemas.models import (
     SessionSnapshotModel,
     SessionSummaryModel,
     SliceMode,
+    SubtitleDetailModel,
+    SubtitleFormat,
+    SubtitleSegmentModel,
+    SubtitleStatus,
+    SubtitleTargetKind,
 )
 from app.services.adapters.base import (
     DiscoveredStream,
@@ -63,6 +68,7 @@ from app.services.adapters.sim import SimAdapter
 from app.services.media.flv import FlvParser, FlvTag, StreamHub
 from app.services.media.ingest_pipe import IngestPipe
 from app.services.media.master_writer import FlvMasterWriter
+from app.services.media.model_downloader import AsrModelDownloader
 from app.services.media.slicer import (
     ClipSlicer,
     RawPartSliceInput,
@@ -70,6 +76,16 @@ from app.services.media.slicer import (
     SliceMappingError,
     export_master_mp4,
     map_interval_to_parts,
+)
+from app.services.media.subtitle_asr import (
+    ProbFn,
+    SubtitleAsrError,
+    SubtitleJob,
+    SubtitleJobResult,
+    SubtitleWorker,
+    TranscribeFn,
+    is_valid_qwen_model_dir,
+    read_transcript_json,
 )
 
 log = logging.getLogger("record_runtime")
@@ -188,6 +204,10 @@ class RecordRuntime:
         disk_check_interval_sec: float = 10.0,
         live_ended_poll_interval_sec: float = 2.0,
         slicer_concurrency: int = 2,
+        subtitle_transcribe_fn: TranscribeFn | None = None,
+        subtitle_vad_prob_fn: ProbFn | None = None,
+        subtitle_unload_idle_sec: float = 15.0,
+        model_downloader: AsrModelDownloader | None = None,
     ) -> None:
         self.conn = conn
         self.events = events
@@ -206,9 +226,20 @@ class RecordRuntime:
         self.slicer = ClipSlicer(
             conn=conn,
             clock=self.clock,
-            on_clip_updated=self._on_clip_updated,
+            on_clip_updated=self._on_slicer_clip_updated,
             max_concurrency=slicer_concurrency,
         )
+        self.subtitle_worker = SubtitleWorker(
+            on_update=self._on_subtitle_updated,
+            unload_idle_sec=subtitle_unload_idle_sec,
+            transcribe_fn=subtitle_transcribe_fn,
+            vad_prob_fn=subtitle_vad_prob_fn,
+        )
+        if model_downloader is not None:
+            model_downloader.bind_events(events)
+            self.model_downloader = model_downloader
+        else:
+            self.model_downloader = AsrModelDownloader(events=events)
 
         self._op_lock = asyncio.Lock()
         self._session_json_lock = asyncio.Lock()
@@ -258,6 +289,10 @@ class RecordRuntime:
         self._disk_stop_gb: float = 1.0
         self._reconnect_backoff_sec: tuple[float, float] = (1.0, 30.0)
         self._raw_retention_days: int = 0
+        self._asr_models_dir: Path = params_repo.default_asr_models_dir(config.data_root)
+        self._asr_model_name: str = params_repo.DEFAULT_ASR_MODEL_NAME
+        self._asr_hotwords: tuple[str, ...] = ()
+        self._asr_auto_transcribe: bool = False
         self._last_disk_check_mono: float = 0.0
         self._disk_warn_active: bool = False
 
@@ -307,6 +342,20 @@ class RecordRuntime:
         else:
             self._reconnect_backoff_sec = (1.0, 30.0)
         self._raw_retention_days = max(0, int(params.get("raw_retention_days", 0)))
+        self._asr_models_dir = params_repo.resolve_asr_models_dir(
+            params, data_root=self.config.data_root
+        )
+        self._asr_model_name = str(
+            params.get("asr_model_name") or params_repo.DEFAULT_ASR_MODEL_NAME
+        )
+        raw_hotwords = params.get("asr_hotwords", [])
+        if isinstance(raw_hotwords, (list, tuple)):
+            self._asr_hotwords = tuple(
+                str(w).strip() for w in raw_hotwords if isinstance(w, str) and w.strip()
+            )
+        else:
+            self._asr_hotwords = ()
+        self._asr_auto_transcribe = bool(params.get("asr_auto_transcribe", False))
 
     def _resolve_session_dir(self, session: Mapping[str, Any]) -> Path:
         """Resolve a session's on-disk directory with ``base_dir`` isolation & legacy fallback."""
@@ -412,6 +461,30 @@ class RecordRuntime:
         )
         self.events.publish("session_master_updated", ws_console.frame_data(ev))
 
+    def _publish_subtitle_updated(
+        self,
+        *,
+        target_kind: SubtitleTargetKind,
+        target_id: str,
+        session_id: str,
+        subtitle_status: SubtitleStatus,
+        subtitle_srt_name: str | None = None,
+        subtitle_txt_name: str | None = None,
+        subtitle_json_name: str | None = None,
+        subtitle_error: str | None = None,
+    ) -> None:
+        ev = ws_console.SubtitleUpdatedEvent(
+            target_kind=target_kind,
+            target_id=target_id,
+            session_id=session_id,
+            subtitle_status=subtitle_status,
+            subtitle_srt_name=subtitle_srt_name,
+            subtitle_txt_name=subtitle_txt_name,
+            subtitle_json_name=subtitle_json_name,
+            subtitle_error=subtitle_error,
+        )
+        self.events.publish("subtitle_updated", ws_console.frame_data(ev))
+
     def snapshot(self) -> SessionSnapshotModel:
         free_gb = self._disk_free_fn(self._recordings_root)
         elapsed_ms = (
@@ -495,6 +568,106 @@ class RecordRuntime:
         self._upsert_runtime_clip(clip)
         await self._write_session_json(clip.session_id)
         self._publish_clip_updated(clip)
+
+    async def _on_slicer_clip_updated(self, clip: ClipModel) -> None:
+        await self._on_clip_updated(clip)
+        if (
+            clip.status == "ready"
+            and clip.subtitle_status == "idle"
+            and self._asr_auto_transcribe
+        ):
+            try:
+                await self.transcribe_clip(clip.id)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Auto-transcribe enqueue failed for clip %s: %s", clip.id, exc)
+
+    async def _on_subtitle_updated(self, result: SubtitleJobResult) -> None:
+        job = result.job
+        if job.target_kind == "clip":
+            if result.status == "running":
+                updated = await clips_repo.update_clip(
+                    self.conn,
+                    job.target_id,
+                    subtitle_status="running",
+                    clear_subtitle_error=True,
+                    clock=self.clock,
+                )
+            elif result.status == "ready":
+                updated = await clips_repo.update_clip(
+                    self.conn,
+                    job.target_id,
+                    subtitle_status="ready",
+                    subtitle_srt_name=result.srt_name,
+                    subtitle_txt_name=result.txt_name,
+                    subtitle_json_name=result.json_name,
+                    clear_subtitle_error=True,
+                    clock=self.clock,
+                )
+            else:
+                updated = await clips_repo.update_clip(
+                    self.conn,
+                    job.target_id,
+                    subtitle_status="failed",
+                    subtitle_error=result.error or "字幕识别失败",
+                    clock=self.clock,
+                )
+            if updated is None:
+                return
+            clip_model = ClipModel.model_validate(updated)
+            await self._on_clip_updated(clip_model)
+            self._publish_subtitle_updated(
+                target_kind="clip",
+                target_id=clip_model.id,
+                session_id=clip_model.session_id,
+                subtitle_status=clip_model.subtitle_status,
+                subtitle_srt_name=clip_model.subtitle_srt_name,
+                subtitle_txt_name=clip_model.subtitle_txt_name,
+                subtitle_json_name=clip_model.subtitle_json_name,
+                subtitle_error=clip_model.subtitle_error,
+            )
+            return
+
+        if result.status == "running":
+            updated_session = await sessions_repo.update_session(
+                self.conn,
+                job.target_id,
+                master_subtitle_status="running",
+                clear_master_subtitle_error=True,
+                clock=self.clock,
+            )
+        elif result.status == "ready":
+            updated_session = await sessions_repo.update_session(
+                self.conn,
+                job.target_id,
+                master_subtitle_status="ready",
+                master_subtitle_srt_name=result.srt_name,
+                master_subtitle_txt_name=result.txt_name,
+                master_subtitle_json_name=result.json_name,
+                clear_master_subtitle_error=True,
+                clock=self.clock,
+            )
+        else:
+            updated_session = await sessions_repo.update_session(
+                self.conn,
+                job.target_id,
+                master_subtitle_status="failed",
+                master_subtitle_error=result.error or "整场字幕识别失败",
+                clock=self.clock,
+            )
+        if updated_session is None:
+            return
+        await self._write_session_json(job.session_id)
+        session_model = SessionSummaryModel.model_validate(updated_session)
+        self._publish_subtitle_updated(
+            target_kind="session",
+            target_id=session_model.id,
+            session_id=session_model.id,
+            subtitle_status=session_model.master_subtitle_status,
+            subtitle_srt_name=session_model.master_subtitle_srt_name,
+            subtitle_txt_name=session_model.master_subtitle_txt_name,
+            subtitle_json_name=session_model.master_subtitle_json_name,
+            subtitle_error=session_model.master_subtitle_error,
+        )
 
     async def _build_slice_parts(
         self,
@@ -1614,6 +1787,7 @@ class RecordRuntime:
         if session is None:
             raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
         await self.refresh_settings_cache()
+        self._ensure_asr_model_ready()
         session_dir = self._resolve_session_dir(session)
         if not session_dir.is_dir():
             raise ResourceNotFoundError(f"场次目录不存在：{session_dir.name}")
@@ -1661,6 +1835,9 @@ class RecordRuntime:
         cleaned_title = title.strip()
         new_file_name: str | None = None
         new_thumb_name: str | None = None
+        new_sub_srt: str | None = None
+        new_sub_txt: str | None = None
+        new_sub_json: str | None = None
 
         if rename_file and cleaned_title and clip["status"] == "ready":
             await self.refresh_settings_cache()
@@ -1682,6 +1859,24 @@ class RecordRuntime:
                     if old_thumb.is_file() and old_thumb != new_thumb:
                         os.replace(old_thumb, new_thumb)
                         new_thumb_name = candidate_thumb_name
+                for old_key, ext in (
+                    ("subtitle_srt_name", ".srt"),
+                    ("subtitle_txt_name", ".txt"),
+                    ("subtitle_json_name", ".transcript.json"),
+                ):
+                    old_sub_name = clip.get(old_key)
+                    if old_sub_name:
+                        old_sub = resolve_safe_subpath(clips_dir, str(old_sub_name))
+                        candidate_sub_name = f"{unique_stem}{ext}"
+                        new_sub = resolve_safe_subpath(clips_dir, candidate_sub_name)
+                        if old_sub.is_file() and old_sub != new_sub:
+                            os.replace(old_sub, new_sub)
+                            if old_key == "subtitle_srt_name":
+                                new_sub_srt = candidate_sub_name
+                            elif old_key == "subtitle_txt_name":
+                                new_sub_txt = candidate_sub_name
+                            else:
+                                new_sub_json = candidate_sub_name
 
         updated = await clips_repo.update_clip(
             self.conn,
@@ -1689,6 +1884,9 @@ class RecordRuntime:
             title=cleaned_title,
             file_name=new_file_name,
             thumb_name=new_thumb_name,
+            subtitle_srt_name=new_sub_srt,
+            subtitle_txt_name=new_sub_txt,
+            subtitle_json_name=new_sub_json,
             clock=self.clock,
         )
         assert updated is not None
@@ -1697,7 +1895,7 @@ class RecordRuntime:
         return clip_model
 
     async def delete_clip(self, clip_id: str) -> None:
-        """Remove a clip's ``.mp4`` + ``.jpg`` files and its DB row."""
+        """Remove a clip's ``.mp4``, ``.jpg``, subtitle files, and its DB row."""
         clip = await clips_repo.get_clip(self.conn, clip_id)
         if clip is None:
             raise ResourceNotFoundError(f"未找到切片 {clip_id}")
@@ -1715,6 +1913,12 @@ class RecordRuntime:
                     thumb_path = resolve_safe_subpath(clips_dir, str(clip["thumb_name"]))
                     with contextlib.suppress(OSError):
                         thumb_path.unlink()
+                for sub_key in ("subtitle_srt_name", "subtitle_txt_name", "subtitle_json_name"):
+                    sub_name = clip.get(sub_key)
+                    if sub_name:
+                        sub_path = resolve_safe_subpath(clips_dir, str(sub_name))
+                        with contextlib.suppress(OSError):
+                            sub_path.unlink()
             except PathSecurityError:
                 log.warning("Skipped file deletion due to unsafe path for clip %s", clip_id)
 
@@ -1723,6 +1927,301 @@ class RecordRuntime:
             self._clips = [c for c in self._clips if c.id != clip_id]
         await self._write_session_json(session_id)
 
+    def _ensure_asr_model_ready(self) -> None:
+        if self.subtitle_worker.has_custom_transcriber:
+            return
+        model_dir = self._asr_models_dir / self._asr_model_name
+        if not is_valid_qwen_model_dir(model_dir):
+            raise RecorderStateError(
+                "尚未检测到本地 Qwen3-ASR-1.7B 模型，请前往「设置」一键下载后再识别字幕"
+            )
+
+    async def transcribe_clip(self, clip_id: str) -> ClipModel:
+        """Queue offline ASR subtitle transcription for a ready clip."""
+        clip = await clips_repo.get_clip(self.conn, clip_id)
+        if clip is None:
+            raise ResourceNotFoundError(f"未找到切片 {clip_id}")
+        if clip["status"] != "ready":
+            raise RecorderStateError("切片尚未导出就绪，无法识别字幕")
+
+        session_id = str(clip["session_id"])
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            raise ResourceNotFoundError(f"未找到所属场次 {session_id}")
+
+        if clip["subtitle_status"] in ("queued", "running") and self.subtitle_worker.is_busy(
+            "clip", clip_id
+        ):
+            return ClipModel.model_validate(clip)
+
+        await self.refresh_settings_cache()
+        self._ensure_asr_model_ready()
+        session_dir = self._resolve_session_dir(session)
+        clips_dir = session_dir / "clips"
+        mp4_path = resolve_safe_subpath(clips_dir, str(clip["file_name"]))
+        if not mp4_path.is_file() or mp4_path.stat().st_size <= 0:
+            raise ResourceNotFoundError(f"切片文件不存在：{mp4_path.name}")
+
+        updated = await clips_repo.update_clip(
+            self.conn,
+            clip_id,
+            subtitle_status="queued",
+            clear_subtitle_error=True,
+            clock=self.clock,
+        )
+        assert updated is not None
+        clip_model = ClipModel.model_validate(updated)
+        await self._on_clip_updated(clip_model)
+        self._publish_subtitle_updated(
+            target_kind="clip",
+            target_id=clip_model.id,
+            session_id=clip_model.session_id,
+            subtitle_status=clip_model.subtitle_status,
+            subtitle_srt_name=clip_model.subtitle_srt_name,
+            subtitle_txt_name=clip_model.subtitle_txt_name,
+            subtitle_json_name=clip_model.subtitle_json_name,
+            subtitle_error=clip_model.subtitle_error,
+        )
+
+        self.subtitle_worker.enqueue(
+            SubtitleJob(
+                target_kind="clip",
+                target_id=clip_model.id,
+                session_id=session_id,
+                media_paths=(mp4_path,),
+                output_dir=clips_dir,
+                output_stem=mp4_path.stem,
+                models_dir=self._asr_models_dir,
+                model_name=self._asr_model_name,
+                hotwords=self._asr_hotwords,
+            )
+        )
+        return clip_model
+
+    async def transcribe_session_master(self, session_id: str) -> SessionSummaryModel:
+        """Queue offline ASR subtitle transcription for a completed session's master video/raw."""
+        if self._record_state == "recording" and self._session_id == session_id:
+            raise RecorderStateError("当前场次正在录制中，请先停止录制后再识别整场字幕")
+
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
+
+        if session["master_subtitle_status"] in (
+            "queued",
+            "running",
+        ) and self.subtitle_worker.is_busy("session", session_id):
+            return SessionSummaryModel.model_validate(session)
+
+        await self.refresh_settings_cache()
+        self._ensure_asr_model_ready()
+        session_dir = self._resolve_session_dir(session)
+        if not session_dir.is_dir():
+            raise ResourceNotFoundError(f"场次目录不存在：{session_dir.name}")
+
+        media_paths: tuple[Path, ...] = ()
+        output_stem = "master_subtitles"
+
+        master_mp4_name = session.get("master_mp4_name")
+        if session.get("master_export_status") == "ready" and master_mp4_name:
+            candidate_mp4 = resolve_safe_subpath(session_dir, str(master_mp4_name))
+            if candidate_mp4.is_file() and candidate_mp4.stat().st_size > 0:
+                media_paths = (candidate_mp4,)
+                output_stem = candidate_mp4.stem
+
+        if not media_paths:
+            if session["raw_purged"]:
+                raise RecorderStateError("该场次未导出整场母带且原始母带已清理，无法识别整场字幕")
+            parts = await self._build_slice_parts(session_id, session_dir)
+            valid_parts = tuple(
+                p.file_path
+                for p in parts
+                if p.file_path.is_file() and p.file_path.stat().st_size > 0
+            )
+            if not valid_parts:
+                raise RecorderStateError("未找到可用于字幕识别的整场母带或原始分段文件")
+            media_paths = valid_parts
+            output_stem = "master_subtitles"
+
+        updated = await sessions_repo.update_session(
+            self.conn,
+            session_id,
+            master_subtitle_status="queued",
+            clear_master_subtitle_error=True,
+            clock=self.clock,
+        )
+        assert updated is not None
+        session_model = SessionSummaryModel.model_validate(updated)
+        await self._write_session_json(session_id)
+        self._publish_subtitle_updated(
+            target_kind="session",
+            target_id=session_model.id,
+            session_id=session_model.id,
+            subtitle_status=session_model.master_subtitle_status,
+            subtitle_srt_name=session_model.master_subtitle_srt_name,
+            subtitle_txt_name=session_model.master_subtitle_txt_name,
+            subtitle_json_name=session_model.master_subtitle_json_name,
+            subtitle_error=session_model.master_subtitle_error,
+        )
+
+        self.subtitle_worker.enqueue(
+            SubtitleJob(
+                target_kind="session",
+                target_id=session_id,
+                session_id=session_id,
+                media_paths=media_paths,
+                output_dir=session_dir,
+                output_stem=output_stem,
+                models_dir=self._asr_models_dir,
+                model_name=self._asr_model_name,
+                hotwords=self._asr_hotwords,
+            )
+        )
+        return session_model
+
+    def _load_subtitle_detail_from_disk(
+        self,
+        *,
+        target_kind: SubtitleTargetKind,
+        target_id: str,
+        session_id: str,
+        base_dir: Path,
+        subtitle_status: SubtitleStatus,
+        srt_name: str | None,
+        txt_name: str | None,
+        json_name: str | None,
+        subtitle_error: str | None,
+    ) -> SubtitleDetailModel:
+        detail = SubtitleDetailModel(
+            target_kind=target_kind,
+            target_id=target_id,
+            session_id=session_id,
+            subtitle_status=subtitle_status,
+            subtitle_srt_name=srt_name,
+            subtitle_txt_name=txt_name,
+            subtitle_json_name=json_name,
+            subtitle_error=subtitle_error,
+        )
+        if not json_name:
+            return detail
+        json_path = resolve_safe_subpath(base_dir, json_name)
+        if not json_path.is_file():
+            return detail
+        try:
+            transcript = read_transcript_json(json_path)
+        except (OSError, ValueError, SubtitleAsrError) as exc:
+            log.warning("Failed reading subtitle transcript %s: %s", json_path, exc)
+            return detail
+        return detail.model_copy(
+            update={
+                "version": transcript.version,
+                "model": transcript.model,
+                "language": transcript.language,
+                "hotwords": list(transcript.hotwords),
+                "duration_ms": transcript.duration_ms,
+                "segments": [
+                    SubtitleSegmentModel(
+                        index=cue.index,
+                        start_ms=cue.start_ms,
+                        end_ms=cue.end_ms,
+                        text=cue.text,
+                    )
+                    for cue in transcript.segments
+                ],
+            }
+        )
+
+    async def get_clip_subtitles(self, clip_id: str) -> SubtitleDetailModel:
+        """Read structured subtitle metadata and cues for ``clip_id``."""
+        clip = await clips_repo.get_clip(self.conn, clip_id)
+        if clip is None:
+            raise ResourceNotFoundError(f"未找到切片 {clip_id}")
+        session_id = str(clip["session_id"])
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            raise ResourceNotFoundError(f"未找到所属场次 {session_id}")
+        await self.refresh_settings_cache()
+        session_dir = self._resolve_session_dir(session)
+        clip_model = ClipModel.model_validate(clip)
+        return self._load_subtitle_detail_from_disk(
+            target_kind="clip",
+            target_id=clip_model.id,
+            session_id=session_id,
+            base_dir=session_dir / "clips",
+            subtitle_status=clip_model.subtitle_status,
+            srt_name=clip_model.subtitle_srt_name,
+            txt_name=clip_model.subtitle_txt_name,
+            json_name=clip_model.subtitle_json_name,
+            subtitle_error=clip_model.subtitle_error,
+        )
+
+    async def get_session_subtitles(self, session_id: str) -> SubtitleDetailModel:
+        """Read structured subtitle metadata and cues for ``session_id`` master."""
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
+        await self.refresh_settings_cache()
+        session_dir = self._resolve_session_dir(session)
+        session_model = SessionSummaryModel.model_validate(session)
+        return self._load_subtitle_detail_from_disk(
+            target_kind="session",
+            target_id=session_model.id,
+            session_id=session_model.id,
+            base_dir=session_dir,
+            subtitle_status=session_model.master_subtitle_status,
+            srt_name=session_model.master_subtitle_srt_name,
+            txt_name=session_model.master_subtitle_txt_name,
+            json_name=session_model.master_subtitle_json_name,
+            subtitle_error=session_model.master_subtitle_error,
+        )
+
+    async def resolve_subtitle_download(
+        self,
+        target_kind: SubtitleTargetKind,
+        target_id: str,
+        fmt: SubtitleFormat,
+    ) -> tuple[str, Path, str]:
+        """Resolve and strictly validate a ``.srt`` / ``.txt`` / ``.transcript.json`` path."""
+        media_types: dict[SubtitleFormat, str] = {
+            "srt": "application/x-subrip; charset=utf-8",
+            "txt": "text/plain; charset=utf-8",
+            "json": "application/json; charset=utf-8",
+        }
+        if target_kind == "clip":
+            clip = await clips_repo.get_clip(self.conn, target_id)
+            if clip is None:
+                raise ResourceNotFoundError(f"未找到切片 {target_id}")
+            session = await sessions_repo.get_session(self.conn, str(clip["session_id"]))
+            if session is None:
+                raise ResourceNotFoundError(f"未找到所属场次 {clip['session_id']}")
+            await self.refresh_settings_cache()
+            base_dir = self._resolve_session_dir(session) / "clips"
+            name_map: dict[SubtitleFormat, str | None] = {
+                "srt": clip.get("subtitle_srt_name"),
+                "txt": clip.get("subtitle_txt_name"),
+                "json": clip.get("subtitle_json_name"),
+            }
+            file_name = name_map[fmt]
+        else:
+            session = await sessions_repo.get_session(self.conn, target_id)
+            if session is None:
+                raise ResourceNotFoundError(f"未找到录制场次 {target_id}")
+            await self.refresh_settings_cache()
+            base_dir = self._resolve_session_dir(session)
+            session_name_map: dict[SubtitleFormat, str | None] = {
+                "srt": session.get("master_subtitle_srt_name"),
+                "txt": session.get("master_subtitle_txt_name"),
+                "json": session.get("master_subtitle_json_name"),
+            }
+            file_name = session_name_map[fmt]
+
+        if not file_name:
+            raise ResourceNotFoundError("字幕文件尚未生成")
+        target = resolve_safe_subpath(base_dir, str(file_name))
+        if not target.is_file():
+            raise ResourceNotFoundError(f"字幕文件不存在：{target.name}")
+        return str(file_name), target, media_types[fmt]
+
     async def purge_session_raw(self, session_id: str) -> PurgeRawResponse:
         """Delete ``raw/*.flv`` files for ``session_id`` while keeping clips and master MP4."""
         if self._record_state == "recording" and self._session_id == session_id:
@@ -1730,6 +2229,8 @@ class RecordRuntime:
         export_task = self._master_export_tasks.get(session_id)
         if export_task is not None and not export_task.done():
             raise RecorderStateError("当前场次正在导出整场母带 MP4，请稍后再清理原始母带")
+        if self.subtitle_worker.is_busy("session", session_id):
+            raise RecorderStateError("当前场次正在识别整场字幕，请稍后再清理原始母带")
 
         session = await sessions_repo.get_session(self.conn, session_id)
         if session is None:
@@ -1787,6 +2288,7 @@ class RecordRuntime:
             return SessionSummaryModel.model_validate(session)
 
         await self.refresh_settings_cache()
+        self._ensure_asr_model_ready()
         session_dir = self._resolve_session_dir(session)
         if not session_dir.is_dir():
             raise ResourceNotFoundError(f"场次目录不存在：{session_dir.name}")
@@ -1902,6 +2404,8 @@ class RecordRuntime:
         export_task = self._master_export_tasks.get(session_id)
         if export_task is not None and not export_task.done():
             raise RecorderStateError("当前场次正在导出整场母带，请稍后再删除")
+        if self.subtitle_worker.is_busy("session", session_id):
+            raise RecorderStateError("当前场次正在识别整场字幕，请稍后再删除")
 
         session = await sessions_repo.get_session(self.conn, session_id)
         if session is None:
@@ -2030,3 +2534,5 @@ class RecordRuntime:
                 await asyncio.gather(*tasks, return_exceptions=True)
             self._master_export_tasks.clear()
         await self.slicer.shutdown(wait_timeout_sec=10.0)
+        await self.subtitle_worker.shutdown(wait_timeout_sec=5.0)
+        await self.model_downloader.shutdown()

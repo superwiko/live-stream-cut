@@ -53,10 +53,53 @@ export function App() {
       }
     });
 
+    const unsubscribeSubtitle = consoleWs.onSubtitleUpdated((ev) => {
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", ev.session_id] });
+      void queryClient.invalidateQueries({
+        queryKey: ["subtitles", ev.target_kind, ev.target_id],
+      });
+
+      const targetLabel = ev.target_kind === "session" ? "整场字幕" : "切片字幕";
+      if (ev.subtitle_status === "ready") {
+        toast.success(
+          ev.target_kind === "session"
+            ? "整场字幕识别完成，可查看全文或下载 .SRT / .TXT"
+            : "切片字幕识别完成，可在回放弹窗中查看或下载"
+        );
+      } else if (ev.subtitle_status === "failed") {
+        toast.error(
+          ev.subtitle_error
+            ? `${targetLabel}识别失败：${ev.subtitle_error}`
+            : `${targetLabel}识别失败`
+        );
+      }
+    });
+
+    const unsubscribeModelDownload = consoleWs.onModelDownloadUpdated((ev) => {
+      queryClient.setQueryData(["asr-models-status"], ev);
+
+      if (ev.download_state === "ready") {
+        void queryClient.invalidateQueries({ queryKey: ["self-check"] });
+        toast.success(
+          ev.mlx_installed
+            ? "本地语音识别模型下载完成，Qwen3-ASR-1.7B + Silero VAD 已就绪"
+            : "本地语音识别模型权重下载完成，请运行 make install-asr 安装 mlx-audio 运行时"
+        );
+      } else if (ev.download_state === "failed") {
+        void queryClient.invalidateQueries({ queryKey: ["self-check"] });
+        toast.error(
+          ev.error ? `本地语音识别模型下载失败：${ev.error}` : "本地语音识别模型下载失败"
+        );
+      }
+    });
+
     consoleWs.start();
     return () => {
       cancelled = true;
       unsubscribeMaster();
+      unsubscribeSubtitle();
+      unsubscribeModelDownload();
       consoleWs.stop();
     };
   }, [queryClient]);

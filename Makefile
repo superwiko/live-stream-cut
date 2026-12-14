@@ -1,5 +1,5 @@
 SHELL := /bin/zsh
-.PHONY: install dev dev-sim test
+.PHONY: install install-asr dev dev-sim test
 
 VENV := backend/.venv
 PYTHON := $(VENV)/bin/python
@@ -21,6 +21,14 @@ install:
 		$(PYTHON) -m pip install -r backend/requirements.txt $(DEV_PKGS); \
 	fi
 	cd frontend && npm install
+
+install-asr:
+	@echo "installing optional local ASR deps from backend/requirements-asr.txt"
+	@if command -v uv >/dev/null 2>&1; then \
+		uv pip install --python $(PYTHON) -r backend/requirements-asr.txt; \
+	else \
+		$(PYTHON) -m pip install -r backend/requirements-asr.txt; \
+	fi
 
 dev:
 	@pids=$$(lsof -tiTCP:8790 -tiTCP:5175 -sTCP:LISTEN,CLOSED 2>/dev/null); if [ -n "$$pids" ]; then kill -9 $$pids 2>/dev/null || true; sleep 0.3; fi

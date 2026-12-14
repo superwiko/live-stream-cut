@@ -366,6 +366,18 @@ export function StudioPage() {
     }
   };
 
+  const handleTranscribeClip = async (clip: Clip) => {
+    try {
+      const updated = await api.clips.transcribe(clip.id);
+      upsertClipLocal(updated);
+      void queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] });
+      void queryClient.invalidateQueries({ queryKey: ["subtitles", "clip", clip.id] });
+      toast.info(`已加入字幕识别队列 #${String(clip.seq_no).padStart(3, "0")}`);
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.detail : "触发切片字幕识别失败");
+    }
+  };
+
   const handleDeleteClip = async (clip: Clip) => {
     try {
       await api.clips.delete(clip.id);
@@ -1010,6 +1022,8 @@ export function StudioPage() {
                     onRetry={handleRetryClip}
                     onReveal={handleRevealClip}
                     onDelete={handleDeleteClip}
+                    onTranscribe={handleTranscribeClip}
+                    onOpenSubtitles={(c) => setPlayingClipId(c.id)}
                   />
                 ))}
               </div>
@@ -1039,6 +1053,17 @@ export function StudioPage() {
         clip={playingClip}
         orientation={streamOrientation}
         resolution={streamResolution}
+        subtitleTarget={
+          playingClip
+            ? {
+                kind: "clip",
+                id: playingClip.id,
+                status: playingClip.subtitle_status,
+                error: playingClip.subtitle_error,
+                onTriggerTranscribe: () => handleTranscribeClip(playingClip),
+              }
+            : undefined
+        }
         onClose={() => setPlayingClipId(null)}
         onReveal={handleRevealClip}
       />

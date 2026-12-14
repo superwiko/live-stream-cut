@@ -33,7 +33,6 @@ export function Sidebar({
   collapsed,
   onToggleCollapse,
 }: SidebarProps) {
-  const wsConnected = useRecorderStore((s) => s.wsConnected);
   const mode = useRecorderStore((s) => s.mode);
   const connectionState = useRecorderStore((s) => s.connection_state);
 
@@ -124,8 +123,8 @@ export function Sidebar({
         })}
       </nav>
 
-      {/* Bottom fixed Settings & WS indicator */}
-      <div className="border-t border-line p-2 space-y-1.5">
+      {/* Bottom fixed Settings */}
+      <div className="border-t border-line p-2">
         <button
           type="button"
           data-testid="nav-settings"
@@ -142,26 +141,6 @@ export function Sidebar({
           <Settings className="h-[16px] w-[16px] shrink-0" />
           {!collapsed ? <span className="truncate">设置</span> : null}
         </button>
-
-        <div
-          title={wsConnected ? "本地引擎已连接" : "正在连接本地引擎…"}
-          className={cn(
-            "flex items-center rounded-md py-1 text-[11px] text-ink-muted",
-            collapsed ? "justify-center px-0" : "gap-2 px-2.5"
-          )}
-        >
-          <span
-            className={cn(
-              "h-2 w-2 shrink-0 rounded-full",
-              wsConnected ? "bg-emerald-500" : "animate-pulse bg-amber-400"
-            )}
-          />
-          {!collapsed ? (
-            <span className="truncate">
-              {wsConnected ? "引擎在线" : "重连引擎中…"}
-            </span>
-          ) : null}
-        </div>
       </div>
     </aside>
   );

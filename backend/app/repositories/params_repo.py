@@ -13,8 +13,13 @@ from typing import Any
 import aiosqlite
 
 from app.core.clock import Clock, format_utc_iso, get_clock
+from app.core.paths import data_dir
 from app.core.paths import recordings_dir as default_recordings_dir
 from app.db.database import transaction
+
+DEFAULT_ASR_MODEL_NAME = "Qwen3-ASR-1.7B-6bit"
+MAX_ASR_HOTWORDS = 150
+DEFAULT_ASR_HOTWORDS: tuple[str, ...] = ()
 
 DEFAULT_PARAMS: dict[str, Any] = {
     "recordings_dir": "",
@@ -26,6 +31,10 @@ DEFAULT_PARAMS: dict[str, Any] = {
     "disk_stop_gb": 1.0,
     "reconnect_backoff_sec": [1, 30],
     "raw_retention_days": 0,
+    "asr_models_dir": "",
+    "asr_model_name": DEFAULT_ASR_MODEL_NAME,
+    "asr_hotwords": [],
+    "asr_auto_transcribe": False,
 }
 
 
@@ -69,6 +78,65 @@ def resolve_recordings_dir(params: Mapping[str, Any], data_root: Path | None = N
     if raw:
         return Path(raw).expanduser().resolve()
     return default_recordings_dir(data_root)
+
+
+def _is_valid_qwen_model_dir(model_dir: Path) -> bool:
+    if not model_dir.is_dir():
+        return False
+    return (model_dir / "config.json").is_file() and any(model_dir.glob("*.safetensors"))
+
+
+def _has_qwen_model(models_dir: Path, model_name: str | None = None) -> bool:
+    if not models_dir.is_dir():
+        return False
+    if model_name is not None:
+        return _is_valid_qwen_model_dir(models_dir / model_name)
+    try:
+        for child in models_dir.iterdir():
+            if child.name.startswith("Qwen3-ASR-") and _is_valid_qwen_model_dir(child):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def default_asr_models_dir(data_root: Path | None = None) -> Path:
+    """Auto-detect default local ASR models directory without writing to external paths.
+
+    Order:
+    1. ``<data_root>/models`` if it already contains ``Qwen3-ASR-1.7B-6bit``;
+    2. Existing local shared model cache (read-only reuse) if valid ``Qwen3-ASR-*`` weights exist;
+    3. Fallback to ``<data_root>/models``.
+    """
+    local_models = (data_dir(data_root) / "models").resolve()
+    if _has_qwen_model(local_models, DEFAULT_ASR_MODEL_NAME):
+        return local_models
+    shared_cache_models = (Path.home() / ".live-auto" / "models").resolve()
+    if _has_qwen_model(shared_cache_models):
+        return shared_cache_models
+    return local_models
+
+
+def resolve_asr_models_dir(params: Mapping[str, Any], data_root: Path | None = None) -> Path:
+    """Resolve effective ASR models directory from stored params or auto-detected default."""
+    raw = str(params.get("asr_models_dir") or "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return default_asr_models_dir(data_root)
+
+
+def validate_directory_path(raw_path: str) -> str:
+    """Validate a directory path without writing into it (safe for read-only model dirs)."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return ""
+    try:
+        target = Path(cleaned).expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"模型目录路径无效：{exc}") from exc
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"模型目录路径不是文件夹：{target}")
+    return str(target)
 
 
 def _validate_param(key: str, value: Any) -> Any:
@@ -124,6 +192,34 @@ def _validate_param(key: str, value: Any) -> Any:
         if not (0 <= value <= 3650):
             raise ValueError("raw_retention_days must be between 0 and 3650")
         return int(value)
+    if key == "asr_models_dir":
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("asr_models_dir must be a string path")
+        return validate_directory_path(value)
+    if key == "asr_model_name":
+        # Qwen3-ASR-1.7B-6bit is the sole supported high-accuracy offline ASR model.
+        return DEFAULT_ASR_MODEL_NAME
+    if key == "asr_hotwords":
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("asr_hotwords must be a list of strings")
+        seen: set[str] = set()
+        cleaned_words: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("asr_hotwords items must be strings")
+            w = item.strip()
+            if w and w not in seen:
+                seen.add(w)
+                cleaned_words.append(w)
+        if len(cleaned_words) > MAX_ASR_HOTWORDS:
+            raise ValueError(f"asr_hotwords 最多支持 {MAX_ASR_HOTWORDS} 条热词")
+        return cleaned_words
+    if key == "asr_auto_transcribe":
+        if not isinstance(value, bool):
+            raise ValueError("asr_auto_transcribe must be a boolean")
+        return value
     raise ValueError(f"Unknown parameter key: {key!r}")
 
 
@@ -135,6 +231,7 @@ async def get_all_params(
     """Return all settings merged with PRD Appendix A defaults."""
     result: dict[str, Any] = dict(DEFAULT_PARAMS)
     result["reconnect_backoff_sec"] = list(DEFAULT_PARAMS["reconnect_backoff_sec"])
+    result["asr_hotwords"] = list(DEFAULT_PARAMS["asr_hotwords"])
     async with conn.execute("SELECT key, value_json FROM params") as cursor:
         rows = await cursor.fetchall()
     for row in rows:
@@ -147,6 +244,11 @@ async def get_all_params(
             continue
     if not str(result.get("recordings_dir") or "").strip():
         result["recordings_dir"] = str(default_recordings_dir(data_root))
+    if not str(result.get("asr_models_dir") or "").strip():
+        result["asr_models_dir"] = str(default_asr_models_dir(data_root))
+    result["asr_model_name"] = DEFAULT_ASR_MODEL_NAME
+    if not isinstance(result.get("asr_hotwords"), list):
+        result["asr_hotwords"] = list(DEFAULT_ASR_HOTWORDS)
     return result
 
 

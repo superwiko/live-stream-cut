@@ -12,6 +12,7 @@ from app.db.database import transaction
 
 
 def _clip_row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
+    keys = row.keys()
     return {
         "id": str(row["id"]),
         "session_id": str(row["session_id"]),
@@ -32,6 +33,31 @@ def _clip_row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
         "size_bytes": int(row["size_bytes"]),
         "status": str(row["status"]),
         "error": str(row["error"]) if row["error"] is not None else None,
+        "subtitle_status": (
+            str(row["subtitle_status"])
+            if "subtitle_status" in keys and row["subtitle_status"] is not None
+            else "idle"
+        ),
+        "subtitle_srt_name": (
+            str(row["subtitle_srt_name"])
+            if "subtitle_srt_name" in keys and row["subtitle_srt_name"] is not None
+            else None
+        ),
+        "subtitle_txt_name": (
+            str(row["subtitle_txt_name"])
+            if "subtitle_txt_name" in keys and row["subtitle_txt_name"] is not None
+            else None
+        ),
+        "subtitle_json_name": (
+            str(row["subtitle_json_name"])
+            if "subtitle_json_name" in keys and row["subtitle_json_name"] is not None
+            else None
+        ),
+        "subtitle_error": (
+            str(row["subtitle_error"])
+            if "subtitle_error" in keys and row["subtitle_error"] is not None
+            else None
+        ),
         "created_at": str(row["created_at"]),
         "updated_at": str(row["updated_at"]),
     }
@@ -132,6 +158,13 @@ async def update_clip(
     status: str | None = None,
     error: str | None = None,
     clear_error: bool = False,
+    subtitle_status: str | None = None,
+    subtitle_srt_name: str | None = None,
+    subtitle_txt_name: str | None = None,
+    subtitle_json_name: str | None = None,
+    clear_subtitle_files: bool = False,
+    subtitle_error: str | None = None,
+    clear_subtitle_error: bool = False,
     clock: Clock | None = None,
 ) -> dict[str, Any] | None:
     """Partially update a clip row."""
@@ -181,6 +214,28 @@ async def update_clip(
     elif error is not None:
         fields.append("error = ?")
         values.append(error)
+    if subtitle_status is not None:
+        fields.append("subtitle_status = ?")
+        values.append(subtitle_status)
+    if clear_subtitle_files:
+        fields.append("subtitle_srt_name = NULL")
+        fields.append("subtitle_txt_name = NULL")
+        fields.append("subtitle_json_name = NULL")
+    else:
+        if subtitle_srt_name is not None:
+            fields.append("subtitle_srt_name = ?")
+            values.append(subtitle_srt_name)
+        if subtitle_txt_name is not None:
+            fields.append("subtitle_txt_name = ?")
+            values.append(subtitle_txt_name)
+        if subtitle_json_name is not None:
+            fields.append("subtitle_json_name = ?")
+            values.append(subtitle_json_name)
+    if clear_subtitle_error:
+        fields.append("subtitle_error = NULL")
+    elif subtitle_error is not None:
+        fields.append("subtitle_error = ?")
+        values.append(subtitle_error)
     if not fields:
         return await get_clip(conn, clip_id)
 

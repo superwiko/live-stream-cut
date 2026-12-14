@@ -7,12 +7,15 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 from app.schemas.models import (
+    AsrModelStatusModel,
     ClipModel,
     ConnectionState,
     MarkModel,
     MasterExportStatus,
     RecordState,
     StreamMetaModel,
+    SubtitleStatus,
+    SubtitleTargetKind,
 )
 
 
@@ -58,6 +61,21 @@ class SessionMasterUpdatedEvent(BaseModel):
     master_export_status: MasterExportStatus
     master_mp4_name: str | None = None
     master_export_error: str | None = None
+
+
+class SubtitleUpdatedEvent(BaseModel):
+    target_kind: SubtitleTargetKind
+    target_id: str
+    session_id: str
+    subtitle_status: SubtitleStatus
+    subtitle_srt_name: str | None = None
+    subtitle_txt_name: str | None = None
+    subtitle_json_name: str | None = None
+    subtitle_error: str | None = None
+
+
+class ModelDownloadUpdatedEvent(AsrModelStatusModel):
+    """Payload for `/ws/console` `model_download_updated` incremental events."""
 
 
 def frame_data(model: BaseModel) -> dict[str, Any]:

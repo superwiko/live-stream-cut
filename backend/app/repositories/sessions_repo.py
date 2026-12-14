@@ -56,6 +56,31 @@ def _session_row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
             if "master_export_error" in keys and row["master_export_error"] is not None
             else None
         ),
+        "master_subtitle_status": (
+            str(row["master_subtitle_status"])
+            if "master_subtitle_status" in keys and row["master_subtitle_status"] is not None
+            else "idle"
+        ),
+        "master_subtitle_srt_name": (
+            str(row["master_subtitle_srt_name"])
+            if "master_subtitle_srt_name" in keys and row["master_subtitle_srt_name"] is not None
+            else None
+        ),
+        "master_subtitle_txt_name": (
+            str(row["master_subtitle_txt_name"])
+            if "master_subtitle_txt_name" in keys and row["master_subtitle_txt_name"] is not None
+            else None
+        ),
+        "master_subtitle_json_name": (
+            str(row["master_subtitle_json_name"])
+            if "master_subtitle_json_name" in keys and row["master_subtitle_json_name"] is not None
+            else None
+        ),
+        "master_subtitle_error": (
+            str(row["master_subtitle_error"])
+            if "master_subtitle_error" in keys and row["master_subtitle_error"] is not None
+            else None
+        ),
         "started_at": str(row["started_at"]),
         "ended_at": str(row["ended_at"]) if row["ended_at"] is not None else None,
         "created_at": str(row["created_at"]),
@@ -216,6 +241,13 @@ async def update_session(
     master_export_status: str | None = None,
     master_export_error: str | None = None,
     clear_master_export_error: bool = False,
+    master_subtitle_status: str | None = None,
+    master_subtitle_srt_name: str | None = None,
+    master_subtitle_txt_name: str | None = None,
+    master_subtitle_json_name: str | None = None,
+    clear_master_subtitle_files: bool = False,
+    master_subtitle_error: str | None = None,
+    clear_master_subtitle_error: bool = False,
     clock: Clock | None = None,
 ) -> dict[str, Any] | None:
     """Partially update a ``record_sessions`` row."""
@@ -252,6 +284,28 @@ async def update_session(
     elif master_export_error is not None:
         fields.append("master_export_error = ?")
         values.append(master_export_error)
+    if master_subtitle_status is not None:
+        fields.append("master_subtitle_status = ?")
+        values.append(master_subtitle_status)
+    if clear_master_subtitle_files:
+        fields.append("master_subtitle_srt_name = NULL")
+        fields.append("master_subtitle_txt_name = NULL")
+        fields.append("master_subtitle_json_name = NULL")
+    else:
+        if master_subtitle_srt_name is not None:
+            fields.append("master_subtitle_srt_name = ?")
+            values.append(master_subtitle_srt_name)
+        if master_subtitle_txt_name is not None:
+            fields.append("master_subtitle_txt_name = ?")
+            values.append(master_subtitle_txt_name)
+        if master_subtitle_json_name is not None:
+            fields.append("master_subtitle_json_name = ?")
+            values.append(master_subtitle_json_name)
+    if clear_master_subtitle_error:
+        fields.append("master_subtitle_error = NULL")
+    elif master_subtitle_error is not None:
+        fields.append("master_subtitle_error = ?")
+        values.append(master_subtitle_error)
     if not fields:
         return await get_session(conn, session_id)
 
@@ -424,6 +478,26 @@ async def recover_crashed_sessions(
                 master_export_error = '进程重启，母带导出已中断，请重试',
                 updated_at = ?
             WHERE master_export_status = 'exporting'
+            """,
+            (now_iso,),
+        )
+        await conn.execute(
+            """
+            UPDATE record_sessions
+            SET master_subtitle_status = 'failed',
+                master_subtitle_error = '服务重启导致字幕识别中断，请重试',
+                updated_at = ?
+            WHERE master_subtitle_status IN ('queued', 'running')
+            """,
+            (now_iso,),
+        )
+        await conn.execute(
+            """
+            UPDATE clips
+            SET subtitle_status = 'failed',
+                subtitle_error = '服务重启导致字幕识别中断，请重试',
+                updated_at = ?
+            WHERE subtitle_status IN ('queued', 'running')
             """,
             (now_iso,),
         )

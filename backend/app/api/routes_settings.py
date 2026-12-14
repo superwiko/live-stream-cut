@@ -7,7 +7,7 @@ import contextlib
 import platform
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Request
 
 from app.config import AppConfig, detect_proxy_env_vars
 from app.core.paths import (
@@ -18,14 +18,19 @@ from app.core.paths import (
 from app.core.paths import recordings_dir as default_recordings_dir
 from app.repositories import params_repo
 from app.schemas.models import (
+    AsrModelDownloadRequest,
+    AsrModelStatusModel,
     OkResponse,
+    PickDirectoryRequest,
     PickDirectoryResponse,
     SelfCheckResponse,
     SettingsModel,
     SettingsUpdateRequest,
     ToolCheckModel,
 )
+from app.services.media.model_downloader import AsrModelDownloader
 from app.services.media.probe import check_ffmpeg_version
+from app.services.media.subtitle_asr import check_asr_environment
 from app.services.recorder.runtime import RecordRuntime
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
@@ -34,6 +39,7 @@ router = APIRouter(prefix="/api/settings", tags=["settings"])
 def _to_settings_model(params: dict[str, object], cfg: AppConfig) -> SettingsModel:
     payload = dict(params)
     payload["default_recordings_dir"] = str(default_recordings_dir(cfg.data_root))
+    payload["default_asr_models_dir"] = str(params_repo.default_asr_models_dir(cfg.data_root))
     return SettingsModel.model_validate(payload)
 
 
@@ -67,23 +73,39 @@ async def update_settings(body: SettingsUpdateRequest, request: Request) -> Sett
 
 
 @router.post("/pick-directory", response_model=PickDirectoryResponse)
-async def pick_directory(request: Request) -> PickDirectoryResponse:
+async def pick_directory(
+    request: Request,
+    body: PickDirectoryRequest | None = Body(default=None),
+) -> PickDirectoryResponse:
     if platform.system() != "Darwin":
         raise HTTPException(status_code=501, detail="当前系统不支持 macOS 原生目录选择对话框")
 
     cfg: AppConfig = request.app.state.config
     conn = request.app.state.db.conn
     params = await params_repo.get_all_params(conn, data_root=cfg.data_root)
-    current_dir = params_repo.resolve_recordings_dir(params, data_root=cfg.data_root)
 
+    prompt_text = (
+        body.prompt.strip()
+        if body is not None and body.prompt and body.prompt.strip()
+        else "选择录像保存根目录"
+    )
+    if body is not None and body.default_path and body.default_path.strip():
+        try:
+            current_dir = Path(body.default_path.strip()).expanduser().resolve()
+        except (OSError, RuntimeError):
+            current_dir = params_repo.resolve_recordings_dir(params, data_root=cfg.data_root)
+    else:
+        current_dir = params_repo.resolve_recordings_dir(params, data_root=cfg.data_root)
+
+    escaped_prompt = _escape_applescript_str(prompt_text)
     if current_dir.is_dir():
-        escaped = _escape_applescript_str(str(current_dir))
+        escaped_path = _escape_applescript_str(str(current_dir))
         script = (
-            'POSIX path of (choose folder with prompt "选择录像保存根目录" '
-            f'default location POSIX file "{escaped}")'
+            f'POSIX path of (choose folder with prompt "{escaped_prompt}" '
+            f'default location POSIX file "{escaped_path}")'
         )
     else:
-        script = 'POSIX path of (choose folder with prompt "选择录像保存根目录")'
+        script = f'POSIX path of (choose folder with prompt "{escaped_prompt}")'
 
     proc = await asyncio.create_subprocess_exec(
         "osascript",
@@ -182,6 +204,10 @@ async def self_check(request: Request) -> SelfCheckResponse:
         message="ffprobe 就绪" if ffprobe_path is not None else "未检测到 ffprobe",
     )
 
+    asr_models_dir = params_repo.resolve_asr_models_dir(params, data_root=cfg.data_root)
+    asr_model_name = str(params.get("asr_model_name") or params_repo.DEFAULT_ASR_MODEL_NAME)
+    asr_check = check_asr_environment(asr_models_dir, asr_model_name)
+
     proxy_vars = sorted(detect_proxy_env_vars().keys())
     overall_ok = ffmpeg_check.ok and ffprobe_check.ok and disk_ok and (
         chrome_check.ok or cfg.is_sim
@@ -193,9 +219,45 @@ async def self_check(request: Request) -> SelfCheckResponse:
         chrome=chrome_check,
         ffmpeg=ffmpeg_check,
         ffprobe=ffprobe_check,
+        asr=asr_check,
         recordings_dir=str(rec_dir),
         disk_free_gb=free_gb,
         disk_warn_gb=warn_gb,
         disk_ok=disk_ok,
         proxy_env_detected=proxy_vars,
     )
+
+
+async def _resolve_current_models_dir(request: Request) -> Path:
+    cfg: AppConfig = request.app.state.config
+    conn = request.app.state.db.conn
+    params = await params_repo.get_all_params(conn, data_root=cfg.data_root)
+    return params_repo.resolve_asr_models_dir(params, data_root=cfg.data_root)
+
+
+@router.get("/asr-models/status", response_model=AsrModelStatusModel)
+async def get_asr_models_status(request: Request) -> AsrModelStatusModel:
+    models_dir = await _resolve_current_models_dir(request)
+    downloader: AsrModelDownloader = request.app.state.model_downloader
+    return downloader.get_status(models_dir)
+
+
+@router.post("/asr-models/download", response_model=AsrModelStatusModel)
+async def start_asr_models_download(
+    request: Request,
+    body: AsrModelDownloadRequest | None = Body(default=None),
+) -> AsrModelStatusModel:
+    models_dir = await _resolve_current_models_dir(request)
+    downloader: AsrModelDownloader = request.app.state.model_downloader
+    use_mirror = body.use_mirror if body is not None else True
+    try:
+        return await downloader.start_download(models_dir, use_mirror=use_mirror)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/asr-models/cancel", response_model=AsrModelStatusModel)
+async def cancel_asr_models_download(request: Request) -> AsrModelStatusModel:
+    models_dir = await _resolve_current_models_dir(request)
+    downloader: AsrModelDownloader = request.app.state.model_downloader
+    return await downloader.cancel_download(models_dir)

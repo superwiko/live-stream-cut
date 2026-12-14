@@ -51,9 +51,9 @@ profiles/
 logs/
 *.log
 
-# Media files
+# Media files (keep TypeScript *.ts source files tracked!)
 *.flv
 *.mp4
-*.ts
+recordings/**/*.ts
 *.m4s
 *.m3u8

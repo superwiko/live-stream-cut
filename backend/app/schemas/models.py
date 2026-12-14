@@ -15,6 +15,10 @@ RecordState = Literal["stopped", "recording"]
 SessionStatus = Literal["recording", "stopped", "ended", "crash_recovered"]
 ClipStatus = Literal["queued", "exporting", "ready", "failed"]
 MasterExportStatus = Literal["idle", "exporting", "ready", "failed"]
+SubtitleStatus = Literal["idle", "queued", "running", "ready", "failed"]
+SubtitleTargetKind = Literal["clip", "session"]
+SubtitleFormat = Literal["srt", "txt", "json"]
+ModelDownloadState = Literal["idle", "downloading", "ready", "failed", "cancelled"]
 MarkKind = Literal["cut", "skip"]
 
 
@@ -96,6 +100,11 @@ class ClipModel(BaseModel):
     size_bytes: int = 0
     status: ClipStatus = "queued"
     error: str | None = None
+    subtitle_status: SubtitleStatus = "idle"
+    subtitle_srt_name: str | None = None
+    subtitle_txt_name: str | None = None
+    subtitle_json_name: str | None = None
+    subtitle_error: str | None = None
     created_at: str
     updated_at: str
 
@@ -124,6 +133,11 @@ class SessionSummaryModel(BaseModel):
     master_mp4_name: str | None = None
     master_export_status: MasterExportStatus = "idle"
     master_export_error: str | None = None
+    master_subtitle_status: SubtitleStatus = "idle"
+    master_subtitle_srt_name: str | None = None
+    master_subtitle_txt_name: str | None = None
+    master_subtitle_json_name: str | None = None
+    master_subtitle_error: str | None = None
     started_at: str
     ended_at: str | None = None
     created_at: str
@@ -207,9 +221,38 @@ class ClipRecutRequest(BaseModel):
     create_new: bool = False
 
 
+class PickDirectoryRequest(BaseModel):
+    prompt: str | None = Field(default=None, max_length=120)
+    default_path: str | None = Field(default=None, max_length=1024)
+
+
 class PickDirectoryResponse(BaseModel):
     path: str | None = None
     cancelled: bool = False
+
+
+class SubtitleSegmentModel(BaseModel):
+    index: int
+    start_ms: int
+    end_ms: int
+    text: str
+
+
+class SubtitleDetailModel(BaseModel):
+    target_kind: SubtitleTargetKind
+    target_id: str
+    session_id: str
+    subtitle_status: SubtitleStatus = "idle"
+    subtitle_srt_name: str | None = None
+    subtitle_txt_name: str | None = None
+    subtitle_json_name: str | None = None
+    subtitle_error: str | None = None
+    version: int = 1
+    model: str = ""
+    language: str = "Chinese"
+    hotwords: list[str] = Field(default_factory=list)
+    duration_ms: int = 0
+    segments: list[SubtitleSegmentModel] = Field(default_factory=list)
 
 
 class PurgeRawResponse(BaseModel):
@@ -237,6 +280,11 @@ class SettingsModel(BaseModel):
     disk_stop_gb: float = 1.0
     reconnect_backoff_sec: list[int | float] = Field(default_factory=_default_backoff)
     raw_retention_days: int = 0
+    asr_models_dir: str = ""
+    default_asr_models_dir: str = ""
+    asr_model_name: str = "Qwen3-ASR-1.7B-6bit"
+    asr_hotwords: list[str] = Field(default_factory=list)
+    asr_auto_transcribe: bool = False
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -249,6 +297,10 @@ class SettingsUpdateRequest(BaseModel):
     disk_stop_gb: float | None = Field(default=None, ge=0.2)
     reconnect_backoff_sec: list[int | float] | None = None
     raw_retention_days: int | None = Field(default=None, ge=0, le=3650)
+    asr_models_dir: str | None = None
+    asr_model_name: str | None = Field(default=None, max_length=120)
+    asr_hotwords: list[str] | None = Field(default=None, max_length=150)
+    asr_auto_transcribe: bool | None = None
 
 
 class ToolCheckModel(BaseModel):
@@ -265,11 +317,33 @@ class SelfCheckResponse(BaseModel):
     chrome: ToolCheckModel
     ffmpeg: ToolCheckModel
     ffprobe: ToolCheckModel
+    asr: ToolCheckModel
     recordings_dir: str
     disk_free_gb: float
     disk_warn_gb: float
     disk_ok: bool
     proxy_env_detected: list[str] = Field(default_factory=list)
+
+
+class AsrModelStatusModel(BaseModel):
+    models_dir: str
+    model_name: str = "Qwen3-ASR-1.7B-6bit"
+    qwen_ready: bool
+    vad_ready: bool
+    mlx_installed: bool
+    ready: bool
+    download_state: ModelDownloadState = "idle"
+    stage: str = ""
+    message: str = ""
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    percent: float = 0.0
+    error: str | None = None
+    estimated_size_gb: float = 1.9
+
+
+class AsrModelDownloadRequest(BaseModel):
+    use_mirror: bool = True
 
 
 class SimDropStreamRequest(BaseModel):

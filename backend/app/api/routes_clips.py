@@ -5,10 +5,17 @@ from __future__ import annotations
 import asyncio
 import platform
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
-from app.schemas.models import ClipModel, ClipRecutRequest, ClipUpdateRequest, OkResponse
+from app.schemas.models import (
+    ClipModel,
+    ClipRecutRequest,
+    ClipUpdateRequest,
+    OkResponse,
+    SubtitleDetailModel,
+    SubtitleFormat,
+)
 from app.services.recorder.runtime import (
     ClipTooShortError,
     PathSecurityError,
@@ -138,4 +145,49 @@ async def get_clip_thumb(clip_id: str, request: Request) -> FileResponse:
         path=thumb_path,
         media_type="image/jpeg",
         filename=str(clip["thumb_name"] or thumb_path.name),
+    )
+
+
+@router.post("/{clip_id}/subtitles", response_model=ClipModel)
+async def transcribe_clip_subtitles(clip_id: str, request: Request) -> ClipModel:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        return await rt.transcribe_clip(clip_id)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RecorderStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.get("/{clip_id}/subtitles", response_model=SubtitleDetailModel)
+async def get_clip_subtitles(clip_id: str, request: Request) -> SubtitleDetailModel:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        return await rt.get_clip_subtitles(clip_id)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.get("/{clip_id}/subtitles/download")
+async def download_clip_subtitles(
+    clip_id: str,
+    request: Request,
+    fmt: SubtitleFormat = Query(default="srt", alias="format"),
+) -> FileResponse:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        filename, target_path, media_type = await rt.resolve_subtitle_download("clip", clip_id, fmt)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    return FileResponse(
+        path=target_path,
+        media_type=media_type,
+        filename=filename,
     )

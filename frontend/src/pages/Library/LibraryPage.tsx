@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   AlertTriangle,
+  Captions,
   Check,
   Clock,
   Download,
@@ -26,6 +27,7 @@ import {
 import { ClipCard } from "@/components/clips/ClipCard";
 import { RecutModal } from "@/components/clips/RecutModal";
 import { ClipPlayerModal } from "@/components/video/ClipPlayerModal";
+import { SubtitleViewerModal } from "@/components/video/SubtitleViewerModal";
 import { api, ApiError } from "@/lib/api";
 import {
   cn,
@@ -53,6 +55,7 @@ export function LibraryPage() {
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [playingClipId, setPlayingClipId] = useState<string | null>(null);
   const [playingMaster, setPlayingMaster] = useState(false);
+  const [viewingMasterSubtitles, setViewingMasterSubtitles] = useState(false);
   const [recuttingClipId, setRecuttingClipId] = useState<string | null>(null);
   const [confirmPurge, setConfirmPurge] = useState(false);
   const [confirmDeleteSession, setConfirmDeleteSession] = useState(false);
@@ -94,6 +97,7 @@ export function LibraryPage() {
     setConfirmDeleteSession(false);
     setPlayingClipId(null);
     setPlayingMaster(false);
+    setViewingMasterSubtitles(false);
     setRecuttingClipId(null);
   }, [selectedSessionId]);
 
@@ -106,7 +110,12 @@ export function LibraryPage() {
       const clips = data?.clips ?? [];
       const hasPendingClips = clips.some((c) => c.status === "queued" || c.status === "exporting");
       const masterExporting = data?.master_export_status === "exporting";
-      return hasPendingClips || masterExporting ? 1500 : false;
+      if (hasPendingClips || masterExporting) return 1500;
+      const hasPendingSubtitles =
+        data?.master_subtitle_status === "queued" ||
+        data?.master_subtitle_status === "running" ||
+        clips.some((c) => c.subtitle_status === "queued" || c.subtitle_status === "running");
+      return hasPendingSubtitles ? 2000 : false;
     },
   });
 
@@ -169,12 +178,28 @@ export function LibraryPage() {
     },
   });
 
+  const transcribeSessionMutation = useMutation({
+    mutationFn: (sessionId: string) => api.sessions.transcribe(sessionId),
+    onSuccess: async (updated) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["sessions"] }),
+        queryClient.invalidateQueries({ queryKey: ["session-detail", updated.id] }),
+        queryClient.invalidateQueries({ queryKey: ["subtitles", "session", updated.id] }),
+      ]);
+      toast.info("已加入整场字幕识别队列，后台离线识别中…");
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "触发整场字幕识别失败");
+    },
+  });
+
   const deleteSessionMutation = useMutation({
     mutationFn: (sessionId: string) => api.sessions.delete(sessionId),
     onSuccess: async (_res, deletedSessionId) => {
       setConfirmDeleteSession(false);
       setPlayingClipId(null);
       setPlayingMaster(false);
+      setViewingMasterSubtitles(false);
       setRecuttingClipId(null);
       if (selectedSessionId === deletedSessionId) {
         const remaining = filteredSessions.filter((s) => s.id !== deletedSessionId);
@@ -239,6 +264,20 @@ export function LibraryPage() {
     }
   };
 
+  const handleTranscribeClip = async (clip: Clip) => {
+    try {
+      const updated = await api.clips.transcribe(clip.id);
+      syncStoreClip(updated);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] }),
+        queryClient.invalidateQueries({ queryKey: ["subtitles", "clip", clip.id] }),
+      ]);
+      toast.info(`已加入字幕识别队列 #${String(clip.seq_no).padStart(3, "0")}`);
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.detail : "触发切片字幕识别失败");
+    }
+  };
+
   const handleDeleteClip = async (clip: Clip) => {
     try {
       await api.clips.delete(clip.id);
@@ -262,6 +301,16 @@ export function LibraryPage() {
   const isMasterExporting = detail?.master_export_status === "exporting";
   const isMasterReady = Boolean(
     detail && detail.master_export_status === "ready" && detail.master_mp4_name
+  );
+  const masterSubtitleStatus = detail?.master_subtitle_status ?? "idle";
+  const isMasterSubtitleBusy =
+    masterSubtitleStatus === "queued" || masterSubtitleStatus === "running";
+  const isMasterSubtitleReady = masterSubtitleStatus === "ready";
+  const hasMasterSubtitleSource = Boolean(
+    detail && (detail.master_mp4_name || !detail.raw_purged)
+  );
+  const canTranscribeMaster = Boolean(
+    detail && hasMasterSubtitleSource && detail.status !== "recording" && !isMasterSubtitleBusy
   );
   const canPurgeRaw = Boolean(
     detail && !detail.raw_purged && detail.status !== "recording" && !isMasterExporting
@@ -447,6 +496,28 @@ export function LibraryPage() {
                           含母带MP4
                         </span>
                       ) : null}
+                      {session.master_subtitle_status === "queued" ||
+                      session.master_subtitle_status === "running" ? (
+                        <span
+                          className={cn(
+                            "rounded px-1.5 py-0.5 font-sans text-[10px] font-medium",
+                            selected ? "bg-sky-400/20 text-sky-200" : "bg-sky-100 text-sky-800"
+                          )}
+                        >
+                          整场字幕识别中
+                        </span>
+                      ) : session.master_subtitle_status === "ready" ? (
+                        <span
+                          className={cn(
+                            "rounded px-1.5 py-0.5 font-sans text-[10px] font-medium",
+                            selected
+                              ? "bg-emerald-400/20 text-emerald-200"
+                              : "bg-emerald-100 text-emerald-800"
+                          )}
+                        >
+                          含整场字幕
+                        </span>
+                      ) : null}
                     </div>
                   </button>
                 );
@@ -505,6 +576,16 @@ export function LibraryPage() {
                         <span className="inline-flex items-center gap-1 rounded-md bg-sky-100 px-2 py-0.5 text-[11px] font-medium text-sky-800">
                           <Loader2 className="h-3 w-3 animate-spin" />
                           <span>母带导出中</span>
+                        </span>
+                      ) : null}
+                      {isMasterSubtitleReady ? (
+                        <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                          整场字幕就绪
+                        </span>
+                      ) : isMasterSubtitleBusy ? (
+                        <span className="inline-flex items-center gap-1 rounded-md bg-sky-100 px-2 py-0.5 text-[11px] font-medium text-sky-800">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          <span>整场字幕识别中</span>
                         </span>
                       ) : null}
                     </div>
@@ -622,6 +703,82 @@ export function LibraryPage() {
                       </button>
                     ) : null}
 
+                    {/* Full-session Master Subtitle controls */}
+                    {isMasterSubtitleBusy ? (
+                      <button
+                        type="button"
+                        data-testid="btn-session-subtitles-running"
+                        disabled
+                        className="inline-flex h-8 cursor-not-allowed items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 text-[12px] font-medium text-sky-800"
+                      >
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>整场字幕识别中…</span>
+                      </button>
+                    ) : isMasterSubtitleReady ? (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="btn-view-session-subtitles"
+                          onClick={() => {
+                            setPlayingClipId(null);
+                            if (isMasterReady) {
+                              setViewingMasterSubtitles(false);
+                              setPlayingMaster(true);
+                            } else {
+                              setPlayingMaster(false);
+                              setViewingMasterSubtitles(true);
+                            }
+                          }}
+                          title={
+                            isMasterReady
+                              ? "打开整场母带 MP4 回放并联动查看整场字幕"
+                              : "查看整场离线字幕全文并导出 .SRT / .TXT"
+                          }
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 text-[12px] font-medium text-emerald-900 transition-colors hover:bg-emerald-100"
+                        >
+                          <Captions className="h-3.5 w-3.5" />
+                          <span>查看整场字幕</span>
+                        </button>
+                        <a
+                          href={api.sessions.subtitleDownloadUrl(detail.id, "srt")}
+                          download={detail.master_subtitle_srt_name ?? undefined}
+                          data-testid="btn-download-session-srt"
+                          title="下载整场 .SRT 字幕文件"
+                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-line-strong bg-white px-2.5 text-[12px] font-medium text-ink transition-colors hover:bg-surface-elevated"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>下载整场 .SRT</span>
+                        </a>
+                      </>
+                    ) : hasMasterSubtitleSource ? (
+                      <button
+                        type="button"
+                        data-testid="btn-transcribe-session"
+                        disabled={!canTranscribeMaster || transcribeSessionMutation.isPending}
+                        onClick={() => transcribeSessionMutation.mutate(detail.id)}
+                        title={
+                          detail.status === "recording"
+                            ? "当前场次正在录制中，请先停止录制后再识别整场字幕"
+                            : "使用本机 Qwen3-ASR 离线生成整场高精度字幕（支持直接基于母带 MP4 或 raw/*.flv 识别）"
+                        }
+                        className={cn(
+                          "inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium transition-colors disabled:cursor-not-allowed disabled:border-line disabled:bg-surface-elevated disabled:text-ink-muted disabled:opacity-60",
+                          masterSubtitleStatus === "failed"
+                            ? "border-red-300 bg-red-50 text-red-800 hover:bg-red-100"
+                            : "border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"
+                        )}
+                      >
+                        {transcribeSessionMutation.isPending ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Captions className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {masterSubtitleStatus === "failed" ? "重试识别整场字幕" : "识别整场字幕"}
+                        </span>
+                      </button>
+                    ) : null}
+
                     <button
                       type="button"
                       data-testid="btn-library-purge-raw"
@@ -687,6 +844,30 @@ export function LibraryPage() {
                       >
                         <RotateCcw className="h-3 w-3" />
                         <span>重试导出</span>
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {/* Master subtitle error banner */}
+                {masterSubtitleStatus === "failed" && detail.master_subtitle_error ? (
+                  <div
+                    data-testid="master-subtitle-error"
+                    className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-[12px] text-red-700"
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                      <span>整场字幕识别失败：{detail.master_subtitle_error}</span>
+                    </div>
+                    {canTranscribeMaster ? (
+                      <button
+                        type="button"
+                        disabled={transcribeSessionMutation.isPending}
+                        onClick={() => transcribeSessionMutation.mutate(detail.id)}
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-red-600 px-2.5 text-[11.5px] font-medium text-white hover:bg-red-700 disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>重试识别</span>
                       </button>
                     ) : null}
                   </div>
@@ -862,12 +1043,19 @@ export function LibraryPage() {
                         rawPurged={detail.raw_purged}
                         onPlay={(c) => {
                           setPlayingMaster(false);
+                          setViewingMasterSubtitles(false);
                           setPlayingClipId(c.id);
                         }}
                         onRename={handleRenameClip}
                         onRetry={handleRetryClip}
                         onReveal={handleRevealClip}
                         onDelete={handleDeleteClip}
+                        onTranscribe={handleTranscribeClip}
+                        onOpenSubtitles={(c) => {
+                          setPlayingMaster(false);
+                          setViewingMasterSubtitles(false);
+                          setPlayingClipId(c.id);
+                        }}
                         onRecut={
                           !detail.raw_purged && detail.status !== "recording"
                             ? (c) => setRecuttingClipId(c.id)
@@ -926,6 +1114,17 @@ export function LibraryPage() {
         clip={playingClip}
         orientation={detail?.orientation ?? "landscape"}
         resolution={detailResolution}
+        subtitleTarget={
+          playingClip
+            ? {
+                kind: "clip",
+                id: playingClip.id,
+                status: playingClip.subtitle_status,
+                error: playingClip.subtitle_error,
+                onTriggerTranscribe: () => handleTranscribeClip(playingClip),
+              }
+            : undefined
+        }
         onClose={() => setPlayingClipId(null)}
         onReveal={handleRevealClip}
       />
@@ -946,6 +1145,23 @@ export function LibraryPage() {
         badge="整场母带 MP4"
         orientation={detail?.orientation ?? "landscape"}
         resolution={detailResolution}
+        subtitleTarget={
+          detail
+            ? {
+                kind: "session",
+                id: detail.id,
+                status: detail.master_subtitle_status,
+                error: detail.master_subtitle_error,
+                onTriggerTranscribe: async () => {
+                  try {
+                    await transcribeSessionMutation.mutateAsync(detail.id);
+                  } catch {
+                    // Error toast already shown by transcribeSessionMutation.onError
+                  }
+                },
+              }
+            : undefined
+        }
         onClose={() => setPlayingMaster(false)}
         onReveal={
           detail
@@ -958,6 +1174,35 @@ export function LibraryPage() {
               }
             : undefined
         }
+      />
+
+      {/* Pure Subtitle Viewer Modal (when session subtitles exist without master MP4) */}
+      <SubtitleViewerModal
+        open={viewingMasterSubtitles && Boolean(detail)}
+        title={detail ? `${detail.room_title || detail.room_id} · 整场字幕` : "整场字幕"}
+        subtitle={
+          detail
+            ? `尚未导出母带 MP4，基于原始母带分段识别 · 时长 ${formatDurationMs(detail.duration_ms)}`
+            : undefined
+        }
+        target={
+          detail
+            ? {
+                kind: "session",
+                id: detail.id,
+                status: detail.master_subtitle_status,
+                error: detail.master_subtitle_error,
+                onTriggerTranscribe: async () => {
+                  try {
+                    await transcribeSessionMutation.mutateAsync(detail.id);
+                  } catch {
+                    // Error toast already shown by transcribeSessionMutation.onError
+                  }
+                },
+              }
+            : null
+        }
+        onClose={() => setViewingMasterSubtitles(false)}
       />
 
       {/* Recut modal */}

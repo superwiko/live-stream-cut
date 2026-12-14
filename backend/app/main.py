@@ -24,6 +24,8 @@ from app.core.logging_setup import setup_file_logging
 from app.db.database import DatabaseManager
 from app.repositories import params_repo, sessions_repo
 from app.services.adapters.douyin_selectors import ensure_selectors_file
+from app.services.media.model_downloader import AsrModelDownloader
+from app.services.media.subtitle_asr import ProbFn, TranscribeFn
 from app.services.recorder.runtime import AdapterFactory, PipeFactory, RecordRuntime
 
 log = logging.getLogger("main")
@@ -35,6 +37,10 @@ def create_app(
     clock: Clock | None = None,
     adapter_factory: AdapterFactory | None = None,
     pipe_factory: PipeFactory | None = None,
+    subtitle_transcribe_fn: TranscribeFn | None = None,
+    subtitle_vad_prob_fn: ProbFn | None = None,
+    subtitle_unload_idle_sec: float = 15.0,
+    model_downloader: AsrModelDownloader | None = None,
 ) -> FastAPI:
     """Create and configure the live-stream-cut FastAPI application."""
     cfg = config or load_config()
@@ -67,6 +73,10 @@ def create_app(
             config=cfg,
             adapter_factory=adapter_factory,
             pipe_factory=pipe_factory,
+            subtitle_transcribe_fn=subtitle_transcribe_fn,
+            subtitle_vad_prob_fn=subtitle_vad_prob_fn,
+            subtitle_unload_idle_sec=subtitle_unload_idle_sec,
+            model_downloader=model_downloader,
         )
         await runtime.refresh_settings_cache()
         purged = await runtime.purge_expired_raw_sessions()
@@ -82,6 +92,7 @@ def create_app(
         app.state.db = db
         app.state.events = events
         app.state.runtime = runtime
+        app.state.model_downloader = runtime.model_downloader
 
         try:
             yield

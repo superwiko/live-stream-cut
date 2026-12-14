@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import platform
 
-from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
 from app.repositories import clips_repo, sessions_repo
@@ -23,6 +23,8 @@ from app.schemas.models import (
     SessionDetailModel,
     SessionSnapshotModel,
     SessionSummaryModel,
+    SubtitleDetailModel,
+    SubtitleFormat,
 )
 from app.services.adapters.base import LiveEndedError, StreamDiscoveryError
 from app.services.recorder.runtime import (
@@ -232,6 +234,53 @@ async def reveal_session_master(session_id: str, request: Request) -> OkResponse
         err = stderr_bytes.decode("utf-8", errors="replace").strip()
         raise HTTPException(status_code=500, detail=f"Finder 定位失败：{err or proc.returncode}")
     return OkResponse(ok=True)
+
+
+@router.post("/sessions/{session_id}/subtitles", response_model=SessionSummaryModel)
+async def transcribe_session_subtitles(session_id: str, request: Request) -> SessionSummaryModel:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        return await rt.transcribe_session_master(session_id)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RecorderStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.get("/sessions/{session_id}/subtitles", response_model=SubtitleDetailModel)
+async def get_session_subtitles(session_id: str, request: Request) -> SubtitleDetailModel:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        return await rt.get_session_subtitles(session_id)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.get("/sessions/{session_id}/subtitles/download")
+async def download_session_subtitles(
+    session_id: str,
+    request: Request,
+    fmt: SubtitleFormat = Query(default="srt", alias="format"),
+) -> FileResponse:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        filename, target_path, media_type = await rt.resolve_subtitle_download(
+            "session", session_id, fmt
+        )
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    return FileResponse(
+        path=target_path,
+        media_type=media_type,
+        filename=filename,
+    )
 
 
 @router.delete("/sessions/{session_id}", response_model=OkResponse)

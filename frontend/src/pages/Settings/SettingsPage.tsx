@@ -1,11 +1,13 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   Bookmark,
+  Captions,
   Check,
   CheckCircle2,
   Cpu,
+  Download,
   FolderCog,
   FolderOpen,
   FolderSearch,
@@ -19,12 +21,13 @@ import {
   ShieldAlert,
   Sparkles,
   Trash2,
+  Upload,
   X,
   XCircle,
 } from "lucide-react";
 
 import { api, ApiError } from "@/lib/api";
-import { cn, formatShanghaiTime } from "@/lib/format";
+import { cn, formatBytes, formatShanghaiTime } from "@/lib/format";
 import { useRecorderStore } from "@/store/useRecorderStore";
 import { toast } from "@/store/useToastStore";
 import type { SavedRoom, SettingsUpdateRequest, SliceMode, ToolCheck } from "@/types/api";
@@ -36,6 +39,22 @@ const RETENTION_PRESETS = [
   { days: 30, label: "30 天" },
 ] as const;
 
+const FIXED_ASR_MODEL_NAME = "Qwen3-ASR-1.7B-6bit";
+const MAX_ASR_HOTWORDS = 150;
+
+function parseHotwordsInput(raw: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const normalized = raw.replace(/^\uFEFF/, "");
+  for (const part of normalized.split(/[,，、;；\n\r]+/)) {
+    const cleaned = part.trim();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    result.push(cleaned);
+  }
+  return result;
+}
+
 interface SettingsFormState {
   recordings_dir: string;
   slice_mode: SliceMode;
@@ -45,6 +64,10 @@ interface SettingsFormState {
   disk_warn_gb: string;
   disk_stop_gb: string;
   raw_retention_days: string;
+  asr_models_dir: string;
+  asr_model_name: string;
+  asr_hotwords_text: string;
+  asr_auto_transcribe: boolean;
 }
 
 function ToolCheckCard({
@@ -52,11 +75,13 @@ function ToolCheckCard({
   subtitle,
   check,
   optionalNote,
+  optionalBadgeLabel = "模拟可跳过",
 }: {
   title: string;
   subtitle: string;
   check: ToolCheck;
   optionalNote?: string;
+  optionalBadgeLabel?: string;
 }) {
   return (
     <div className="flex items-start justify-between gap-3 rounded-xl border border-line bg-surface-elevated/60 p-3.5">
@@ -94,10 +119,15 @@ function ToolCheckCard({
             <CheckCircle2 className="h-3.5 w-3.5" />
             <span>通过</span>
           </>
+        ) : optionalNote ? (
+          <>
+            <AlertTriangle className="h-3.5 w-3.5" />
+            <span>{optionalBadgeLabel}</span>
+          </>
         ) : (
           <>
             <XCircle className="h-3.5 w-3.5" />
-            <span>{optionalNote ? "模拟可跳过" : "异常"}</span>
+            <span>异常</span>
           </>
         )}
       </span>
@@ -124,8 +154,17 @@ export function SettingsPage() {
     queryFn: () => api.settings.selfCheck(),
   });
 
+  const asrModelStatusQuery = useQuery({
+    queryKey: ["asr-models-status"],
+    queryFn: () => api.settings.asrModelsStatus(),
+    refetchInterval: (query) =>
+      query.state.data?.download_state === "downloading" ? 1000 : false,
+  });
+
   const [form, setForm] = useState<SettingsFormState | null>(null);
   const [saveMessage, setSaveMessage] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [useMirror, setUseMirror] = useState(true);
+  const hotwordsFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [editingRoomId, setEditingRoomId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState("");
@@ -144,6 +183,10 @@ export function SettingsPage() {
       disk_warn_gb: String(d.disk_warn_gb),
       disk_stop_gb: String(d.disk_stop_gb),
       raw_retention_days: String(d.raw_retention_days ?? 0),
+      asr_models_dir: d.asr_models_dir || d.default_asr_models_dir || "",
+      asr_model_name: d.asr_model_name || "Qwen3-ASR-1.7B-6bit",
+      asr_hotwords_text: (d.asr_hotwords ?? []).join("\n"),
+      asr_auto_transcribe: Boolean(d.asr_auto_transcribe),
     });
   }, [settingsQuery.data]);
 
@@ -156,6 +199,25 @@ export function SettingsPage() {
       setForm((prev) => (prev ? { ...prev, recordings_dir: res.path! } : prev));
       setSaveMessage(null);
       toast.info("已选择新目录，点击下方保存生效（历史场次仍保留原目录不受影响）");
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "打开系统目录选择器失败");
+    },
+  });
+
+  const pickAsrModelsDirMutation = useMutation({
+    mutationFn: (defaultPath: string) =>
+      api.settings.pickDirectory({
+        prompt: "选择本地语音识别模型目录",
+        default_path: defaultPath || undefined,
+      }),
+    onSuccess: (res) => {
+      if (res.cancelled || !res.path) {
+        return;
+      }
+      setForm((prev) => (prev ? { ...prev, asr_models_dir: res.path! } : prev));
+      setSaveMessage(null);
+      toast.info("已选择本地语音模型目录，点击下方保存生效");
     },
     onError: (err) => {
       toast.error(err instanceof ApiError ? err.detail : "打开系统目录选择器失败");
@@ -178,6 +240,7 @@ export function SettingsPage() {
       queryClient.setQueryData(["settings"], updated);
       setDiskWarnGb(updated.disk_warn_gb);
       void selfCheckQuery.refetch();
+      void queryClient.invalidateQueries({ queryKey: ["asr-models-status"] });
       setSaveMessage({ kind: "ok", text: "设置已保存并立即生效" });
     },
     onError: (err) => {
@@ -185,6 +248,31 @@ export function SettingsPage() {
         kind: "err",
         text: err instanceof ApiError ? err.detail : "保存设置失败",
       });
+    },
+  });
+
+  const startAsrDownloadMutation = useMutation({
+    mutationFn: () => api.settings.downloadAsrModels({ use_mirror: useMirror }),
+    onSuccess: (status) => {
+      queryClient.setQueryData(["asr-models-status"], status);
+      if (status.download_state === "ready") {
+        void queryClient.invalidateQueries({ queryKey: ["self-check"] });
+        toast.success("本地语音识别模型已就绪");
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "启动模型下载失败");
+    },
+  });
+
+  const cancelAsrDownloadMutation = useMutation({
+    mutationFn: () => api.settings.cancelAsrModelsDownload(),
+    onSuccess: (status) => {
+      queryClient.setQueryData(["asr-models-status"], status);
+      toast.info("已取消模型下载，已下载分片已保留以便断点续传");
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "取消模型下载失败");
     },
   });
 
@@ -250,6 +338,15 @@ export function SettingsPage() {
       return;
     }
 
+    const parsedHotwords = parseHotwordsInput(form.asr_hotwords_text);
+    if (parsedHotwords.length > MAX_ASR_HOTWORDS) {
+      setSaveMessage({
+        kind: "err",
+        text: `专有名词热词最多支持 ${MAX_ASR_HOTWORDS} 条（当前 ${parsedHotwords.length} 条）`,
+      });
+      return;
+    }
+
     updateSettingsMutation.mutate({
       recordings_dir: form.recordings_dir.trim(),
       slice_mode: form.slice_mode,
@@ -259,7 +356,83 @@ export function SettingsPage() {
       disk_warn_gb: warnGb,
       disk_stop_gb: stopGb,
       raw_retention_days: retentionDays,
+      asr_models_dir: form.asr_models_dir.trim(),
+      asr_model_name: FIXED_ASR_MODEL_NAME,
+      asr_hotwords: parsedHotwords,
+      asr_auto_transcribe: form.asr_auto_transcribe,
     });
+  };
+
+  const handleImportHotwordsFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !form) return;
+
+    try {
+      const content = await file.text();
+      const importedWords = parseHotwordsInput(content);
+      if (importedWords.length === 0) {
+        toast.info("所选文件中未解析到有效词条");
+        return;
+      }
+
+      const existingWords = parseHotwordsInput(form.asr_hotwords_text);
+      const merged: string[] = [];
+      const seen = new Set<string>();
+      for (const word of [...existingWords, ...importedWords]) {
+        if (seen.has(word)) continue;
+        seen.add(word);
+        merged.push(word);
+      }
+
+      const truncated = merged.length > MAX_ASR_HOTWORDS;
+      const finalWords = truncated ? merged.slice(0, MAX_ASR_HOTWORDS) : merged;
+      const addedCount = Math.max(0, finalWords.length - existingWords.length);
+
+      setForm({
+        ...form,
+        asr_hotwords_text: finalWords.join("\n"),
+      });
+      setSaveMessage(null);
+
+      if (addedCount === 0 && !truncated) {
+        toast.info("文件中的词条已全部存在，无需重复导入");
+      } else if (truncated) {
+        toast.warning(
+          `已导入 ${addedCount} 个词条（超出 ${MAX_ASR_HOTWORDS} 条上限已截断保留前 ${MAX_ASR_HOTWORDS} 条），点击下方保存生效`
+        );
+      } else {
+        toast.success(`已导入 ${addedCount} 个词条，点击下方保存生效`);
+      }
+    } catch {
+      toast.error("读取词表文件失败，请确认文件为 UTF-8 编码文本");
+    }
+  };
+
+  const handleExportHotwords = () => {
+    if (!form) return;
+    const words = parseHotwordsInput(form.asr_hotwords_text);
+    if (words.length === 0) return;
+
+    const blob = new Blob([`${words.join("\n")}\n`], {
+      type: "text/plain;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "hotwords.txt";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    toast.success(`已导出 ${words.length} 个词条至 hotwords.txt`);
+  };
+
+  const handleClearHotwords = () => {
+    if (!form) return;
+    setForm({ ...form, asr_hotwords_text: "" });
+    setSaveMessage(null);
+    toast.info("已清空热词表，点击下方保存生效");
   };
 
   const startRenameRoom = (room: SavedRoom) => {
@@ -270,14 +443,35 @@ export function SettingsPage() {
   };
 
   const selfCheck = selfCheckQuery.data;
+  const asrModelStatus = asrModelStatusQuery.data;
   const savedRecordingsDir = settingsQuery.data?.recordings_dir ?? "";
   const defaultRecordingsDir = settingsQuery.data?.default_recordings_dir ?? "";
+  const defaultAsrModelsDir = settingsQuery.data?.default_asr_models_dir ?? "";
+  const savedAsrModelsDir = (
+    settingsQuery.data?.asr_models_dir ||
+    settingsQuery.data?.default_asr_models_dir ||
+    ""
+  ).trim();
   const isRecordingsDirDirty = Boolean(
     form && settingsQuery.data && form.recordings_dir.trim() !== savedRecordingsDir
+  );
+  const isAsrModelsDirDirty = Boolean(
+    form && settingsQuery.data && form.asr_models_dir.trim() !== savedAsrModelsDir
   );
   const canResetDefaultDir = Boolean(
     form && defaultRecordingsDir && form.recordings_dir.trim() !== defaultRecordingsDir
   );
+  const canResetDefaultAsrDir = Boolean(
+    form && defaultAsrModelsDir && form.asr_models_dir.trim() !== defaultAsrModelsDir
+  );
+  const parsedHotwordsCount = form ? parseHotwordsInput(form.asr_hotwords_text).length : 0;
+
+  const isModelDownloading = asrModelStatus?.download_state === "downloading";
+  const isAllModelWeightsReady = Boolean(asrModelStatus?.qwen_ready && asrModelStatus?.vad_ready);
+  const isModelFullyReady = Boolean(isAllModelWeightsReady && asrModelStatus?.mlx_installed);
+  const isOnlyMissingVad = Boolean(asrModelStatus?.qwen_ready && !asrModelStatus?.vad_ready);
+  const isModelFailed = asrModelStatus?.download_state === "failed";
+  const isModelCancelled = asrModelStatus?.download_state === "cancelled";
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface-app">
@@ -628,6 +822,520 @@ export function SettingsPage() {
                   />
                 </label>
 
+                {/* Offline High-Precision Subtitle Recognition (Qwen3-ASR) */}
+                <div
+                  data-testid="section-asr-settings"
+                  className="space-y-4 rounded-xl border border-line bg-surface-elevated/40 p-4"
+                >
+                  <div className="flex items-center gap-2 border-b border-line/80 pb-2.5">
+                    <Captions className="h-4 w-4 text-ink-secondary" />
+                    <div>
+                      <h3 className="text-[13px] font-semibold text-ink">
+                        离线高精度字幕识别（Qwen3-ASR）
+                      </h3>
+                      <p className="text-[11.5px] text-ink-muted">
+                        纯本机 Apple Silicon MLX 离线推理，支持切片与整场生成 .SRT / .TXT 字幕及点击跳转
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* ASR Models Directory */}
+                  <div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor="asr-models-dir"
+                        className="block text-[12.5px] font-medium text-ink"
+                      >
+                        语音模型目录（asr_models_dir）
+                      </label>
+                      {isAsrModelsDirDirty ? (
+                        <span
+                          data-testid="badge-asr-models-dir-dirty"
+                          className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800"
+                        >
+                          <AlertTriangle className="h-3 w-3" />
+                          <span>待保存</span>
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                      <input
+                        id="asr-models-dir"
+                        data-testid="input-asr-models-dir"
+                        type="text"
+                        value={form.asr_models_dir}
+                        onChange={(e) => {
+                          setForm({ ...form, asr_models_dir: e.target.value });
+                          setSaveMessage(null);
+                        }}
+                        placeholder={defaultAsrModelsDir || "~/.live-stream-cut/models"}
+                        className={cn(
+                          "h-9 min-w-[240px] flex-1 rounded-lg border bg-white px-3 font-mono text-[12.5px] text-ink outline-none focus:border-accent",
+                          isAsrModelsDirDirty ? "border-amber-400 bg-amber-50/40" : "border-line"
+                        )}
+                      />
+                      <button
+                        type="button"
+                        data-testid="btn-pick-asr-dir"
+                        disabled={pickAsrModelsDirMutation.isPending}
+                        onClick={() => pickAsrModelsDirMutation.mutate(form.asr_models_dir)}
+                        className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-line-strong bg-white px-3 text-[12px] font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
+                      >
+                        {pickAsrModelsDirMutation.isPending ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <FolderSearch className="h-3.5 w-3.5" />
+                        )}
+                        <span>选择文件夹…</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="btn-reset-default-asr-dir"
+                        disabled={!canResetDefaultAsrDir}
+                        onClick={() => {
+                          if (!defaultAsrModelsDir) return;
+                          setForm({ ...form, asr_models_dir: defaultAsrModelsDir });
+                          setSaveMessage(null);
+                          toast.info("已回填默认模型目录，点击下方保存生效");
+                        }}
+                        title={
+                          defaultAsrModelsDir
+                            ? `恢复默认路径：${defaultAsrModelsDir}`
+                            : "当前已是默认路径"
+                        }
+                        className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-white px-3 text-[12px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        <span>恢复默认</span>
+                      </button>
+                    </div>
+                    {isAsrModelsDirDirty ? (
+                      <p className="mt-1.5 flex items-center gap-1.5 text-[11.5px] font-medium text-amber-800">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                        <span>请先点击底部保存设置后再下载到新目录</span>
+                      </p>
+                    ) : (
+                      <p className="mt-1 text-[11.5px] text-ink-muted">
+                        默认自动检测本机已有模型目录，缺失时可直接在下方一键下载，无需手工搬运权重
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Live Local Model Status & One-Click Download Panel */}
+                  <div data-testid="panel-asr-models" className="space-y-2.5">
+                    {asrModelStatusQuery.isLoading && !asrModelStatus ? (
+                      <div className="flex items-center gap-2 rounded-xl border border-line bg-white px-3.5 py-3 text-[12px] text-ink-muted">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>正在检测本地语音模型状态…</span>
+                      </div>
+                    ) : asrModelStatusQuery.isError && !asrModelStatus ? (
+                      <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-3 text-[12px] text-red-700">
+                        <span>检测本地模型状态失败，请稍后重试</span>
+                        <button
+                          type="button"
+                          onClick={() => void asrModelStatusQuery.refetch()}
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-red-200 bg-white px-2.5 text-[11.5px] font-medium text-red-700 hover:bg-red-50"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          <span>重试</span>
+                        </button>
+                      </div>
+                    ) : asrModelStatus ? (
+                      <>
+                        {isModelFullyReady ? (
+                          <div
+                            data-testid="card-asr-models-ready"
+                            className="rounded-xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-3"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                                <span className="text-[12.5px] font-semibold text-emerald-900">
+                                  本地模型已就绪 ·{" "}
+                                  <code className="font-mono">{FIXED_ASR_MODEL_NAME}</code> +{" "}
+                                  <code className="font-mono">Silero VAD</code>
+                                </span>
+                              </div>
+                              <span className="inline-flex items-center rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800">
+                                开箱可用
+                              </span>
+                            </div>
+                            <p className="mt-1 text-[11.5px] text-emerald-800/90">
+                              固定使用本地高精度 1.7B 模型 + Silero VAD 句级切分，离线转写准确度优先
+                              {asrModelStatus.total_bytes > 0
+                                ? `（已占用 ${formatBytes(asrModelStatus.total_bytes)}）`
+                                : ""}
+                            </p>
+                          </div>
+                        ) : isModelDownloading ? (
+                          <div
+                            data-testid="card-asr-models-downloading"
+                            className="space-y-3 rounded-xl border border-sky-200 bg-sky-50/60 p-3.5"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-sky-600" />
+                                <span className="text-[12.5px] font-semibold text-sky-950">
+                                  正在下载本地模型权重
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2.5">
+                                <span
+                                  data-testid="asr-download-percent"
+                                  className="font-mono text-[12.5px] font-semibold tabular-nums text-sky-900"
+                                >
+                                  {asrModelStatus.percent.toFixed(1)}%
+                                </span>
+                                <button
+                                  type="button"
+                                  data-testid="btn-cancel-asr-download"
+                                  disabled={cancelAsrDownloadMutation.isPending}
+                                  onClick={() => cancelAsrDownloadMutation.mutate()}
+                                  className="inline-flex h-7 items-center gap-1 rounded-md border border-sky-300 bg-white px-2.5 text-[11.5px] font-medium text-sky-900 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:opacity-50"
+                                >
+                                  {cancelAsrDownloadMutation.isPending ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <X className="h-3 w-3" />
+                                  )}
+                                  <span>取消下载</span>
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="h-2 w-full overflow-hidden rounded-full bg-sky-100">
+                              <div
+                                data-testid="asr-download-progress-bar"
+                                className="h-full rounded-full bg-sky-600 transition-[width] duration-300 ease-out"
+                                style={{
+                                  width: `${Math.min(100, Math.max(0, asrModelStatus.percent))}%`,
+                                }}
+                              />
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-sky-900/90">
+                              <span className="truncate">
+                                {asrModelStatus.message || "正在下载模型文件…"}
+                              </span>
+                              <span className="shrink-0 font-mono tabular-nums text-sky-800">
+                                {formatBytes(asrModelStatus.downloaded_bytes)}
+                                {asrModelStatus.total_bytes > 0
+                                  ? ` / ${formatBytes(asrModelStatus.total_bytes)}`
+                                  : ""}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px]">
+                              <span
+                                className={cn(
+                                  "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono",
+                                  asrModelStatus.qwen_ready
+                                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                                    : "border-sky-200 bg-white/80 text-sky-900"
+                                )}
+                              >
+                                {asrModelStatus.qwen_ready ? (
+                                  <CheckCircle2 className="h-3 w-3 text-emerald-600" />
+                                ) : (
+                                  <Loader2 className="h-3 w-3 animate-spin text-sky-600" />
+                                )}
+                                <span>
+                                  {FIXED_ASR_MODEL_NAME} ·{" "}
+                                  {asrModelStatus.qwen_ready ? "已就绪" : "下载中"}
+                                </span>
+                              </span>
+                              <span
+                                className={cn(
+                                  "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono",
+                                  asrModelStatus.vad_ready
+                                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                                    : "border-sky-200 bg-white/80 text-sky-900"
+                                )}
+                              >
+                                {asrModelStatus.vad_ready ? (
+                                  <CheckCircle2 className="h-3 w-3 text-emerald-600" />
+                                ) : (
+                                  <Loader2 className="h-3 w-3 animate-spin text-sky-600" />
+                                )}
+                                <span>
+                                  Silero VAD · {asrModelStatus.vad_ready ? "已就绪" : "下载中"}
+                                </span>
+                              </span>
+                            </div>
+                          </div>
+                        ) : (
+                          <div
+                            data-testid="card-asr-models-missing"
+                            className="space-y-3 rounded-xl border border-line bg-white p-3.5"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span className="text-[12.5px] font-medium text-ink">
+                                  本地模型状态
+                                </span>
+                                <span className="rounded-md bg-zinc-900 px-2 py-0.5 font-mono text-[11px] font-semibold text-white">
+                                  {FIXED_ASR_MODEL_NAME}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={asrModelStatusQuery.isFetching}
+                                onClick={() => void asrModelStatusQuery.refetch()}
+                                className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-surface-elevated px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink disabled:opacity-50"
+                              >
+                                <RefreshCw
+                                  className={cn(
+                                    "h-3 w-3",
+                                    asrModelStatusQuery.isFetching && "animate-spin"
+                                  )}
+                                />
+                                <span>刷新状态</span>
+                              </button>
+                            </div>
+
+                            {/* Individual model readiness pills */}
+                            <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
+                              <span
+                                data-testid="status-qwen-model"
+                                className={cn(
+                                  "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-medium",
+                                  asrModelStatus.qwen_ready
+                                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                                    : "border-amber-200 bg-amber-50 text-amber-800"
+                                )}
+                              >
+                                {asrModelStatus.qwen_ready ? (
+                                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                                ) : (
+                                  <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
+                                )}
+                                <span className="font-mono">{FIXED_ASR_MODEL_NAME}</span>
+                                <span>{asrModelStatus.qwen_ready ? "已就绪" : "缺失"}</span>
+                              </span>
+                              <span
+                                data-testid="status-vad-model"
+                                className={cn(
+                                  "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-medium",
+                                  asrModelStatus.vad_ready
+                                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                                    : "border-amber-200 bg-amber-50 text-amber-800"
+                                )}
+                              >
+                                {asrModelStatus.vad_ready ? (
+                                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                                ) : (
+                                  <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
+                                )}
+                                <span className="font-mono">Silero VAD</span>
+                                <span>{asrModelStatus.vad_ready ? "已就绪" : "缺失"}</span>
+                              </span>
+                            </div>
+
+                            {/* Failed or cancelled feedback */}
+                            {isModelFailed ? (
+                              <div
+                                data-testid="asr-download-error"
+                                className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[11.5px] text-red-700"
+                              >
+                                <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
+                                <span className="break-words">
+                                  下载失败：
+                                  {asrModelStatus.error ||
+                                    asrModelStatus.message ||
+                                    "网络连接异常，请重试"}
+                                </span>
+                              </div>
+                            ) : isModelCancelled ? (
+                              <div
+                                data-testid="asr-download-cancelled"
+                                className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11.5px] text-amber-800"
+                              >
+                                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                                <span>
+                                  模型下载已取消（已下载的文件分片已保留，可随时点击下方按钮断点续传）
+                                </span>
+                              </div>
+                            ) : null}
+
+                            {/* Action controls when weights are missing */}
+                            {!isAllModelWeightsReady ? (
+                              <div className="space-y-2.5 border-t border-line/70 pt-2.5">
+                                {isAsrModelsDirDirty ? (
+                                  <div
+                                    data-testid="asr-dir-dirty-warning"
+                                    className="flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11.5px] font-medium text-amber-800"
+                                  >
+                                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                                    <span>请先点击底部保存设置后再下载到新目录</span>
+                                  </div>
+                                ) : null}
+
+                                <div className="flex flex-wrap items-center justify-between gap-3">
+                                  <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] text-ink-secondary">
+                                    <input
+                                      type="checkbox"
+                                      data-testid="checkbox-asr-use-mirror"
+                                      checked={useMirror}
+                                      onChange={(e) => setUseMirror(e.target.checked)}
+                                      className="h-3.5 w-3.5 accent-zinc-900"
+                                    />
+                                    <span>优先使用国内加速镜像（hf-mirror）</span>
+                                  </label>
+
+                                  <button
+                                    type="button"
+                                    data-testid="btn-download-asr-models"
+                                    disabled={
+                                      isAsrModelsDirDirty || startAsrDownloadMutation.isPending
+                                    }
+                                    onClick={() => startAsrDownloadMutation.mutate()}
+                                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+                                  >
+                                    {startAsrDownloadMutation.isPending ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    ) : (
+                                      <Download className="h-3.5 w-3.5" />
+                                    )}
+                                    <span>
+                                      {isModelFailed || isModelCancelled
+                                        ? "继续下载（断点续传）"
+                                        : isOnlyMissingVad
+                                          ? "一键补齐 Silero VAD（~2 MB）"
+                                          : `一键下载模型（~${asrModelStatus.estimated_size_gb.toFixed(1)} GB，支持断点续传）`}
+                                    </span>
+                                  </button>
+                                </div>
+                              </div>
+                            ) : null}
+                          </div>
+                        )}
+
+                        {/* Gentle notice if mlx-audio runtime is not installed */}
+                        {!asrModelStatus.mlx_installed ? (
+                          <div
+                            data-testid="notice-mlx-missing"
+                            className="flex items-start gap-2 rounded-xl border border-amber-200/80 bg-amber-50/70 px-3.5 py-2.5 text-[11.5px] text-amber-900"
+                          >
+                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                            <span>
+                              未检测到 Apple Silicon{" "}
+                              <code className="rounded bg-amber-100/80 px-1 py-0.5 font-mono text-[11px]">
+                                mlx-audio
+                              </code>{" "}
+                              运行时（可在源码环境运行{" "}
+                              <code className="rounded bg-amber-100/80 px-1 py-0.5 font-mono text-[11px]">
+                                make install-asr
+                              </code>{" "}
+                              安装）
+                            </span>
+                          </div>
+                        ) : null}
+                      </>
+                    ) : null}
+                  </div>
+
+                  {/* ASR Hotwords */}
+                  <div>
+                    <input
+                      ref={hotwordsFileInputRef}
+                      type="file"
+                      accept=".txt,.csv,text/plain"
+                      data-testid="input-import-hotwords-file"
+                      onChange={(e) => void handleImportHotwordsFile(e)}
+                      className="hidden"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor="asr-hotwords"
+                        className="block text-[12.5px] font-medium text-ink"
+                      >
+                        专有名词热词表
+                      </label>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="btn-import-hotwords"
+                          onClick={() => hotwordsFileInputRef.current?.click()}
+                          className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-white px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink"
+                        >
+                          <Upload className="h-3 w-3" />
+                          <span>导入词表 (.txt)</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="btn-export-hotwords"
+                          disabled={parsedHotwordsCount === 0}
+                          onClick={handleExportHotwords}
+                          className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-white px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <Download className="h-3 w-3" />
+                          <span>导出词表</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="btn-clear-hotwords"
+                          disabled={parsedHotwordsCount === 0}
+                          onClick={handleClearHotwords}
+                          className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-white px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          <span>清空</span>
+                        </button>
+                        <span
+                          data-testid="asr-hotwords-count"
+                          className={cn(
+                            "rounded-md px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums",
+                            parsedHotwordsCount > MAX_ASR_HOTWORDS
+                              ? "bg-red-100 text-red-700"
+                              : "bg-surface-muted text-ink-secondary"
+                          )}
+                        >
+                          {parsedHotwordsCount} / {MAX_ASR_HOTWORDS} 词条
+                        </span>
+                      </div>
+                    </div>
+                    <textarea
+                      id="asr-hotwords"
+                      data-testid="textarea-asr-hotwords"
+                      rows={4}
+                      value={form.asr_hotwords_text}
+                      onChange={(e) => {
+                        setForm({ ...form, asr_hotwords_text: e.target.value });
+                        setSaveMessage(null);
+                      }}
+                      placeholder="每行一个或用逗号、顿号分隔，例如：直播间、高光切片、4K原画、降噪麦克风"
+                      className={cn(
+                        "mt-1.5 w-full resize-y rounded-lg border bg-white px-3 py-2 text-[12.5px] leading-relaxed text-ink placeholder:text-ink-muted outline-none focus:border-accent",
+                        parsedHotwordsCount > MAX_ASR_HOTWORDS ? "border-red-400" : "border-line"
+                      )}
+                    />
+                    <p className="mt-1 text-[11.5px] text-ink-muted">
+                      上限为 {MAX_ASR_HOTWORDS} 个词条（非字数）；支持逗号、顿号、分号或换行分隔并自动去重，建议保持在 80~120 个易读错的品牌名、产品型号、人名或专业术语以获得最佳识别准确度
+                    </p>
+                  </div>
+
+                  {/* Toggle: asr_auto_transcribe */}
+                  <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line bg-white px-3.5 py-2.5">
+                    <div>
+                      <div className="text-[12.5px] font-medium text-ink">
+                        切片导出后自动后台排队识别字幕
+                      </div>
+                      <div className="text-[11.5px] text-ink-muted">
+                        默认关闭；按需串行识别、空闲 15 秒自动卸载模型释放显存，不影响直播录制与切段性能
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      data-testid="checkbox-asr-auto-transcribe"
+                      checked={form.asr_auto_transcribe}
+                      onChange={(e) =>
+                        setForm({ ...form, asr_auto_transcribe: e.target.checked })
+                      }
+                      className="h-4 w-4 shrink-0 accent-zinc-900"
+                    />
+                  </label>
+                </div>
+
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                   <div>
                     {saveMessage ? (
@@ -871,6 +1579,17 @@ export function SettingsPage() {
                     title="ffprobe"
                     subtitle="最高画质与旋转元数据探测"
                     check={selfCheck.ffprobe}
+                  />
+                  <ToolCheckCard
+                    title="Qwen3-ASR 离线字幕"
+                    subtitle="本机 MLX 高精度语音转写"
+                    check={selfCheck.asr}
+                    optionalNote={
+                      !selfCheck.asr.ok
+                        ? "可选功能：未安装 mlx-audio 或本地模型权重时，不影响核心直播录制与切片"
+                        : undefined
+                    }
+                    optionalBadgeLabel="可选未就绪"
                   />
 
                   {/* Disk Space Card */}

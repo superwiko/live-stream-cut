@@ -22,6 +22,8 @@ log = logging.getLogger("desktop_entry")
 
 # Prevent huggingface_hub Xet protocol from bypassing domestic mirrors (hf-mirror.com).
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+# Default GitHub Releases repository for out-of-the-box in-app update checks.
+os.environ.setdefault("LIVE_CUT_UPDATE_REPO", "superwiko/live-stream-cut")
 
 _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 

@@ -11,7 +11,7 @@ from fastapi import APIRouter, Body, HTTPException, Request
 
 from app.config import AppConfig, detect_proxy_env_vars
 from app.core.paths import (
-    detect_chrome,
+    detect_browser,
     detect_ffprobe,
     disk_free_gb,
 )
@@ -179,12 +179,16 @@ async def self_check(request: Request) -> SelfCheckResponse:
     free_gb = disk_free_gb(rec_dir)
     disk_ok = free_gb >= warn_gb
 
-    chrome_path = detect_chrome()
+    detected_browser = detect_browser(cfg.data_root)
     chrome_check = ToolCheckModel(
-        ok=chrome_path is not None,
-        path=str(chrome_path) if chrome_path is not None else None,
-        meets_minimum=chrome_path is not None,
-        message="Google Chrome 就绪" if chrome_path is not None else "未检测到正版 Google Chrome",
+        ok=detected_browser is not None,
+        path=str(detected_browser.path) if detected_browser is not None else None,
+        meets_minimum=detected_browser is not None,
+        message=(
+            f"{detected_browser.display_name} 就绪"
+            if detected_browser is not None
+            else "未检测到可用浏览器（Google Chrome / Edge / 内置 Chromium）"
+        ),
     )
 
     ffmpeg_info = await check_ffmpeg_version()

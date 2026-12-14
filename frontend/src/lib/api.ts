@@ -1,12 +1,14 @@
 import type {
   AsrModelDownloadRequest,
   AsrModelStatus,
+  BrowserInstallStatus,
   Clip,
   ClipRecutRequest,
   ClipUpdateRequest,
   ConnectRequest,
   ConnectResponse,
   OkResponse,
+  OpenExternalRequest,
   PickDirectoryRequest,
   PickDirectoryResponse,
   PurgeRawResponse,
@@ -21,9 +23,11 @@ import type {
   SessionSummary,
   Settings,
   SettingsUpdateRequest,
+  SetupStatus,
   SimDropStreamResponse,
   SubtitleDetail,
   SubtitleFormat,
+  UpdateCheckResponse,
 } from "@/types/api";
 
 export class ApiError extends Error {
@@ -278,6 +282,42 @@ export const api = {
     cancelAsrModelsDownload(): Promise<AsrModelStatus> {
       return request<AsrModelStatus>("/api/settings/asr-models/cancel", {
         method: "POST",
+      });
+    },
+  },
+
+  setup: {
+    status(): Promise<SetupStatus> {
+      return request<SetupStatus>("/api/setup/status");
+    },
+    complete(): Promise<SetupStatus> {
+      return request<SetupStatus>("/api/setup/complete", {
+        method: "POST",
+      });
+    },
+    installBrowser(): Promise<BrowserInstallStatus> {
+      return request<BrowserInstallStatus>("/api/setup/install-browser", {
+        method: "POST",
+      });
+    },
+    cancelBrowserInstall(): Promise<BrowserInstallStatus> {
+      return request<BrowserInstallStatus>("/api/setup/cancel-browser-install", {
+        method: "POST",
+      });
+    },
+  },
+
+  app: {
+    checkUpdate(repo?: string): Promise<UpdateCheckResponse> {
+      const cleaned = repo?.trim();
+      const suffix = cleaned ? `?repo=${encodeURIComponent(cleaned)}` : "";
+      return request<UpdateCheckResponse>(`/api/app/check-update${suffix}`);
+    },
+    openExternal(url: string): Promise<OkResponse> {
+      const body: OpenExternalRequest = { url };
+      return request<OkResponse>("/api/app/open-external", {
+        method: "POST",
+        body: JSON.stringify(body),
       });
     },
   },

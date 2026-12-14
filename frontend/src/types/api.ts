@@ -17,6 +17,9 @@ export type SubtitleStatus = "idle" | "queued" | "running" | "ready" | "failed";
 export type SubtitleTargetKind = "clip" | "session";
 export type SubtitleFormat = "srt" | "txt" | "json";
 export type ModelDownloadState = "idle" | "downloading" | "ready" | "failed" | "cancelled";
+export type BrowserKind = "chrome" | "msedge" | "chromium";
+export type BrowserInstallState = "idle" | "installing" | "ready" | "failed" | "cancelled";
+export type AsrProvider = "local_qwen" | "cloud_api";
 export type MarkKind = "cut" | "skip";
 export type AlertLevel = "info" | "warning" | "error";
 
@@ -277,6 +280,9 @@ export interface Settings {
   asr_model_name: string;
   asr_hotwords: string[];
   asr_auto_transcribe: boolean;
+  asr_provider: AsrProvider;
+  setup_completed: boolean;
+  update_repo: string;
 }
 
 export interface SettingsUpdateRequest {
@@ -293,6 +299,9 @@ export interface SettingsUpdateRequest {
   asr_model_name?: string;
   asr_hotwords?: string[];
   asr_auto_transcribe?: boolean;
+  asr_provider?: AsrProvider;
+  setup_completed?: boolean;
+  update_repo?: string;
 }
 
 export interface ToolCheck {
@@ -336,6 +345,52 @@ export interface AsrModelStatus {
 
 export interface AsrModelDownloadRequest {
   use_mirror?: boolean;
+}
+
+export interface BrowserInstallStatus {
+  ready: boolean;
+  browser_kind: BrowserKind | null;
+  browser_name: string;
+  browser_path: string | null;
+  install_state: BrowserInstallState;
+  percent: number;
+  message: string;
+  error: string | null;
+  estimated_size_mb: number;
+}
+
+export interface SetupStatus {
+  setup_completed: boolean;
+  required_ready: boolean;
+  needs_setup: boolean;
+  mode: RunMode;
+  ffmpeg: ToolCheck;
+  ffprobe: ToolCheck;
+  browser: BrowserInstallStatus;
+  asr_models: AsrModelStatus;
+  recordings_dir: string;
+  disk_free_gb: number;
+}
+
+export interface UpdateCheckResponse {
+  configured: boolean;
+  repo: string;
+  current_version: string;
+  latest_version: string | null;
+  has_update: boolean;
+  release_name: string;
+  release_notes: string;
+  release_url: string | null;
+  download_url: string | null;
+  asset_name: string | null;
+  asset_size_bytes: number | null;
+  published_at: string | null;
+  message: string;
+  error: string | null;
+}
+
+export interface OpenExternalRequest {
+  url: string;
 }
 
 export interface SimDropStreamRequest {
@@ -413,5 +468,6 @@ export type WsConsoleFrame =
   | { type: "session_master_updated"; seq: number; ts: string; data: SessionMasterUpdatedEvent }
   | { type: "subtitle_updated"; seq: number; ts: string; data: SubtitleUpdatedEvent }
   | { type: "model_download_updated"; seq: number; ts: string; data: AsrModelStatus }
+  | { type: "browser_install_updated"; seq: number; ts: string; data: BrowserInstallStatus }
   | { type: "alert"; seq: number; ts: string; data: AlertEvent }
   | { type: "pong"; seq: number; ts: string; data: Record<string, never> };

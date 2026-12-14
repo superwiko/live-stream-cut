@@ -65,6 +65,7 @@ from app.services.adapters.base import (
 )
 from app.services.adapters.douyin import DouyinAdapter
 from app.services.adapters.sim import SimAdapter
+from app.services.media.browser_installer import BrowserInstaller
 from app.services.media.flv import FlvParser, FlvTag, StreamHub
 from app.services.media.ingest_pipe import IngestPipe
 from app.services.media.master_writer import FlvMasterWriter
@@ -208,6 +209,7 @@ class RecordRuntime:
         subtitle_vad_prob_fn: ProbFn | None = None,
         subtitle_unload_idle_sec: float = 15.0,
         model_downloader: AsrModelDownloader | None = None,
+        browser_installer: BrowserInstaller | None = None,
     ) -> None:
         self.conn = conn
         self.events = events
@@ -240,6 +242,11 @@ class RecordRuntime:
             self.model_downloader = model_downloader
         else:
             self.model_downloader = AsrModelDownloader(events=events)
+        if browser_installer is not None:
+            browser_installer.bind_events(events)
+            self.browser_installer = browser_installer
+        else:
+            self.browser_installer = BrowserInstaller(events=events)
 
         self._op_lock = asyncio.Lock()
         self._session_json_lock = asyncio.Lock()
@@ -2536,3 +2543,4 @@ class RecordRuntime:
         await self.slicer.shutdown(wait_timeout_sec=10.0)
         await self.subtitle_worker.shutdown(wait_timeout_sec=5.0)
         await self.model_downloader.shutdown()
+        await self.browser_installer.shutdown()

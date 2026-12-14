@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -20,6 +21,8 @@ from app.db.database import transaction
 DEFAULT_ASR_MODEL_NAME = "Qwen3-ASR-1.7B-6bit"
 MAX_ASR_HOTWORDS = 150
 DEFAULT_ASR_HOTWORDS: tuple[str, ...] = ()
+VALID_ASR_PROVIDERS: tuple[str, ...] = ("local_qwen", "cloud_api")
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 DEFAULT_PARAMS: dict[str, Any] = {
     "recordings_dir": "",
@@ -35,7 +38,20 @@ DEFAULT_PARAMS: dict[str, Any] = {
     "asr_model_name": DEFAULT_ASR_MODEL_NAME,
     "asr_hotwords": [],
     "asr_auto_transcribe": False,
+    "asr_provider": "local_qwen",
+    "setup_completed": False,
+    "update_repo": "",
 }
+
+
+def validate_github_repo(raw_repo: str) -> str:
+    """Validate GitHub repository slug (``owner/repo``) or empty string."""
+    cleaned = raw_repo.strip()
+    if not cleaned:
+        return ""
+    if ".." in cleaned or not _GITHUB_REPO_RE.match(cleaned):
+        raise ValueError("update_repo 格式无效，应为 owner/repo 或留空")
+    return cleaned
 
 
 def validate_writable_directory(raw_path: str) -> str:
@@ -220,6 +236,20 @@ def _validate_param(key: str, value: Any) -> Any:
         if not isinstance(value, bool):
             raise ValueError("asr_auto_transcribe must be a boolean")
         return value
+    if key == "asr_provider":
+        if value not in VALID_ASR_PROVIDERS:
+            raise ValueError("asr_provider must be 'local_qwen' or 'cloud_api'")
+        return str(value)
+    if key == "setup_completed":
+        if not isinstance(value, bool):
+            raise ValueError("setup_completed must be a boolean")
+        return value
+    if key == "update_repo":
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("update_repo must be a string")
+        return validate_github_repo(value)
     raise ValueError(f"Unknown parameter key: {key!r}")
 
 
@@ -249,6 +279,15 @@ async def get_all_params(
     result["asr_model_name"] = DEFAULT_ASR_MODEL_NAME
     if not isinstance(result.get("asr_hotwords"), list):
         result["asr_hotwords"] = list(DEFAULT_ASR_HOTWORDS)
+    if result.get("asr_provider") not in VALID_ASR_PROVIDERS:
+        result["asr_provider"] = "local_qwen"
+    result["setup_completed"] = bool(result.get("setup_completed", False))
+    raw_repo = str(result.get("update_repo") or "").strip()
+    if not raw_repo:
+        env_repo = os.environ.get("LIVE_CUT_UPDATE_REPO", "").strip()
+        if env_repo and ".." not in env_repo and _GITHUB_REPO_RE.match(env_repo):
+            raw_repo = env_repo
+    result["update_repo"] = raw_repo
     return result
 
 

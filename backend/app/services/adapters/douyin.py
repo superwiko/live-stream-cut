@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlsplit
 
 from app.config import strip_proxy_env
-from app.core.paths import scout_profile_dir
+from app.core.paths import detect_browser, scout_profile_dir
 from app.services.adapters.base import (
     DiscoveredStream,
     IngestSource,
@@ -601,6 +601,7 @@ def build_chrome_launch_options(
     *,
     headless: bool = True,
     channel: str | None = "chrome",
+    executable_path: Path | str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build Playwright ``launch_persistent_context`` options with proxy env stripped."""
@@ -615,6 +616,8 @@ def build_chrome_launch_options(
     env_chrome = os.environ.get("LIVE_CUT_CHROME_PATH", "").strip()
     if env_chrome and Path(env_chrome).expanduser().is_file():
         opts["executable_path"] = str(Path(env_chrome).expanduser())
+    elif executable_path is not None:
+        opts["executable_path"] = str(Path(executable_path).expanduser())
     elif channel:
         opts["channel"] = channel
     return opts
@@ -785,6 +788,12 @@ class DouyinAdapter:
                 return self._page
             await self._close_context_only()
 
+        detected = detect_browser(self._data_root)
+        if detected is None:
+            raise StreamDiscoveryError(
+                "未检测到可用浏览器（Google Chrome / Edge / 内置 Chromium），请先完成环境初始化"
+            )
+
         from playwright.async_api import async_playwright
 
         self._profile_dir.mkdir(parents=True, exist_ok=True)
@@ -793,11 +802,19 @@ class DouyinAdapter:
         if self._pw is None:
             self._pw = await async_playwright().start()
 
-        opts = build_chrome_launch_options(
-            self._profile_dir,
-            headless=True,
-            channel=self._channel,
-        )
+        if detected.channel:
+            opts = build_chrome_launch_options(
+                self._profile_dir,
+                headless=True,
+                channel=detected.channel,
+            )
+        else:
+            opts = build_chrome_launch_options(
+                self._profile_dir,
+                headless=True,
+                channel=None,
+                executable_path=str(detected.path),
+            )
         context = await self._pw.chromium.launch_persistent_context(**opts)
 
         async def _route_handler(route: Route) -> None:

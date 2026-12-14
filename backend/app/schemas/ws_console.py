@@ -8,6 +8,7 @@ from pydantic import BaseModel
 
 from app.schemas.models import (
     AsrModelStatusModel,
+    BrowserInstallStatusModel,
     ClipModel,
     ConnectionState,
     MarkModel,
@@ -76,6 +77,10 @@ class SubtitleUpdatedEvent(BaseModel):
 
 class ModelDownloadUpdatedEvent(AsrModelStatusModel):
     """Payload for `/ws/console` `model_download_updated` incremental events."""
+
+
+class BrowserInstallUpdatedEvent(BrowserInstallStatusModel):
+    """Payload for `/ws/console` `browser_install_updated` incremental events."""
 
 
 def frame_data(model: BaseModel) -> dict[str, Any]:

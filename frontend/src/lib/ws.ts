@@ -2,6 +2,7 @@ import { api } from "@/lib/api";
 import { useRecorderStore } from "@/store/useRecorderStore";
 import type {
   AsrModelStatus,
+  BrowserInstallStatus,
   SessionMasterUpdatedEvent,
   SubtitleUpdatedEvent,
   WsConsoleFrame,
@@ -10,6 +11,7 @@ import type {
 export type MasterUpdatedListener = (ev: SessionMasterUpdatedEvent, ts: string) => void;
 export type SubtitleUpdatedListener = (ev: SubtitleUpdatedEvent, ts: string) => void;
 export type ModelDownloadUpdatedListener = (ev: AsrModelStatus, ts: string) => void;
+export type BrowserInstallUpdatedListener = (ev: BrowserInstallStatus, ts: string) => void;
 
 function buildWsUrl(path: string): string {
   const proto = window.location.protocol === "https:" ? "wss" : "ws";
@@ -34,6 +36,7 @@ class ConsoleWsClient {
   private masterListeners = new Set<MasterUpdatedListener>();
   private subtitleListeners = new Set<SubtitleUpdatedListener>();
   private modelDownloadListeners = new Set<ModelDownloadUpdatedListener>();
+  private browserInstallListeners = new Set<BrowserInstallUpdatedListener>();
 
   onMasterUpdated(listener: MasterUpdatedListener): () => void {
     this.masterListeners.add(listener);
@@ -53,6 +56,13 @@ class ConsoleWsClient {
     this.modelDownloadListeners.add(listener);
     return () => {
       this.modelDownloadListeners.delete(listener);
+    };
+  }
+
+  onBrowserInstallUpdated(listener: BrowserInstallUpdatedListener): () => void {
+    this.browserInstallListeners.add(listener);
+    return () => {
+      this.browserInstallListeners.delete(listener);
     };
   }
 
@@ -187,6 +197,14 @@ class ConsoleWsClient {
           lastSeq: Math.max(state.lastSeq, frame.seq),
         }));
         for (const listener of this.modelDownloadListeners) {
+          listener(frame.data, frame.ts);
+        }
+        break;
+      case "browser_install_updated":
+        useRecorderStore.setState((state) => ({
+          lastSeq: Math.max(state.lastSeq, frame.seq),
+        }));
+        for (const listener of this.browserInstallListeners) {
           listener(frame.data, frame.ts);
         }
         break;

@@ -1,16 +1,80 @@
-"""Cross-platform path management and Chrome / FFmpeg / ffprobe executable probing."""
+"""Cross-platform path management and Browser / FFmpeg / ffprobe executable probing."""
 
 from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 RESOURCES_DIR = BACKEND_ROOT / "resources"
 DEFAULT_SELECTORS_RESOURCE = RESOURCES_DIR / "douyin_selectors.default.json"
+
+BrowserKind = Literal["chrome", "msedge", "chromium"]
+
+_CHROMIUM_REV_RE = re.compile(r"chromium-(\d+)$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class DetectedBrowser:
+    """Detected browser binary for anonymous Douyin stream discovery."""
+
+    kind: BrowserKind
+    path: Path
+    channel: str | None
+    display_name: str
+
+
+def bundled_bin_dir() -> Path | None:
+    """Return bundled FFmpeg/ffprobe directory when packaged or overridden via env."""
+    env_dir = os.environ.get("LIVE_CUT_BUNDLED_BIN_DIR", "").strip()
+    if env_dir:
+        candidate = Path(env_dir).expanduser().resolve()
+        if candidate.is_dir():
+            return candidate
+
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            meipass_bin = (Path(str(meipass)) / "bin").resolve()
+            if meipass_bin.is_dir():
+                return meipass_bin
+        resources_bin = (
+            Path(sys.executable).resolve().parent.parent / "Resources" / "bin"
+        ).resolve()
+        if resources_bin.is_dir():
+            return resources_bin
+
+    return None
+
+
+def bundled_frontend_dist_dir() -> Path | None:
+    """Return built frontend dist directory when it exists and contains ``index.html``."""
+    env_dir = os.environ.get("LIVE_CUT_FRONTEND_DIST", "").strip()
+    if env_dir:
+        candidate = Path(env_dir).expanduser().resolve()
+        if (candidate / "index.html").is_file():
+            return candidate
+
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            meipass_dist = (Path(str(meipass)) / "frontend_dist").resolve()
+            if (meipass_dist / "index.html").is_file():
+                return meipass_dist
+        resources_dist = (
+            Path(sys.executable).resolve().parent.parent / "Resources" / "frontend_dist"
+        ).resolve()
+        if (resources_dist / "index.html").is_file():
+            return resources_dist
+
+    return None
 
 
 def data_dir(override: Path | None = None) -> Path:
@@ -33,6 +97,10 @@ def profiles_dir(root: Path | None = None) -> Path:
 
 def scout_profile_dir(root: Path | None = None) -> Path:
     return profiles_dir(root) / "scout"
+
+
+def browsers_dir(root: Path | None = None) -> Path:
+    return data_dir(root) / "browsers"
 
 
 def config_dir(root: Path | None = None) -> Path:
@@ -58,6 +126,7 @@ def ensure_data_dirs(root: Path | None = None) -> Path:
         base,
         profiles_dir(base),
         scout_profile_dir(base),
+        browsers_dir(base),
         config_dir(base),
         logs_dir(base),
         recordings_dir(base),
@@ -94,6 +163,142 @@ def _chrome_candidates(system_name: str) -> list[Path]:
         Path("/", "usr", "bin", "google-chrome-stable"),
         Path("/", "usr", "bin", "chromium"),
     ]
+
+
+def _edge_candidates(system_name: str) -> list[Path]:
+    if system_name == "Darwin":
+        return [
+            Path("/", "Applications", "Microsoft Edge.app", "Contents", "MacOS", "Microsoft Edge"),
+            Path.home()
+            / "Applications"
+            / "Microsoft Edge.app"
+            / "Contents"
+            / "MacOS"
+            / "Microsoft Edge",
+        ]
+    if system_name == "Windows":
+        roots = [
+            os.environ.get("PROGRAMFILES"),
+            os.environ.get("PROGRAMFILES(X86)"),
+            os.environ.get("LOCALAPPDATA"),
+        ]
+        return [Path(r) / "Microsoft" / "Edge" / "Application" / "msedge.exe" for r in roots if r]
+    return [
+        Path("/", "usr", "bin", "microsoft-edge"),
+        Path("/", "usr", "bin", "microsoft-edge-stable"),
+        Path("/", "usr", "bin", "msedge"),
+    ]
+
+
+def _chromium_revision_key(path: Path) -> tuple[int, str]:
+    match = _CHROMIUM_REV_RE.search(path.name)
+    rev = int(match.group(1)) if match else -1
+    return (rev, path.name)
+
+
+def detect_bundled_chromium(root: Path | None = None) -> Path | None:
+    """Locate Playwright-downloaded Chromium binary under ``<data_root>/browsers/chromium-*``."""
+    b_dir = browsers_dir(root)
+    if not b_dir.is_dir():
+        return None
+
+    chromium_dirs = sorted(
+        (d for d in b_dir.glob("chromium-*") if d.is_dir()),
+        key=_chromium_revision_key,
+        reverse=True,
+    )
+    relative_patterns: tuple[str, ...] = (
+        "chrome-mac*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        "chrome-mac*/Chromium.app/Contents/MacOS/Chromium",
+        "chrome-linux*/chrome",
+        "chrome-win*/chrome.exe",
+    )
+    for rev_dir in chromium_dirs:
+        for pattern in relative_patterns:
+            for candidate in sorted(rev_dir.glob(pattern)):
+                if candidate.is_file():
+                    return candidate.resolve()
+    return None
+
+
+def detect_browser(
+    root: Path | None = None,
+    *,
+    system_name: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    chrome_candidates: Sequence[Path] | None = None,
+    edge_candidates: Sequence[Path] | None = None,
+) -> DetectedBrowser | None:
+    """Three-tier browser detection: Chrome > Microsoft Edge > Bundled Playwright Chromium."""
+    # Tier 1: System Google Chrome (or explicit LIVE_CUT_CHROME_PATH override)
+    env_override = os.environ.get("LIVE_CUT_CHROME_PATH", "").strip()
+    if env_override:
+        candidate = Path(env_override).expanduser()
+        if candidate.is_file():
+            return DetectedBrowser(
+                kind="chrome",
+                path=candidate.resolve(),
+                channel="chrome",
+                display_name="Google Chrome",
+            )
+
+    sys_name = system_name or platform.system()
+    tier1_paths = (
+        list(chrome_candidates)
+        if chrome_candidates is not None
+        else [p for p in _chrome_candidates(sys_name) if p.name != "chromium"]
+    )
+    for candidate in tier1_paths:
+        if candidate.is_file():
+            return DetectedBrowser(
+                kind="chrome",
+                path=candidate.resolve(),
+                channel="chrome",
+                display_name="Google Chrome",
+            )
+    for binary in ("google-chrome", "google-chrome-stable", "chrome"):
+        found = which(binary)
+        if found:
+            return DetectedBrowser(
+                kind="chrome",
+                path=Path(found).resolve(),
+                channel="chrome",
+                display_name="Google Chrome",
+            )
+
+    # Tier 2: System Microsoft Edge
+    tier2_paths = (
+        list(edge_candidates) if edge_candidates is not None else _edge_candidates(sys_name)
+    )
+    for candidate in tier2_paths:
+        if candidate.is_file():
+            return DetectedBrowser(
+                kind="msedge",
+                path=candidate.resolve(),
+                channel="msedge",
+                display_name="Microsoft Edge",
+            )
+    for binary in ("microsoft-edge", "microsoft-edge-stable", "msedge"):
+        found = which(binary)
+        if found:
+            return DetectedBrowser(
+                kind="msedge",
+                path=Path(found).resolve(),
+                channel="msedge",
+                display_name="Microsoft Edge",
+            )
+
+    # Tier 3: Bundled Playwright Chromium under <data_root>/browsers/
+    bundled_chromium = detect_bundled_chromium(root)
+    if bundled_chromium is not None:
+        return DetectedBrowser(
+            kind="chromium",
+            path=bundled_chromium,
+            channel=None,
+            display_name="内置 Chromium",
+        )
+
+    return None
 
 
 def detect_chrome(
@@ -139,23 +344,39 @@ def _media_tool_candidates(tool_name: str, system_name: str) -> list[Path]:
     ]
 
 
+def _bundled_media_tool(tool_name: str, system_name: str) -> Path | None:
+    b_dir = bundled_bin_dir()
+    if b_dir is None:
+        return None
+    names = (f"{tool_name}.exe", tool_name) if system_name == "Windows" else (tool_name,)
+    for name in names:
+        candidate = b_dir / name
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
 def detect_ffmpeg(
     *,
     system_name: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
 ) -> Path | None:
-    """Locate the system FFmpeg executable via override, PATH, and standard paths."""
+    """Locate FFmpeg via env override, bundled bin dir, PATH, and standard paths."""
     env_override = os.environ.get("LIVE_CUT_FFMPEG_PATH")
     if env_override:
         candidate = Path(env_override).expanduser()
         if candidate.is_file():
             return candidate
 
+    sys_name = system_name or platform.system()
+    bundled = _bundled_media_tool("ffmpeg", sys_name)
+    if bundled is not None:
+        return bundled
+
     found = which("ffmpeg")
     if found:
         return Path(found)
 
-    sys_name = system_name or platform.system()
     for candidate in _media_tool_candidates("ffmpeg", sys_name):
         if candidate.is_file():
             return candidate
@@ -168,12 +389,17 @@ def detect_ffprobe(
     system_name: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
 ) -> Path | None:
-    """Locate the system ffprobe executable via override, sibling of ffmpeg, PATH, and std paths."""
+    """Locate ffprobe via env override, bundled bin dir, PATH, sibling of ffmpeg, and std paths."""
     env_override = os.environ.get("LIVE_CUT_FFPROBE_PATH")
     if env_override:
         candidate = Path(env_override).expanduser()
         if candidate.is_file():
             return candidate
+
+    sys_name = system_name or platform.system()
+    bundled = _bundled_media_tool("ffprobe", sys_name)
+    if bundled is not None:
+        return bundled
 
     found = which("ffprobe")
     if found:
@@ -186,7 +412,6 @@ def detect_ffprobe(
         if sibling.is_file():
             return sibling
 
-    sys_name = system_name or platform.system()
     for candidate in _media_tool_candidates("ffprobe", sys_name):
         if candidate.is_file():
             return candidate

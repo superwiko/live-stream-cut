@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.routes_clips import router as clips_router
 from app.api.routes_rooms import router as rooms_router
 from app.api.routes_session import router as session_router
 from app.api.routes_settings import router as settings_router
+from app.api.routes_setup import router as setup_router
 from app.api.routes_sim import router as sim_router
 from app.api.ws_console import router as ws_console_router
 from app.api.ws_stream import router as ws_stream_router
@@ -21,9 +26,11 @@ from app.config import AppConfig, load_config
 from app.core.clock import Clock, get_clock
 from app.core.events import EventBus
 from app.core.logging_setup import setup_file_logging
+from app.core.paths import bundled_frontend_dist_dir
 from app.db.database import DatabaseManager
 from app.repositories import params_repo, sessions_repo
 from app.services.adapters.douyin_selectors import ensure_selectors_file
+from app.services.media.browser_installer import BrowserInstaller
 from app.services.media.model_downloader import AsrModelDownloader
 from app.services.media.subtitle_asr import ProbFn, TranscribeFn
 from app.services.recorder.runtime import AdapterFactory, PipeFactory, RecordRuntime
@@ -41,6 +48,7 @@ def create_app(
     subtitle_vad_prob_fn: ProbFn | None = None,
     subtitle_unload_idle_sec: float = 15.0,
     model_downloader: AsrModelDownloader | None = None,
+    browser_installer: BrowserInstaller | None = None,
 ) -> FastAPI:
     """Create and configure the live-stream-cut FastAPI application."""
     cfg = config or load_config()
@@ -77,6 +85,7 @@ def create_app(
             subtitle_vad_prob_fn=subtitle_vad_prob_fn,
             subtitle_unload_idle_sec=subtitle_unload_idle_sec,
             model_downloader=model_downloader,
+            browser_installer=browser_installer,
         )
         await runtime.refresh_settings_cache()
         purged = await runtime.purge_expired_raw_sessions()
@@ -93,6 +102,7 @@ def create_app(
         app.state.events = events
         app.state.runtime = runtime
         app.state.model_downloader = runtime.model_downloader
+        app.state.browser_installer = runtime.browser_installer
 
         try:
             yield
@@ -126,12 +136,49 @@ def create_app(
     app.include_router(session_router)
     app.include_router(clips_router)
     app.include_router(settings_router)
+    app.include_router(setup_router)
     app.include_router(ws_console_router)
     app.include_router(ws_stream_router)
     if cfg.is_sim:
         app.include_router(sim_router)
 
+    serve_frontend = os.environ.get("LIVE_CUT_SERVE_FRONTEND", "").strip() != "0"
+    dist_dir = bundled_frontend_dist_dir() if serve_frontend else None
+    if dist_dir is not None:
+        _mount_frontend_spa(app, dist_dir)
+
     return app
+
+
+def _mount_frontend_spa(app: FastAPI, dist_dir: Path) -> None:
+    """Mount built frontend static assets and SPA catch-all after all /api and /ws routes."""
+    resolved_dist = dist_dir.resolve()
+    index_html = resolved_dist / "index.html"
+    assets_dir = resolved_dist / "assets"
+    if assets_dir.is_dir():
+        app.mount(
+            "/assets",
+            StaticFiles(directory=str(assets_dir)),
+            name="frontend-assets",
+        )
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str) -> FileResponse:
+        cleaned = full_path.lstrip("/")
+        if (
+            cleaned == "api"
+            or cleaned.startswith("api/")
+            or cleaned == "ws"
+            or cleaned.startswith("ws/")
+        ):
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        if cleaned:
+            candidate = (resolved_dist / cleaned).resolve()
+            if candidate.is_relative_to(resolved_dist) and candidate.is_file():
+                return FileResponse(candidate)
+
+        return FileResponse(index_html)
 
 
 app = create_app()

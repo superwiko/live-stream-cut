@@ -1,13 +1,15 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Bookmark,
   Captions,
   Check,
   CheckCircle2,
   Cpu,
   Download,
+  ExternalLink,
   FolderCog,
   FolderOpen,
   FolderSearch,
@@ -22,6 +24,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Wand2,
   X,
   XCircle,
 } from "lucide-react";
@@ -30,7 +33,15 @@ import { api, ApiError } from "@/lib/api";
 import { cn, formatBytes, formatShanghaiTime } from "@/lib/format";
 import { useRecorderStore } from "@/store/useRecorderStore";
 import { toast } from "@/store/useToastStore";
-import type { SavedRoom, SettingsUpdateRequest, SliceMode, ToolCheck } from "@/types/api";
+import type {
+  BrowserInstallStatus,
+  SavedRoom,
+  SettingsUpdateRequest,
+  SetupStatus,
+  SliceMode,
+  ToolCheck,
+  UpdateCheckResponse,
+} from "@/types/api";
 
 const RETENTION_PRESETS = [
   { days: 0, label: "仅手动清理" },
@@ -41,6 +52,12 @@ const RETENTION_PRESETS = [
 
 const FIXED_ASR_MODEL_NAME = "Qwen3-ASR-1.7B-6bit";
 const MAX_ASR_HOTWORDS = 150;
+const FALLBACK_APP_VERSION = "1.0.0";
+
+function formatVersionTag(version: string | null | undefined): string {
+  const cleaned = (version || FALLBACK_APP_VERSION).trim().replace(/^[vV]+/, "");
+  return `v${cleaned || FALLBACK_APP_VERSION}`;
+}
 
 function parseHotwordsInput(raw: string): string[] {
   const seen = new Set<string>();
@@ -68,6 +85,11 @@ interface SettingsFormState {
   asr_model_name: string;
   asr_hotwords_text: string;
   asr_auto_transcribe: boolean;
+  update_repo: string;
+}
+
+interface SettingsPageProps {
+  onOpenSetupWizard?: () => void;
 }
 
 function ToolCheckCard({
@@ -76,66 +98,71 @@ function ToolCheckCard({
   check,
   optionalNote,
   optionalBadgeLabel = "模拟可跳过",
+  footer,
 }: {
   title: string;
   subtitle: string;
   check: ToolCheck;
   optionalNote?: string;
   optionalBadgeLabel?: string;
+  footer?: ReactNode;
 }) {
   return (
-    <div className="flex items-start justify-between gap-3 rounded-xl border border-line bg-surface-elevated/60 p-3.5">
-      <div className="min-w-0">
-        <div className="flex items-center gap-2">
-          <span className="text-[13px] font-semibold text-ink">{title}</span>
-          <span className="text-[11px] text-ink-muted">{subtitle}</span>
+    <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-line bg-surface-elevated/60 p-3.5">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="text-[13px] font-semibold text-ink">{title}</span>
+            <span className="text-[11px] text-ink-muted">{subtitle}</span>
+          </div>
+          <p className="mt-1 text-[12px] text-ink-secondary">{check.message || "—"}</p>
+          {check.version ? (
+            <p className="mt-1 font-mono text-[11px] text-ink-muted">版本：{check.version}</p>
+          ) : null}
+          {check.path ? (
+            <p className="mt-0.5 truncate font-mono text-[11px] text-ink-muted" title={check.path}>
+              路径：{check.path}
+            </p>
+          ) : null}
+          {optionalNote ? (
+            <p className="mt-1 text-[11px] text-amber-700">{optionalNote}</p>
+          ) : null}
         </div>
-        <p className="mt-1 text-[12px] text-ink-secondary">{check.message || "—"}</p>
-        {check.version ? (
-          <p className="mt-1 font-mono text-[11px] text-ink-muted">版本：{check.version}</p>
-        ) : null}
-        {check.path ? (
-          <p className="mt-0.5 truncate font-mono text-[11px] text-ink-muted" title={check.path}>
-            路径：{check.path}
-          </p>
-        ) : null}
-        {optionalNote ? (
-          <p className="mt-1 text-[11px] text-amber-700">{optionalNote}</p>
-        ) : null}
-      </div>
 
-      <span
-        className={cn(
-          "inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium",
-          check.ok
-            ? "bg-emerald-100 text-emerald-800"
-            : optionalNote
-              ? "bg-amber-100 text-amber-800"
-              : "bg-red-100 text-red-700"
-        )}
-      >
-        {check.ok ? (
-          <>
-            <CheckCircle2 className="h-3.5 w-3.5" />
-            <span>通过</span>
-          </>
-        ) : optionalNote ? (
-          <>
-            <AlertTriangle className="h-3.5 w-3.5" />
-            <span>{optionalBadgeLabel}</span>
-          </>
-        ) : (
-          <>
-            <XCircle className="h-3.5 w-3.5" />
-            <span>异常</span>
-          </>
-        )}
-      </span>
+        <span
+          className={cn(
+            "inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium",
+            check.ok
+              ? "bg-emerald-100 text-emerald-800"
+              : optionalNote
+                ? "bg-amber-100 text-amber-800"
+                : "bg-red-100 text-red-700"
+          )}
+        >
+          {check.ok ? (
+            <>
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              <span>通过</span>
+            </>
+          ) : optionalNote ? (
+            <>
+              <AlertTriangle className="h-3.5 w-3.5" />
+              <span>{optionalBadgeLabel}</span>
+            </>
+          ) : (
+            <>
+              <XCircle className="h-3.5 w-3.5" />
+              <span>异常</span>
+            </>
+          )}
+        </span>
+      </div>
+      {footer ? <div className="border-t border-line/70 pt-2.5">{footer}</div> : null}
     </div>
   );
 }
 
-export function SettingsPage() {
+export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
   const queryClient = useQueryClient();
   const setDiskWarnGb = useRecorderStore((s) => s.setDiskWarnGb);
 
@@ -161,9 +188,17 @@ export function SettingsPage() {
       query.state.data?.download_state === "downloading" ? 1000 : false,
   });
 
+  const setupStatusQuery = useQuery({
+    queryKey: ["setup-status"],
+    queryFn: () => api.setup.status(),
+    refetchInterval: (query) =>
+      query.state.data?.browser.install_state === "installing" ? 1000 : false,
+  });
+
   const [form, setForm] = useState<SettingsFormState | null>(null);
   const [saveMessage, setSaveMessage] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [useMirror, setUseMirror] = useState(true);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResponse | null>(null);
   const hotwordsFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [editingRoomId, setEditingRoomId] = useState<string | null>(null);
@@ -187,6 +222,7 @@ export function SettingsPage() {
       asr_model_name: d.asr_model_name || "Qwen3-ASR-1.7B-6bit",
       asr_hotwords_text: (d.asr_hotwords ?? []).join("\n"),
       asr_auto_transcribe: Boolean(d.asr_auto_transcribe),
+      update_repo: d.update_repo ?? "",
     });
   }, [settingsQuery.data]);
 
@@ -241,6 +277,7 @@ export function SettingsPage() {
       setDiskWarnGb(updated.disk_warn_gb);
       void selfCheckQuery.refetch();
       void queryClient.invalidateQueries({ queryKey: ["asr-models-status"] });
+      void queryClient.invalidateQueries({ queryKey: ["setup-status"] });
       setSaveMessage({ kind: "ok", text: "设置已保存并立即生效" });
     },
     onError: (err) => {
@@ -248,6 +285,77 @@ export function SettingsPage() {
         kind: "err",
         text: err instanceof ApiError ? err.detail : "保存设置失败",
       });
+    },
+  });
+
+  const syncBrowserInstallCache = (nextBrowser: BrowserInstallStatus) => {
+    queryClient.setQueryData<SetupStatus>(["setup-status"], (prev) => {
+      if (!prev) return prev;
+      const requiredReady =
+        prev.ffmpeg.ok && prev.ffprobe.ok && (nextBrowser.ready || prev.mode === "sim");
+      return {
+        ...prev,
+        browser: nextBrowser,
+        required_ready: requiredReady,
+        needs_setup: !prev.setup_completed || !requiredReady,
+      };
+    });
+  };
+
+  const installBrowserMutation = useMutation({
+    mutationFn: () => api.setup.installBrowser(),
+    onSuccess: (next) => {
+      syncBrowserInstallCache(next);
+      if (next.ready) {
+        void queryClient.invalidateQueries({ queryKey: ["self-check"] });
+        void queryClient.invalidateQueries({ queryKey: ["setup-status"] });
+        toast.success(next.browser_name ? `${next.browser_name} 已就绪` : "内置 Chromium 安装完成");
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "启动内置 Chromium 安装失败");
+    },
+  });
+
+  const cancelBrowserInstallMutation = useMutation({
+    mutationFn: () => api.setup.cancelBrowserInstall(),
+    onSuccess: (next) => {
+      syncBrowserInstallCache(next);
+      toast.info("已取消内置 Chromium 安装");
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "取消内置 Chromium 安装失败");
+    },
+  });
+
+  const checkUpdateMutation = useMutation({
+    mutationFn: (repo?: string) => api.app.checkUpdate(repo),
+    onSuccess: (res) => {
+      setUpdateResult(res);
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "检查更新失败");
+    },
+  });
+
+  const openExternalMutation = useMutation({
+    mutationFn: (url: string) => api.app.openExternal(url),
+    onSuccess: () => {
+      toast.success("已在默认浏览器中打开链接");
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "打开外部链接失败");
+    },
+  });
+
+  const saveUpdateRepoMutation = useMutation({
+    mutationFn: (repo: string) => api.settings.update({ update_repo: repo }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(["settings"], updated);
+      toast.success("更新仓库配置已保存");
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "保存更新仓库配置失败");
     },
   });
 
@@ -360,6 +468,7 @@ export function SettingsPage() {
       asr_model_name: FIXED_ASR_MODEL_NAME,
       asr_hotwords: parsedHotwords,
       asr_auto_transcribe: form.asr_auto_transcribe,
+      update_repo: form.update_repo.trim(),
     });
   };
 
@@ -444,7 +553,13 @@ export function SettingsPage() {
 
   const selfCheck = selfCheckQuery.data;
   const asrModelStatus = asrModelStatusQuery.data;
+  const browserInstallStatus = setupStatusQuery.data?.browser;
   const savedRecordingsDir = settingsQuery.data?.recordings_dir ?? "";
+  const savedUpdateRepo = (settingsQuery.data?.update_repo ?? "").trim();
+  const isUpdateRepoDirty = Boolean(
+    form && settingsQuery.data && form.update_repo.trim() !== savedUpdateRepo
+  );
+  const currentVersionTag = formatVersionTag(updateResult?.current_version);
   const defaultRecordingsDir = settingsQuery.data?.default_recordings_dir ?? "";
   const defaultAsrModelsDir = settingsQuery.data?.default_asr_models_dir ?? "";
   const savedAsrModelsDir = (
@@ -506,6 +621,228 @@ export function SettingsPage() {
       {/* Main Scroll Area */}
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         <div className="mx-auto max-w-4xl space-y-6">
+          {/* 0. App Version & GitHub Releases Update Checker */}
+          <section
+            data-testid="section-app-update"
+            className="rounded-xl border border-line bg-surface-panel p-5 shadow-sm"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
+              <div className="flex items-center gap-2">
+                <ArrowUpCircle className="h-4 w-4 text-ink-secondary" />
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-[14px] font-semibold text-ink">软件版本与检查更新</h2>
+                    <span
+                      data-testid="badge-app-version"
+                      className="rounded-md bg-surface-muted px-2 py-0.5 font-mono text-[11px] font-semibold text-ink"
+                    >
+                      {currentVersionTag}
+                    </span>
+                  </div>
+                  <p className="text-[12px] text-ink-muted">
+                    通过 GitHub Releases 检测新版本，或随时重新打开首次启动环境向导
+                  </p>
+                </div>
+              </div>
+
+              {onOpenSetupWizard ? (
+                <button
+                  type="button"
+                  data-testid="btn-open-setup-wizard"
+                  onClick={onOpenSetupWizard}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-surface-elevated px-3 text-[12px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink"
+                >
+                  <Wand2 className="h-3.5 w-3.5" />
+                  <span>重新打开环境向导</span>
+                </button>
+              ) : null}
+            </div>
+
+            <div className="mt-4 space-y-3">
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="update-repo"
+                    className="block text-[12.5px] font-medium text-ink"
+                  >
+                    GitHub Releases 仓库
+                  </label>
+                  {isUpdateRepoDirty ? (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                      <AlertTriangle className="h-3 w-3" />
+                      <span>待保存</span>
+                    </span>
+                  ) : null}
+                </div>
+                <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                  <input
+                    id="update-repo"
+                    data-testid="input-update-repo"
+                    type="text"
+                    value={form?.update_repo ?? ""}
+                    disabled={!form}
+                    onChange={(e) => {
+                      if (!form) return;
+                      setForm({ ...form, update_repo: e.target.value });
+                      setSaveMessage(null);
+                    }}
+                    placeholder="owner/repo，例如 yourname/live-stream-cut"
+                    className={cn(
+                      "h-9 min-w-[240px] flex-1 rounded-lg border bg-surface-elevated px-3 font-mono text-[12.5px] text-ink placeholder:font-sans placeholder:text-ink-muted outline-none focus:border-accent focus:bg-white disabled:opacity-60",
+                      isUpdateRepoDirty ? "border-amber-400 bg-amber-50/40" : "border-line"
+                    )}
+                  />
+                  {isUpdateRepoDirty && form ? (
+                    <button
+                      type="button"
+                      data-testid="btn-save-update-repo"
+                      disabled={saveUpdateRepoMutation.isPending}
+                      onClick={() => saveUpdateRepoMutation.mutate(form.update_repo.trim())}
+                      className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-line-strong bg-white px-3 text-[12px] font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
+                    >
+                      {saveUpdateRepoMutation.isPending ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Save className="h-3.5 w-3.5" />
+                      )}
+                      <span>保存</span>
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    data-testid="btn-check-update"
+                    disabled={checkUpdateMutation.isPending}
+                    onClick={() =>
+                      checkUpdateMutation.mutate(form?.update_repo.trim() || undefined)
+                    }
+                    className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    {checkUpdateMutation.isPending ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    )}
+                    <span>检查更新</span>
+                  </button>
+                </div>
+                <p className="mt-1 text-[11.5px] text-ink-muted">
+                  仓库地址可随下方「保存设置」一并持久化，也可输入后直接点击「检查更新」即时检测
+                </p>
+              </div>
+
+              {updateResult ? (
+                updateResult.has_update ? (
+                  <div
+                    data-testid="card-update-available"
+                    className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/80 p-4"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1 text-[13px] font-semibold text-emerald-950">
+                            <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                            <span>
+                              发现新版本 {formatVersionTag(updateResult.latest_version)}
+                            </span>
+                          </span>
+                          {updateResult.release_name &&
+                          updateResult.release_name !== updateResult.latest_version &&
+                          updateResult.release_name !== formatVersionTag(updateResult.latest_version) ? (
+                            <span className="rounded bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                              {updateResult.release_name}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-emerald-800/90">
+                          {updateResult.published_at ? (
+                            <span>发布时间：{formatShanghaiTime(updateResult.published_at)}</span>
+                          ) : null}
+                          {updateResult.asset_name ? (
+                            <span className="font-mono">
+                              {updateResult.asset_name}
+                              {updateResult.asset_size_bytes
+                                ? ` (${formatBytes(updateResult.asset_size_bytes)})`
+                                : ""}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                      <span className="rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-medium text-white">
+                        有新版本
+                      </span>
+                    </div>
+
+                    {updateResult.release_notes ? (
+                      <div
+                        data-testid="update-release-notes"
+                        className="max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg border border-emerald-200/80 bg-white/90 p-3 text-[12px] leading-relaxed text-ink-secondary"
+                      >
+                        {updateResult.release_notes}
+                      </div>
+                    ) : null}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {updateResult.download_url ? (
+                        <button
+                          type="button"
+                          data-testid="btn-download-dmg"
+                          disabled={openExternalMutation.isPending}
+                          onClick={() => openExternalMutation.mutate(updateResult.download_url!)}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-emerald-800 disabled:opacity-50"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>下载新版 .dmg</span>
+                        </button>
+                      ) : null}
+                      {updateResult.release_url ? (
+                        <button
+                          type="button"
+                          data-testid="btn-open-release-page"
+                          disabled={openExternalMutation.isPending}
+                          onClick={() => openExternalMutation.mutate(updateResult.release_url!)}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-[12px] font-medium text-emerald-900 transition-colors hover:bg-emerald-50 disabled:opacity-50"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          <span>打开 Release 页面</span>
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    data-testid="card-update-status"
+                    className={cn(
+                      "flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[12px]",
+                      updateResult.error
+                        ? "border-red-200 bg-red-50 text-red-700"
+                        : updateResult.configured && updateResult.latest_version
+                          ? "border-emerald-200 bg-emerald-50/70 text-emerald-800"
+                          : "border-amber-200 bg-amber-50/70 text-amber-800"
+                    )}
+                  >
+                    {updateResult.error ? (
+                      <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
+                    ) : updateResult.configured && updateResult.latest_version ? (
+                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                    ) : (
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                    )}
+                    <div className="min-w-0">
+                      <span>{updateResult.message || updateResult.error || "已完成更新检测"}</span>
+                      {updateResult.error &&
+                      updateResult.message &&
+                      !updateResult.message.includes(updateResult.error) ? (
+                        <span className="ml-1.5 font-mono text-[11px] opacity-80">
+                          ({updateResult.error})
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                )
+              ) : null}
+            </div>
+          </section>
+
           {/* 1. Storage & Recording Parameters */}
           <section className="rounded-xl border border-line bg-surface-panel p-5 shadow-sm">
             <div className="flex items-center gap-2 border-b border-line pb-3">
@@ -827,16 +1164,24 @@ export function SettingsPage() {
                   data-testid="section-asr-settings"
                   className="space-y-4 rounded-xl border border-line bg-surface-elevated/40 p-4"
                 >
-                  <div className="flex items-center gap-2 border-b border-line/80 pb-2.5">
-                    <Captions className="h-4 w-4 text-ink-secondary" />
-                    <div>
-                      <h3 className="text-[13px] font-semibold text-ink">
-                        离线高精度字幕识别（Qwen3-ASR）
-                      </h3>
-                      <p className="text-[11.5px] text-ink-muted">
-                        纯本机 Apple Silicon MLX 离线推理，支持切片与整场生成 .SRT / .TXT 字幕及点击跳转
-                      </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/80 pb-2.5">
+                    <div className="flex items-center gap-2">
+                      <Captions className="h-4 w-4 text-ink-secondary" />
+                      <div>
+                        <h3 className="text-[13px] font-semibold text-ink">
+                          离线高精度字幕识别（Qwen3-ASR）
+                        </h3>
+                        <p className="text-[11.5px] text-ink-muted">
+                          纯本机 Apple Silicon MLX 离线推理，支持切片与整场生成 .SRT / .TXT 字幕及点击跳转
+                        </p>
+                      </div>
                     </div>
+                    <span
+                      data-testid="badge-asr-provider-mode"
+                      className="inline-flex shrink-0 items-center rounded-full border border-line-strong bg-white px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary"
+                    >
+                      当前引擎：本地 MLX（预留在线 API 扩展位）
+                    </span>
                   </div>
 
                   {/* ASR Models Directory */}
@@ -1530,7 +1875,7 @@ export function SettingsPage() {
                 <div>
                   <h2 className="text-[14px] font-semibold text-ink">本机环境自检</h2>
                   <p className="text-[12px] text-ink-muted">
-                    检测正版 Google Chrome、FFmpeg（需 ≥ 6.1 支持 Enhanced FLV hvc1）、ffprobe、磁盘空间与代理环境
+                    检测可用浏览器（Chrome / Edge / 内置 Chromium）、FFmpeg（需 ≥ 6.1 支持 Enhanced FLV hvc1）、ffprobe、磁盘空间与代理环境
                   </p>
                 </div>
               </div>
@@ -1561,13 +1906,81 @@ export function SettingsPage() {
               <div className="mt-4 space-y-3">
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                   <ToolCheckCard
-                    title="Google Chrome"
-                    subtitle="抖音直播侦察"
+                    title="直播侦察浏览器"
+                    subtitle="Chrome / Edge / 内置 Chromium"
                     check={selfCheck.chrome}
                     optionalNote={
                       !selfCheck.chrome.ok && selfCheck.mode === "sim"
-                        ? "当前为模拟模式（sim），无需 Chrome 即可测试"
+                        ? "当前为模拟模式（sim），无需浏览器即可测试"
                         : undefined
+                    }
+                    footer={
+                      !selfCheck.chrome.ok ? (
+                        browserInstallStatus?.install_state === "installing" ? (
+                          <div
+                            data-testid="settings-browser-installing"
+                            className="space-y-2 rounded-lg border border-sky-200 bg-sky-50/70 p-2.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate text-[11.5px] font-medium text-sky-950">
+                                {browserInstallStatus.message || "正在安装内置 Chromium…"}
+                              </span>
+                              <div className="flex shrink-0 items-center gap-2">
+                                <span className="font-mono text-[11.5px] font-semibold tabular-nums text-sky-900">
+                                  {browserInstallStatus.percent.toFixed(0)}%
+                                </span>
+                                <button
+                                  type="button"
+                                  data-testid="btn-settings-cancel-browser-install"
+                                  disabled={cancelBrowserInstallMutation.isPending}
+                                  onClick={() => cancelBrowserInstallMutation.mutate()}
+                                  className="inline-flex h-6 items-center gap-1 rounded border border-sky-300 bg-white px-2 text-[11px] font-medium text-sky-900 hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:opacity-50"
+                                >
+                                  <X className="h-3 w-3" />
+                                  <span>取消</span>
+                                </button>
+                              </div>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-sky-100">
+                              <div
+                                className="h-full rounded-full bg-sky-600 transition-[width] duration-300 ease-out"
+                                style={{
+                                  width: `${Math.min(100, Math.max(0, browserInstallStatus.percent))}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {browserInstallStatus?.install_state === "failed" ? (
+                              <p className="text-[11.5px] text-red-700">
+                                {browserInstallStatus.error ||
+                                  browserInstallStatus.message ||
+                                  "内置 Chromium 安装失败"}
+                              </p>
+                            ) : null}
+                            <button
+                              type="button"
+                              data-testid="btn-settings-install-browser"
+                              disabled={installBrowserMutation.isPending}
+                              onClick={() => installBrowserMutation.mutate()}
+                              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 disabled:opacity-50"
+                            >
+                              {installBrowserMutation.isPending ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Download className="h-3.5 w-3.5" />
+                              )}
+                              <span>
+                                {browserInstallStatus?.install_state === "failed" ||
+                                browserInstallStatus?.install_state === "cancelled"
+                                  ? "重新安装内置 Chromium"
+                                  : `一键安装内置 Chromium（~${browserInstallStatus?.estimated_size_mb || 160} MB）`}
+                              </span>
+                            </button>
+                          </div>
+                        )
+                      ) : undefined
                     }
                   />
                   <ToolCheckCard

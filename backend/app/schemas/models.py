@@ -19,6 +19,9 @@ SubtitleStatus = Literal["idle", "queued", "running", "ready", "failed"]
 SubtitleTargetKind = Literal["clip", "session"]
 SubtitleFormat = Literal["srt", "txt", "json"]
 ModelDownloadState = Literal["idle", "downloading", "ready", "failed", "cancelled"]
+BrowserKind = Literal["chrome", "msedge", "chromium"]
+BrowserInstallState = Literal["idle", "installing", "ready", "failed", "cancelled"]
+AsrProvider = Literal["local_qwen", "cloud_api"]
 MarkKind = Literal["cut", "skip"]
 
 
@@ -285,6 +288,9 @@ class SettingsModel(BaseModel):
     asr_model_name: str = "Qwen3-ASR-1.7B-6bit"
     asr_hotwords: list[str] = Field(default_factory=list)
     asr_auto_transcribe: bool = False
+    asr_provider: AsrProvider = "local_qwen"
+    setup_completed: bool = False
+    update_repo: str = ""
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -301,6 +307,9 @@ class SettingsUpdateRequest(BaseModel):
     asr_model_name: str | None = Field(default=None, max_length=120)
     asr_hotwords: list[str] | None = Field(default=None, max_length=150)
     asr_auto_transcribe: bool | None = None
+    asr_provider: AsrProvider | None = None
+    setup_completed: bool | None = None
+    update_repo: str | None = Field(default=None, max_length=200)
 
 
 class ToolCheckModel(BaseModel):
@@ -344,6 +353,52 @@ class AsrModelStatusModel(BaseModel):
 
 class AsrModelDownloadRequest(BaseModel):
     use_mirror: bool = True
+
+
+class BrowserInstallStatusModel(BaseModel):
+    ready: bool
+    browser_kind: BrowserKind | None = None
+    browser_name: str = ""
+    browser_path: str | None = None
+    install_state: BrowserInstallState = "idle"
+    percent: float = 0.0
+    message: str = ""
+    error: str | None = None
+    estimated_size_mb: int = 160
+
+
+class SetupStatusResponse(BaseModel):
+    setup_completed: bool
+    required_ready: bool
+    needs_setup: bool
+    mode: RunMode
+    ffmpeg: ToolCheckModel
+    ffprobe: ToolCheckModel
+    browser: BrowserInstallStatusModel
+    asr_models: AsrModelStatusModel
+    recordings_dir: str
+    disk_free_gb: float
+
+
+class UpdateCheckResponse(BaseModel):
+    configured: bool
+    repo: str = ""
+    current_version: str
+    latest_version: str | None = None
+    has_update: bool = False
+    release_name: str = ""
+    release_notes: str = ""
+    release_url: str | None = None
+    download_url: str | None = None
+    asset_name: str | None = None
+    asset_size_bytes: int | None = None
+    published_at: str | None = None
+    message: str = ""
+    error: str | None = None
+
+
+class OpenExternalRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=2048)
 
 
 class SimDropStreamRequest(BaseModel):

@@ -56,6 +56,10 @@ packaging/build/
 packaging/LiveCut.icns
 *.dmg
 
+# Local planning docs (kept locally, not published to GitHub)
+PRD.md
+SPEC.md
+
 # Media files (keep TypeScript *.ts source files tracked!)
 *.flv
 *.mp4

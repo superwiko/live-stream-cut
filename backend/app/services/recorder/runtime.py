@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import shutil
+import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta
@@ -98,6 +99,7 @@ DiskFreeFn = Callable[[Path | str], float]
 
 _UNSAFE_PATH_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\s]+')
 _MULTI_UNDERSCORE_RE = re.compile(r"_+")
+DEFAULT_RECONNECT_BUDGET_SEC = 240.0
 
 
 class RecorderStateError(RuntimeError):
@@ -204,6 +206,7 @@ class RecordRuntime:
         tick_interval_sec: float = 0.5,
         disk_check_interval_sec: float = 10.0,
         live_ended_poll_interval_sec: float = 2.0,
+        reconnect_budget_sec: float = DEFAULT_RECONNECT_BUDGET_SEC,
         slicer_concurrency: int = 2,
         subtitle_transcribe_fn: TranscribeFn | None = None,
         subtitle_vad_prob_fn: ProbFn | None = None,
@@ -222,6 +225,7 @@ class RecordRuntime:
         self._tick_interval_sec = max(0.1, tick_interval_sec)
         self._disk_check_interval_sec = max(0.5, disk_check_interval_sec)
         self._live_ended_poll_interval_sec = max(0.1, live_ended_poll_interval_sec)
+        self._reconnect_budget_sec = max(0.05, float(reconnect_budget_sec))
 
         self.stream_hub = StreamHub(max_buffer_sec=2.0, now=self.clock.monotonic)
         self.master_writer = FlvMasterWriter(prebuffer_gop_sec=3.0)
@@ -285,6 +289,7 @@ class RecordRuntime:
         self._drop_task: asyncio.Task[None] | None = None
         self._sim_drop_active: bool = False
         self._master_export_tasks: dict[str, asyncio.Task[None]] = {}
+        self._master_exporting_sessions: set[str] = set()
 
         self._bitrate_samples: deque[tuple[float, int]] = deque()
         self._recordings_root: Path = (config.data_root / "recordings").resolve()
@@ -832,8 +837,12 @@ class RecordRuntime:
                 free_gb,
                 self._disk_stop_gb,
             )
-            with contextlib.suppress(RecorderStateError):
+            try:
                 await self.stop_record(export_tail=None)
+            except RecorderStateError:
+                pass
+            except OSError as exc:
+                log.error("OSError while stopping recording on low disk space: %s", exc)
             self._disk_warn_active = True
             self._publish_alert(
                 alert_id="disk_space",
@@ -871,10 +880,33 @@ class RecordRuntime:
                 await asyncio.sleep(self._tick_interval_sec)
                 if self._connection_state not in ("previewing", "reconnecting"):
                     break
-                if self._record_state == "recording" and self.master_writer.has_written_media:
-                    self._elapsed_ms = max(
-                        self._elapsed_ms, self.master_writer.current_logical_ms()
-                    )
+
+                if self._record_state == "recording":
+                    write_err = self.master_writer.error
+                    if write_err is not None:
+                        err_msg = f"磁盘写入异常，已自动停止录制: {write_err}"
+                        log.error("Master writer error during recording: %s", write_err)
+                        self._last_error = err_msg
+                        try:
+                            await self.stop_record(export_tail=None)
+                        except RecorderStateError:
+                            pass
+                        except OSError as stop_exc:
+                            log.error(
+                                "OSError while stopping recording after disk write error: %s",
+                                stop_exc,
+                            )
+                        self._publish_alert(
+                            alert_id="disk_write_error",
+                            kind="disk_write_error",
+                            message=err_msg,
+                            level="error",
+                            active=True,
+                        )
+                    elif self.master_writer.has_written_media:
+                        self._elapsed_ms = max(
+                            self._elapsed_ms, self.master_writer.current_logical_ms()
+                        )
 
                 free_gb = self._disk_free_fn(self._recordings_root)
                 tick = ws_console.RecordTickEvent(
@@ -920,7 +952,17 @@ class RecordRuntime:
         part_id = self._active_part_id
         part_logical_start = self._active_part_logical_start_ms
         if part_id is not None:
-            dur_ms, size_bytes, keyframes_ms = await self.master_writer.stop_part()
+            try:
+                dur_ms, size_bytes, keyframes_ms = await self.master_writer.stop_part()
+            except OSError as exc:
+                log.error(
+                    "OSError closing active master part %s during drop rollover: %s",
+                    part_id,
+                    exc,
+                )
+                dur_ms = self.master_writer.duration_ms
+                size_bytes = self.master_writer.size_bytes
+                keyframes_ms = self.master_writer.keyframes_ms
             part_end_ms = max(self._elapsed_ms, part_logical_start + dur_ms)
             self._elapsed_ms = part_end_ms
             part_duration = max(dur_ms, part_end_ms - part_logical_start)
@@ -985,8 +1027,15 @@ class RecordRuntime:
     async def _handle_live_ended_unlocked(self, message: str) -> None:
         """Finalize recording (if active), stop ingest, and transition to ``ended``."""
         if self._record_state == "recording":
-            with contextlib.suppress(RecorderStateError):
+            try:
                 await self._stop_record_unlocked(export_tail=None, ended=True)
+            except RecorderStateError:
+                pass
+            except OSError as exc:
+                log.error("OSError finalizing recording on live ended: %s", exc)
+                self._record_state = "stopped"
+                self._active_part_id = None
+                self._record_mono_start = None
 
         tick_task = self._tick_task
         self._tick_task = None
@@ -1055,8 +1104,17 @@ class RecordRuntime:
 
         min_backoff, max_backoff = self._reconnect_backoff_sec
         delay = max(0.05, min_backoff)
-        consecutive_failures = 0
-        max_failures = 3
+        budget_sec = max(0.05, self._reconnect_budget_sec)
+        disconnect_clock_mono = gap_start_mono
+        disconnect_wall_mono = time.monotonic()
+        attempts = 0
+
+        def _reconnect_elapsed() -> float:
+            return max(
+                0.0,
+                self.clock.monotonic() - disconnect_clock_mono,
+                time.monotonic() - disconnect_wall_mono,
+            )
 
         while self._connection_state == "reconnecting" and self._adapter is adapter:
             live_ended = False
@@ -1068,7 +1126,22 @@ class RecordRuntime:
                         await self._handle_live_ended_unlocked("直播已结束，已自动保存全部片段")
                 return
 
-            await asyncio.sleep(delay)
+            elapsed = _reconnect_elapsed()
+            remaining = budget_sec - elapsed
+            if attempts > 0 and remaining <= 0:
+                async with self._op_lock:
+                    if self._connection_state == "reconnecting" and self._adapter is adapter:
+                        self._last_error = (
+                            f"断流重连超时（已重试 {attempts} 次，耗时 {elapsed:.0f}s）"
+                        )
+                        await self._handle_live_ended_unlocked(
+                            "直播已结束或断流重连超时，已自动保存全部片段"
+                        )
+                return
+
+            sleep_for = min(delay, remaining) if remaining > 0 else 0.0
+            if sleep_for > 0:
+                await asyncio.sleep(sleep_for)
             if self._connection_state != "reconnecting" or self._adapter is not adapter:
                 return
 
@@ -1083,44 +1156,49 @@ class RecordRuntime:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                consecutive_failures += 1
+                attempts += 1
+                elapsed = _reconnect_elapsed()
                 log.warning(
-                    "Stream reconnect attempt %d/%d failed for %s: %s",
-                    consecutive_failures,
-                    max_failures,
+                    "Stream reconnect attempt %d failed for %s (elapsed=%.1fs/%.1fs): %s",
+                    attempts,
                     room_ref,
+                    elapsed,
+                    budget_sec,
                     exc,
                 )
                 ended_after_fail = False
                 with contextlib.suppress(Exception):
                     ended_after_fail = await adapter.check_live_ended()
-                if ended_after_fail or consecutive_failures >= max_failures:
+                if ended_after_fail or elapsed >= budget_sec:
                     async with self._op_lock:
                         if self._connection_state == "reconnecting" and self._adapter is adapter:
                             self._last_error = (
                                 None
                                 if ended_after_fail
-                                else f"连续 {max_failures} 次刷新流地址失败：{exc}"
+                                else (
+                                    f"断流重连超时（已重试 {attempts} 次，"
+                                    f"耗时 {elapsed:.0f}s）：{exc}"
+                                )
                             )
                             msg = (
                                 "直播已结束，已自动保存全部片段"
                                 if ended_after_fail
-                                else "直播已结束或断流重连失败，已自动保存全部片段"
+                                else "直播已结束或断流重连超时，已自动保存全部片段"
                             )
                             await self._handle_live_ended_unlocked(msg)
                     return
 
+                delay = min(max_backoff, delay * 2.0)
+                next_wait = min(delay, max(0.05, budget_sec - elapsed))
                 self._publish_alert(
                     alert_id="stream_reconnect",
                     kind="stream_reconnecting",
                     message=(
-                        f"断流重连失败（第 {consecutive_failures}/{max_failures} 次），"
-                        f"{delay:g} 秒后重试…"
+                        f"断流重连失败（第 {attempts} 次），{next_wait:g} 秒后重试…"
                     ),
                     level="warning",
                     active=True,
                 )
-                delay = min(max_backoff, delay * 2.0)
                 continue
 
             async with self._op_lock:
@@ -1223,7 +1301,18 @@ class RecordRuntime:
 
         size_bytes = 0
         if part_id is not None:
-            dur_ms, size_bytes, keyframes_ms = await self.master_writer.stop_part()
+            try:
+                dur_ms, size_bytes, keyframes_ms = await self.master_writer.stop_part()
+            except OSError as exc:
+                log.error("OSError closing master part %s during stop: %s", part_id, exc)
+                dur_ms = self.master_writer.duration_ms
+                size_bytes = self.master_writer.size_bytes
+                keyframes_ms = self.master_writer.keyframes_ms
+                if self._active_part_file_name:
+                    part_path = self._session_dir / "raw" / self._active_part_file_name
+                    with contextlib.suppress(OSError):
+                        if part_path.is_file():
+                            size_bytes = max(size_bytes, part_path.stat().st_size)
             end_ms = max(self._elapsed_ms, part_logical_start + dur_ms)
             if not had_written_media and dur_ms == 0 and self._record_mono_start is not None:
                 mono_ms = max(
@@ -1243,7 +1332,10 @@ class RecordRuntime:
             )
         else:
             # Recording stopped/ended while reconnecting after previous part was already closed.
-            await self.master_writer.stop_part()
+            try:
+                await self.master_writer.stop_part()
+            except OSError as exc:
+                log.error("OSError closing master writer during stop: %s", exc)
             end_ms = self._elapsed_ms
 
         has_raw_media = size_bytes > 0
@@ -1794,7 +1886,6 @@ class RecordRuntime:
         if session is None:
             raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
         await self.refresh_settings_cache()
-        self._ensure_asr_model_ready()
         session_dir = self._resolve_session_dir(session)
         if not session_dir.is_dir():
             raise ResourceNotFoundError(f"场次目录不存在：{session_dir.name}")
@@ -2234,7 +2325,9 @@ class RecordRuntime:
         if self._record_state == "recording" and self._session_id == session_id:
             raise RecorderStateError("当前场次正在录制中，无法清理母带")
         export_task = self._master_export_tasks.get(session_id)
-        if export_task is not None and not export_task.done():
+        if session_id in self._master_exporting_sessions or (
+            export_task is not None and not export_task.done()
+        ):
             raise RecorderStateError("当前场次正在导出整场母带 MP4，请稍后再清理原始母带")
         if self.subtitle_worker.is_busy("session", session_id):
             raise RecorderStateError("当前场次正在识别整场字幕，请稍后再清理原始母带")
@@ -2280,114 +2373,124 @@ class RecordRuntime:
         if self._record_state == "recording" and self._session_id == session_id:
             raise RecorderStateError("当前场次正在录制中，请先停止录制后再导出整场母带")
 
-        session = await sessions_repo.get_session(self.conn, session_id)
-        if session is None:
-            raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
-        if session["raw_purged"]:
-            raise RecorderStateError("该场次母带已清理，无法导出整场母带 MP4")
-
+        # Atomically check-and-reserve the in-flight slot BEFORE the first ``await``
+        # so double-clicking export cannot race and spawn two concurrent FFmpeg jobs.
         existing_task = self._master_export_tasks.get(session_id)
-        if (
-            session["master_export_status"] == "exporting"
-            and existing_task is not None
-            and not existing_task.done()
+        if session_id in self._master_exporting_sessions or (
+            existing_task is not None and not existing_task.done()
         ):
-            return SessionSummaryModel.model_validate(session)
+            existing = await sessions_repo.get_session(self.conn, session_id)
+            if existing is None:
+                raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
+            return SessionSummaryModel.model_validate(existing)
 
-        await self.refresh_settings_cache()
-        self._ensure_asr_model_ready()
-        session_dir = self._resolve_session_dir(session)
-        if not session_dir.is_dir():
-            raise ResourceNotFoundError(f"场次目录不存在：{session_dir.name}")
+        self._master_exporting_sessions.add(session_id)
+        task_started = False
+        try:
+            session = await sessions_repo.get_session(self.conn, session_id)
+            if session is None:
+                raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
+            if session["raw_purged"]:
+                raise RecorderStateError("该场次母带已清理，无法导出整场母带 MP4")
 
-        parts = await self._build_slice_parts(session_id, session_dir)
-        valid_parts = tuple(
-            p for p in parts if p.file_path.is_file() and p.file_path.stat().st_size > 0
-        )
-        if not valid_parts:
-            raise RecorderStateError("未找到可用的原始母带分段文件")
+            await self.refresh_settings_cache()
+            session_dir = self._resolve_session_dir(session)
+            if not session_dir.is_dir():
+                raise ResourceNotFoundError(f"场次目录不存在：{session_dir.name}")
 
-        safe_title = sanitize_filename_component(
-            str(session["room_title"]),
-            fallback=str(session["room_id"] or "session"),
-            max_len=40,
-        )
-        mp4_name = f"master_{safe_title}.mp4"
-        output_mp4 = resolve_safe_subpath(session_dir, mp4_name)
-        video_codec = str(session["video_codec"])
+            parts = await self._build_slice_parts(session_id, session_dir)
+            valid_parts = tuple(
+                p for p in parts if p.file_path.is_file() and p.file_path.stat().st_size > 0
+            )
+            if not valid_parts:
+                raise RecorderStateError("未找到可用的原始母带分段文件")
 
-        updated = await sessions_repo.update_session(
-            self.conn,
-            session_id,
-            master_mp4_name=mp4_name,
-            master_export_status="exporting",
-            clear_master_export_error=True,
-            clock=self.clock,
-        )
-        assert updated is not None
-        await self._write_session_json(session_id)
-        self._publish_session_master_updated(
-            session_id=session_id,
-            status="exporting",
-            mp4_name=mp4_name,
-            error=None,
-        )
+            safe_title = sanitize_filename_component(
+                str(session["room_title"]),
+                fallback=str(session["room_id"] or "session"),
+                max_len=40,
+            )
+            mp4_name = f"master_{safe_title}.mp4"
+            output_mp4 = resolve_safe_subpath(session_dir, mp4_name)
+            video_codec = str(session["video_codec"])
 
-        async def _run_export() -> None:
-            try:
-                await export_master_mp4(
-                    parts=valid_parts,
-                    output_mp4_path=output_mp4,
-                    video_codec=video_codec,
-                    temp_tag=session_id,
-                )
-            except asyncio.CancelledError:
-                log.info("Master export for session %s cancelled", session_id)
-                raise
-            except Exception as exc:  # noqa: BLE001
-                log.warning("Master export failed for session %s: %s", session_id, exc)
+            updated = await sessions_repo.update_session(
+                self.conn,
+                session_id,
+                master_mp4_name=mp4_name,
+                master_export_status="exporting",
+                clear_master_export_error=True,
+                clock=self.clock,
+            )
+            assert updated is not None
+            await self._write_session_json(session_id)
+            self._publish_session_master_updated(
+                session_id=session_id,
+                status="exporting",
+                mp4_name=mp4_name,
+                error=None,
+            )
+
+            async def _run_export() -> None:
+                try:
+                    await export_master_mp4(
+                        parts=valid_parts,
+                        output_mp4_path=output_mp4,
+                        video_codec=video_codec,
+                        temp_tag=session_id,
+                    )
+                except asyncio.CancelledError:
+                    log.info("Master export for session %s cancelled", session_id)
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Master export failed for session %s: %s", session_id, exc)
+                    await sessions_repo.update_session(
+                        self.conn,
+                        session_id,
+                        master_export_status="failed",
+                        master_export_error=str(exc),
+                        clock=self.clock,
+                    )
+                    await self._write_session_json(session_id)
+                    self._publish_session_master_updated(
+                        session_id=session_id,
+                        status="failed",
+                        mp4_name=mp4_name,
+                        error=str(exc),
+                    )
+                    return
+
                 await sessions_repo.update_session(
                     self.conn,
                     session_id,
-                    master_export_status="failed",
-                    master_export_error=str(exc),
+                    master_mp4_name=mp4_name,
+                    master_export_status="ready",
+                    clear_master_export_error=True,
                     clock=self.clock,
                 )
                 await self._write_session_json(session_id)
                 self._publish_session_master_updated(
                     session_id=session_id,
-                    status="failed",
+                    status="ready",
                     mp4_name=mp4_name,
-                    error=str(exc),
+                    error=None,
                 )
-                return
 
-            await sessions_repo.update_session(
-                self.conn,
-                session_id,
-                master_mp4_name=mp4_name,
-                master_export_status="ready",
-                clear_master_export_error=True,
-                clock=self.clock,
+            task = asyncio.get_running_loop().create_task(
+                _run_export(), name=f"master-export-{session_id}"
             )
-            await self._write_session_json(session_id)
-            self._publish_session_master_updated(
-                session_id=session_id,
-                status="ready",
-                mp4_name=mp4_name,
-                error=None,
-            )
+            self._master_export_tasks[session_id] = task
+            task_started = True
 
-        task = asyncio.get_running_loop().create_task(
-            _run_export(), name=f"master-export-{session_id}"
-        )
-        self._master_export_tasks[session_id] = task
+            def _cleanup_master_task(_t: asyncio.Task[None]) -> None:
+                self._master_export_tasks.pop(session_id, None)
+                self._master_exporting_sessions.discard(session_id)
 
-        def _cleanup_master_task(_t: asyncio.Task[None]) -> None:
-            self._master_export_tasks.pop(session_id, None)
-
-        task.add_done_callback(_cleanup_master_task)
-        return SessionSummaryModel.model_validate(updated)
+            task.add_done_callback(_cleanup_master_task)
+            return SessionSummaryModel.model_validate(updated)
+        finally:
+            if not task_started:
+                self._master_exporting_sessions.discard(session_id)
 
     async def resolve_session_master_file(self, session_id: str) -> tuple[dict[str, Any], Path]:
         """Resolve and validate the exported ``master_*.mp4`` file for ``session_id``."""
@@ -2409,7 +2512,9 @@ class RecordRuntime:
         if self._record_state == "recording" and self._session_id == session_id:
             raise RecorderStateError("当前场次正在录制中，无法删除")
         export_task = self._master_export_tasks.get(session_id)
-        if export_task is not None and not export_task.done():
+        if session_id in self._master_exporting_sessions or (
+            export_task is not None and not export_task.done()
+        ):
             raise RecorderStateError("当前场次正在导出整场母带，请稍后再删除")
         if self.subtitle_worker.is_busy("session", session_id):
             raise RecorderStateError("当前场次正在识别整场字幕，请稍后再删除")
@@ -2540,6 +2645,7 @@ class RecordRuntime:
             with contextlib.suppress(Exception):
                 await asyncio.gather(*tasks, return_exceptions=True)
             self._master_export_tasks.clear()
+        self._master_exporting_sessions.clear()
         await self.slicer.shutdown(wait_timeout_sec=10.0)
         await self.subtitle_worker.shutdown(wait_timeout_sec=5.0)
         await self.model_downloader.shutdown()

@@ -1,5 +1,5 @@
 SHELL := /bin/zsh
-.PHONY: install install-asr dev dev-sim test dmg
+.PHONY: install install-asr dev dev-sim test dmg dmg-fast
 
 VENV := backend/.venv
 PYTHON := $(VENV)/bin/python
@@ -50,5 +50,8 @@ test:
 	cd backend && ../${PYTEST}
 	cd frontend && npm run lint && npm run typecheck && npm run build
 
-dmg:
+dmg: test
+	./scripts/build_dmg.sh
+
+dmg-fast:
 	./scripts/build_dmg.sh

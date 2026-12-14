@@ -143,8 +143,10 @@ async def open_session_dir(session_id: str, request: Request) -> OkResponse:
     rt: RecordRuntime = request.app.state.runtime
     try:
         target_dir = await rt.resolve_session_directory(session_id)
-    except ResourceNotFoundError as exc:
+    except (ResourceNotFoundError, FileNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RecorderStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except PathSecurityError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 

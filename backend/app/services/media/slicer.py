@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import shutil
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -307,6 +308,24 @@ def _smart_cut_bitrate_arg(bitrate_bps: int) -> str:
     return f"{DEFAULT_SMART_CUT_BITRATE_KBPS}k"
 
 
+def compute_slice_timeout_sec(
+    clip_duration_sec: float,
+    *,
+    mode: SliceMode,
+    base_timeout_sec: float = 120.0,
+    is_software_fallback: bool = False,
+) -> float:
+    """Compute FFmpeg timeout budget, scaling with clip duration for ``smart_cut`` re-encoding."""
+    base = max(5.0, float(base_timeout_sec))
+    if mode != "smart_cut":
+        return base
+    dur = max(0.0, float(clip_duration_sec))
+    scaled = max(base, min(1800.0, dur * 4.0 + 60.0))
+    if is_software_fallback:
+        return min(2400.0, max(scaled, dur * 6.0 + 60.0))
+    return scaled
+
+
 def build_single_smart_cut_command(
     ffmpeg_bin: Path | str,
     segment: PartSegment,
@@ -475,7 +494,7 @@ async def generate_thumbnail(
     timeout_sec: float = 15.0,
 ) -> Path | None:
     """Extract a JPEG thumbnail at 0.2 s, falling back to 0 s if the clip is very short."""
-    tmp_thumb = thumb_path.with_name(f".{thumb_path.stem}.tmp.jpg")
+    tmp_thumb = thumb_path.with_name(f".{thumb_path.stem}.{uuid.uuid4().hex[:8]}.tmp.jpg")
     for seek_sec in ("0.2", "0"):
         with contextlib.suppress(OSError):
             tmp_thumb.unlink()
@@ -526,6 +545,7 @@ async def _export_single_segment(
     bitrate_bps: int,
     faststart: bool,
     timeout_sec: float,
+    fallback_timeout_sec: float | None = None,
     primary_encoder: str | None = None,
     fallback_encoder: str | None = None,
 ) -> None:
@@ -575,7 +595,8 @@ async def _export_single_segment(
             bitrate_bps=bitrate_bps,
             faststart=faststart,
         )
-        rc, err = await _run_ffmpeg(fb_cmd, timeout_sec=timeout_sec)
+        fb_timeout = fallback_timeout_sec if fallback_timeout_sec is not None else timeout_sec
+        rc, err = await _run_ffmpeg(fb_cmd, timeout_sec=fb_timeout)
     if rc != 0:
         raise SliceError(f"FFmpeg 精准切片失败 (rc={rc}): {err or 'unknown error'}")
 
@@ -590,7 +611,7 @@ async def export_slice_files(
     mode: SliceMode = "copy",
     bitrate_bps: int = 0,
     ffmpeg_path: Path | None = None,
-    timeout_sec: float = 120.0,
+    timeout_sec: float | None = None,
     temp_tag: str = "slice",
 ) -> ExportResult:
     """Execute FFmpeg slicing (``copy`` or ``smart_cut``, single or multi-part) + thumbnail."""
@@ -602,6 +623,19 @@ async def export_slice_files(
     for seg in mapped.segments:
         if not seg.file_path.is_file() or seg.file_path.stat().st_size == 0:
             raise SliceError(f"母带文件缺失或为空：{seg.file_path.name}")
+
+    clip_duration_sec = max(0.0, (end_ms - start_ms) / 1000.0)
+    effective_timeout = (
+        max(5.0, float(timeout_sec))
+        if timeout_sec is not None
+        else compute_slice_timeout_sec(clip_duration_sec, mode=mode, base_timeout_sec=120.0)
+    )
+    fallback_timeout = compute_slice_timeout_sec(
+        clip_duration_sec,
+        mode=mode,
+        base_timeout_sec=effective_timeout,
+        is_software_fallback=True,
+    )
 
     primary_encoder: str | None = None
     fallback_encoder: str | None = None
@@ -617,7 +651,8 @@ async def export_slice_files(
             fallback_encoder = sw_enc
 
     output_mp4_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_mp4_path = output_mp4_path.with_name(f"{output_mp4_path.stem}.tmp.mp4")
+    run_token = uuid.uuid4().hex[:8]
+    tmp_mp4_path = output_mp4_path.with_name(f".{output_mp4_path.stem}.{run_token}.tmp.mp4")
 
     try:
         with contextlib.suppress(OSError):
@@ -632,12 +667,13 @@ async def export_slice_files(
                 mode=mode,
                 bitrate_bps=bitrate_bps,
                 faststart=True,
-                timeout_sec=timeout_sec,
+                timeout_sec=effective_timeout,
+                fallback_timeout_sec=fallback_timeout,
                 primary_encoder=primary_encoder,
                 fallback_encoder=fallback_encoder,
             )
         else:
-            work_dir = output_mp4_path.parent / f".concat_{temp_tag}_{os.getpid()}"
+            work_dir = output_mp4_path.parent / f".concat_{temp_tag}_{os.getpid()}_{run_token}"
             work_dir.mkdir(parents=True, exist_ok=True)
             try:
                 seg_files: list[Path] = []
@@ -651,7 +687,8 @@ async def export_slice_files(
                         mode=mode,
                         bitrate_bps=bitrate_bps,
                         faststart=False,
-                        timeout_sec=timeout_sec,
+                        timeout_sec=effective_timeout,
+                        fallback_timeout_sec=fallback_timeout,
                         primary_encoder=primary_encoder,
                         fallback_encoder=fallback_encoder,
                     )
@@ -669,7 +706,7 @@ async def export_slice_files(
                     tmp_mp4_path,
                     video_codec=video_codec,
                 )
-                rc, err = await _run_ffmpeg(concat_cmd, timeout_sec=timeout_sec)
+                rc, err = await _run_ffmpeg(concat_cmd, timeout_sec=effective_timeout)
                 if rc != 0:
                     raise SliceError(f"跨段拼接失败 (rc={rc}): {err or 'unknown error'}")
             finally:
@@ -690,7 +727,7 @@ async def export_slice_files(
         ffmpeg_bin,
         output_mp4_path,
         thumb_target,
-        timeout_sec=min(20.0, timeout_sec),
+        timeout_sec=min(20.0, effective_timeout),
     )
 
     actual_start_ms = (
@@ -730,7 +767,8 @@ async def export_master_mp4(
         raise SliceError("未找到可用的母带分段文件，无法导出整场母带")
 
     output_mp4_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_mp4_path = output_mp4_path.with_name(f".{output_mp4_path.stem}.tmp.mp4")
+    run_token = uuid.uuid4().hex[:8]
+    tmp_mp4_path = output_mp4_path.with_name(f".{output_mp4_path.stem}.{run_token}.tmp.mp4")
 
     try:
         with contextlib.suppress(OSError):
@@ -747,7 +785,9 @@ async def export_master_mp4(
             if rc != 0:
                 raise SliceError(f"母带封装 MP4 失败 (rc={rc}): {err or 'unknown error'}")
         else:
-            work_dir = output_mp4_path.parent / f".master_concat_{temp_tag}_{os.getpid()}"
+            work_dir = (
+                output_mp4_path.parent / f".master_concat_{temp_tag}_{os.getpid()}_{run_token}"
+            )
             work_dir.mkdir(parents=True, exist_ok=True)
             try:
                 list_txt = work_dir / "list.txt"
@@ -798,6 +838,7 @@ class ClipSlicer:
         self._ffmpeg_path = ffmpeg_path
         self._timeout_sec = max(5.0, float(timeout_sec))
         self._tasks: set[asyncio.Task[None]] = set()
+        self._active_tasks: dict[str, asyncio.Task[None]] = {}
         self._shutting_down = False
 
     @property
@@ -805,13 +846,32 @@ class ClipSlicer:
         return len(self._tasks)
 
     def enqueue(self, job: SliceJob) -> asyncio.Task[None]:
-        """Submit a ``SliceJob`` into the bounded worker pool without blocking the caller."""
+        """Submit a ``SliceJob`` into the bounded worker pool without blocking the caller.
+
+        If an earlier task for the same ``clip_id`` is still in flight (e.g. rapid recut/retry),
+        it is cancelled and drained before the newer job executes so temp files and DB updates
+        never race.
+        """
         if self._shutting_down:
             raise SliceError("切片引擎正在关闭，无法提交新任务")
+        prev_task = self._active_tasks.get(job.clip_id)
+        if prev_task is not None and not prev_task.done():
+            prev_task.cancel()
+
         loop = asyncio.get_running_loop()
-        task = loop.create_task(self._run_job(job), name=f"slice-{job.clip_id}")
+        task = loop.create_task(
+            self._run_job(job, prev_task=prev_task),
+            name=f"slice-{job.clip_id}",
+        )
+        self._active_tasks[job.clip_id] = task
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+
+        def _on_done(done_task: asyncio.Task[None]) -> None:
+            self._tasks.discard(done_task)
+            if self._active_tasks.get(job.clip_id) is done_task:
+                self._active_tasks.pop(job.clip_id, None)
+
+        task.add_done_callback(_on_done)
         return task
 
     async def _notify(self, row: dict[str, object] | None) -> None:
@@ -823,8 +883,24 @@ class ClipSlicer:
         except Exception as exc:  # noqa: BLE001
             log.warning("on_clip_updated callback failed for %s: %s", model.id, exc)
 
-    async def _run_job(self, job: SliceJob) -> None:
+    async def _run_job(
+        self,
+        job: SliceJob,
+        *,
+        prev_task: asyncio.Task[None] | None = None,
+    ) -> None:
+        current_task = asyncio.current_task()
+        if prev_task is not None and not prev_task.done():
+            prev_task.cancel()
+            await asyncio.gather(prev_task, return_exceptions=True)
+
+        if self._active_tasks.get(job.clip_id) is not current_task:
+            return
+
         async with self._semaphore:
+            if self._active_tasks.get(job.clip_id) is not current_task:
+                return
+
             exporting_row = await clips_repo.update_clip(
                 self._conn,
                 job.clip_id,
@@ -833,6 +909,13 @@ class ClipSlicer:
                 clock=self._clock,
             )
             await self._notify(exporting_row)
+
+            clip_duration_sec = max(0.0, (job.end_ms - job.start_ms) / 1000.0)
+            effective_timeout = compute_slice_timeout_sec(
+                clip_duration_sec,
+                mode=job.mode,
+                base_timeout_sec=self._timeout_sec,
+            )
 
             try:
                 result = await export_slice_files(
@@ -844,13 +927,15 @@ class ClipSlicer:
                     mode=job.mode,
                     bitrate_bps=job.bitrate_bps,
                     ffmpeg_path=self._ffmpeg_path,
-                    timeout_sec=self._timeout_sec,
+                    timeout_sec=effective_timeout,
                     temp_tag=job.clip_id,
                 )
             except asyncio.CancelledError:
-                log.info("Slice job %s cancelled during shutdown", job.clip_id)
+                log.info("Slice job %s cancelled", job.clip_id)
                 raise
             except Exception as exc:  # noqa: BLE001
+                if self._active_tasks.get(job.clip_id) is not current_task:
+                    return
                 log.warning("Slice job %s failed: %s", job.clip_id, exc)
                 failed_row = await clips_repo.update_clip(
                     self._conn,
@@ -860,6 +945,9 @@ class ClipSlicer:
                     clock=self._clock,
                 )
                 await self._notify(failed_row)
+                return
+
+            if self._active_tasks.get(job.clip_id) is not current_task:
                 return
 
             ready_row = await clips_repo.update_clip(

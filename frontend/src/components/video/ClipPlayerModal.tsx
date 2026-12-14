@@ -40,6 +40,7 @@ export type ClipPlayerModalProps =
   | (ClipPlayerModalCommonProps & {
       clip: Clip | null;
       mediaUrl?: undefined;
+      mediaKey?: undefined;
       title?: undefined;
       subtitle?: undefined;
       badge?: undefined;
@@ -48,6 +49,7 @@ export type ClipPlayerModalProps =
   | (ClipPlayerModalCommonProps & {
       clip?: null | undefined;
       mediaUrl: string | null;
+      mediaKey?: string;
       title: string;
       subtitle?: string;
       badge?: string;
@@ -83,7 +85,7 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
 
   const videoKey = activeClip
     ? `${activeClip.id}-${mediaFingerprint}`
-    : (activeMediaUrl ?? "");
+    : (props.mediaKey ?? activeMediaUrl ?? "");
 
   // Reset playback time & panel state when opening a different media item
   useEffect(() => {
@@ -95,6 +97,7 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

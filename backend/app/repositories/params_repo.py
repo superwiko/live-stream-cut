@@ -96,41 +96,9 @@ def resolve_recordings_dir(params: Mapping[str, Any], data_root: Path | None = N
     return default_recordings_dir(data_root)
 
 
-def _is_valid_qwen_model_dir(model_dir: Path) -> bool:
-    if not model_dir.is_dir():
-        return False
-    return (model_dir / "config.json").is_file() and any(model_dir.glob("*.safetensors"))
-
-
-def _has_qwen_model(models_dir: Path, model_name: str | None = None) -> bool:
-    if not models_dir.is_dir():
-        return False
-    if model_name is not None:
-        return _is_valid_qwen_model_dir(models_dir / model_name)
-    try:
-        for child in models_dir.iterdir():
-            if child.name.startswith("Qwen3-ASR-") and _is_valid_qwen_model_dir(child):
-                return True
-    except OSError:
-        return False
-    return False
-
-
 def default_asr_models_dir(data_root: Path | None = None) -> Path:
-    """Auto-detect default local ASR models directory without writing to external paths.
-
-    Order:
-    1. ``<data_root>/models`` if it already contains ``Qwen3-ASR-1.7B-6bit``;
-    2. Existing local shared model cache (read-only reuse) if valid ``Qwen3-ASR-*`` weights exist;
-    3. Fallback to ``<data_root>/models``.
-    """
-    local_models = (data_dir(data_root) / "models").resolve()
-    if _has_qwen_model(local_models, DEFAULT_ASR_MODEL_NAME):
-        return local_models
-    shared_cache_models = (Path.home() / ".live-auto" / "models").resolve()
-    if _has_qwen_model(shared_cache_models):
-        return shared_cache_models
-    return local_models
+    """Return LiveCut's managed local ASR models directory (``<data_root>/models``)."""
+    return (data_dir(data_root) / "models").resolve()
 
 
 def resolve_asr_models_dir(params: Mapping[str, Any], data_root: Path | None = None) -> Path:

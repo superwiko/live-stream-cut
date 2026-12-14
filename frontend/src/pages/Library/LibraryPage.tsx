@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -55,7 +55,9 @@ export function LibraryPage() {
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [playingClipId, setPlayingClipId] = useState<string | null>(null);
   const [playingMaster, setPlayingMaster] = useState(false);
+  const [masterExportRevision, setMasterExportRevision] = useState(0);
   const [viewingMasterSubtitles, setViewingMasterSubtitles] = useState(false);
+  const prevMasterExportStatusRef = useRef<string | null>(null);
   const [recuttingClipId, setRecuttingClipId] = useState<string | null>(null);
   const [confirmPurge, setConfirmPurge] = useState(false);
   const [confirmDeleteSession, setConfirmDeleteSession] = useState(false);
@@ -161,6 +163,8 @@ export function LibraryPage() {
       ]);
       if (updated.master_export_status === "exporting") {
         toast.info("已启动整场母带 MP4 导出，后台合成中…");
+      } else if (updated.master_export_status === "ready") {
+        setMasterExportRevision((rev) => rev + 1);
       }
     },
     onError: (err) => {
@@ -302,6 +306,21 @@ export function LibraryPage() {
   const isMasterReady = Boolean(
     detail && detail.master_export_status === "ready" && detail.master_mp4_name
   );
+
+  // Bump revision only when master MP4 actually enters exporting, so re-exports cleanly
+  // bust browser media cache while subtitle updates or title edits never remount <video>.
+  useEffect(() => {
+    const status = detail?.master_export_status ?? null;
+    if (status === "exporting" && prevMasterExportStatusRef.current !== "exporting") {
+      setMasterExportRevision((rev) => rev + 1);
+    }
+    prevMasterExportStatusRef.current = status;
+  }, [detail?.id, detail?.master_export_status]);
+
+  const masterMediaFingerprint =
+    detail && isMasterReady
+      ? `${detail.master_mp4_name ?? ""}-${detail.master_export_status}-${detail.duration_ms}-${masterExportRevision}`
+      : "";
   const masterSubtitleStatus = detail?.master_subtitle_status ?? "idle";
   const isMasterSubtitleBusy =
     masterSubtitleStatus === "queued" || masterSubtitleStatus === "running";
@@ -1133,8 +1152,13 @@ export function LibraryPage() {
       <ClipPlayerModal
         mediaUrl={
           playingMaster && detail && isMasterReady
-            ? api.sessions.masterMediaUrl(detail.id, detail.updated_at)
+            ? api.sessions.masterMediaUrl(detail.id, masterMediaFingerprint)
             : null
+        }
+        mediaKey={
+          playingMaster && detail && isMasterReady
+            ? `${detail.id}-${masterMediaFingerprint}`
+            : undefined
         }
         title={detail ? `${detail.room_title || detail.room_id} · 整场母带` : "整场母带"}
         subtitle={

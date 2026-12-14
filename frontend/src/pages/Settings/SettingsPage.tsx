@@ -1763,7 +1763,10 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
                               value={editingName}
                               onChange={(e) => setEditingName(e.target.value)}
                               onKeyDown={(e) => {
+                                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                                 if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  if (renameRoomMutation.isPending) return;
                                   renameRoomMutation.mutate({
                                     roomId: room.room_id,
                                     name: editingName.trim(),

@@ -20,6 +20,9 @@ from typing import Any
 
 log = logging.getLogger("desktop_entry")
 
+# Prevent huggingface_hub Xet protocol from bypassing domestic mirrors (hf-mirror.com).
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
 _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -54,6 +57,7 @@ def configure_runtime_env() -> None:
     ``LIVE_CUT_DATA_DIR``, ``LIVE_CUT_NO_GUI``, ``LIVE_CUT_MODE``,
     ``LIVE_CUT_FRONTEND_DIST``, and ``LIVE_CUT_BUNDLED_BIN_DIR``.
     """
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     os.environ.setdefault("LIVE_CUT_MODE", "real")
     os.environ.setdefault("LIVE_CUT_HOST", "127.0.0.1")
     os.environ.setdefault("LIVE_CUT_PORT", "8790")

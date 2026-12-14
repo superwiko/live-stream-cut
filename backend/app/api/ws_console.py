@@ -9,6 +9,7 @@ import json
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.core.clock import format_utc_iso
+from app.core.security import validate_local_websocket
 from app.services.recorder.runtime import RecordRuntime
 
 router = APIRouter(tags=["ws"])
@@ -16,6 +17,10 @@ router = APIRouter(tags=["ws"])
 
 @router.websocket("/ws/console")
 async def ws_console(websocket: WebSocket) -> None:
+    reject_reason = validate_local_websocket(websocket)
+    if reject_reason is not None:
+        await websocket.close(code=1008, reason=reject_reason)
+        return
     await websocket.accept()
     rt: RecordRuntime = websocket.app.state.runtime
     events = rt.events

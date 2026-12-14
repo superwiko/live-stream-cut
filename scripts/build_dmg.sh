@@ -99,6 +99,8 @@ rm -rf "${STAGING_DIR}" "${DMG_PATH}"
 mkdir -p "${STAGING_DIR}"
 ditto "${APP_BUNDLE}" "${STAGING_DIR}/${APP_NAME}.app"
 ln -s /Applications "${STAGING_DIR}/Applications"
+cp "${ROOT_DIR}/LICENSE" "${STAGING_DIR}/LICENSE"
+cp "${ROOT_DIR}/THIRD_PARTY_NOTICES.md" "${STAGING_DIR}/THIRD_PARTY_NOTICES.md"
 
 cat > "${STAGING_DIR}/首次打开说明.txt" <<'EOF'
 LiveCut (Apple Silicon macOS) 首次打开说明
@@ -106,23 +108,24 @@ LiveCut (Apple Silicon macOS) 首次打开说明
 
 安装步骤：
 1. 将 LiveCut.app 拖拽到右侧 Applications（应用程序）文件夹中。
-2. 弹出镜像后，从「应用程序」中启动 LiveCut。
+2. 弹出镜像后，从「应用程序」中双击启动 LiveCut。
 
-首次打开提示“无法验证开发者”或“已损坏”的处理方式（未公证版本）：
+首次打开提示“无法验证开发者”或“Apple 无法验证”的处理方式（未公证版本）：
 
-方式一（推荐，右键打开）：
-- 在 Finder 打开「应用程序」目录；
-- 按住 Control 键点击（或右键点击）LiveCut.app，选择「打开」；
-- 在弹出的确认对话框中再次点击「打开」，此后即可直接双击运行。
+方式一（推荐，适用于 macOS 15 Sequoia 及以上）：
+1. 先将 LiveCut.app 拖入「应用程序（Applications）」文件夹并双击运行一次；
+2. 看到系统拦截弹窗后点击「完成 / 好」关闭弹窗；
+3. 打开「系统设置 → 隐私与安全性」，拉到底部找到 LiveCut 拦截记录，点击「仍要打开」并输入本机密码确认，此后即可正常双击运行。
 
-方式二（终端移除隔离属性）：
+方式二（终端快捷命令，移除隔离属性）：
 - 打开 macOS「终端」，执行以下命令：
   xattr -cr /Applications/LiveCut.app
 - 执行完成后即可正常双击打开 LiveCut.app。
 
 运行说明：
 - 启动后会自动在本地 127.0.0.1:8790 提供服务并打开独立工作台窗口；
-- 可通过顶部菜单栏「LiveCut」图标快速重新打开工作台、录像目录、日志目录或优雅退出。
+- 可通过顶部菜单栏「LiveCut」图标快速重新打开工作台、录像目录、日志目录或优雅退出；
+- 开源许可及内置 FFmpeg（GPLv3）合规声明请见同目录 LICENSE 与 THIRD_PARTY_NOTICES.md。
 EOF
 
 echo "==> [7/7] Creating ${DMG_PATH}"

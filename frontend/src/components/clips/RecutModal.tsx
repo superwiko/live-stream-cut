@@ -105,6 +105,7 @@ export function RecutModal({
   useEffect(() => {
     if (!clip) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape" && !submitting) {
         e.preventDefault();
         e.stopPropagation();

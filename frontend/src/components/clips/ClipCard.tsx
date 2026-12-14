@@ -68,6 +68,7 @@ export function ClipCard({
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const cancelEditRef = useRef(false);
+  const isSubmittingRef = useRef(false);
 
   // Reset thumbnail error state if clip updates (e.g. after retry succeeds)
   useEffect(() => {
@@ -76,6 +77,7 @@ export function ClipCard({
 
   useEffect(() => {
     if (!editing) {
+      isSubmittingRef.current = false;
       setDraftTitle(clip.title);
     }
   }, [clip.title, editing]);
@@ -96,11 +98,13 @@ export function ClipCard({
 
   const startEditing = () => {
     cancelEditRef.current = false;
+    isSubmittingRef.current = false;
     setDraftTitle(clip.title);
     setEditing(true);
   };
 
   const commitTitle = async () => {
+    if (isSubmittingRef.current || savingTitle) return;
     if (cancelEditRef.current) {
       cancelEditRef.current = false;
       setEditing(false);
@@ -112,6 +116,7 @@ export function ClipCard({
       setEditing(false);
       return;
     }
+    isSubmittingRef.current = true;
     setSavingTitle(true);
     try {
       await onRename(clip, next);
@@ -126,6 +131,7 @@ export function ClipCard({
   };
 
   const handleTitleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     e.stopPropagation();
     if (e.key === "Enter") {
       e.preventDefault();

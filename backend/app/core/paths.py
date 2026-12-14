@@ -460,15 +460,33 @@ def detect_ffprobe(
     return None
 
 
-def disk_free_gb(path: Path | str) -> float:
-    """Return free disk space in GiB for ``path`` (climbing to nearest existing parent)."""
+def disk_free_gb(path: Path | str, *, stop_at: Path | None = None) -> float:
+    """Return free disk space in GiB for ``path`` (climbing to nearest existing parent).
+
+    On macOS, if ``path`` targets an external/network volume under ``/Volumes/<mount>`` whose
+    mount directory does not exist, immediately return ``0.0`` instead of climbing to
+    ``/Volumes`` (which would report free space on the internal system disk).
+    """
     target = Path(path).expanduser()
+    parts = target.parts
+    if len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes":
+        mount_root = Path("/") / "Volumes" / parts[2]
+        if not mount_root.exists():
+            return 0.0
+
+    stop_boundary = stop_at.expanduser() if stop_at is not None else None
     probe = target
     while not probe.exists():
+        if stop_boundary is not None and probe == stop_boundary:
+            return 0.0
         parent = probe.parent
         if parent == probe:
             break
+        if stop_boundary is not None and parent == stop_boundary and not stop_boundary.exists():
+            return 0.0
         probe = parent
+    if not probe.exists():
+        return 0.0
     try:
         usage = shutil.disk_usage(probe)
     except OSError:

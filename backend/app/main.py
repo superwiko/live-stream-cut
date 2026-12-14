@@ -27,6 +27,7 @@ from app.core.clock import Clock, get_clock
 from app.core.events import EventBus
 from app.core.logging_setup import setup_file_logging
 from app.core.paths import bundled_frontend_dist_dir
+from app.core.security import LocalRequestSecurityMiddleware
 from app.db.database import DatabaseManager
 from app.repositories import params_repo, sessions_repo
 from app.services.adapters.douyin_selectors import ensure_selectors_file
@@ -36,6 +37,9 @@ from app.services.media.subtitle_asr import ProbFn, TranscribeFn
 from app.services.recorder.runtime import AdapterFactory, PipeFactory, RecordRuntime
 
 log = logging.getLogger("main")
+
+# Prevent huggingface_hub Xet storage protocol from bypassing domestic mirrors (hf-mirror.com).
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 
 def create_app(
@@ -51,6 +55,7 @@ def create_app(
     browser_installer: BrowserInstaller | None = None,
 ) -> FastAPI:
     """Create and configure the live-stream-cut FastAPI application."""
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     cfg = config or load_config()
     clk = clock or get_clock()
 
@@ -127,6 +132,7 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(LocalRequestSecurityMiddleware)
 
     @app.get("/api/health", tags=["health"])
     async def health() -> dict[str, str]:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -12,6 +14,9 @@ import aiosqlite
 from app.core.clock import Clock, format_utc_iso, get_clock
 from app.core.ids import new_id
 from app.db.database import transaction
+from app.services.media.flv import FLV_HEADER_LEN, TAG_HEADER_LEN, FlvTag
+
+log = logging.getLogger("sessions_repo")
 
 
 def _session_row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
@@ -449,6 +454,57 @@ async def list_expired_raw_sessions(
     return [_session_row_to_dict(r) for r in rows]
 
 
+def _scan_flv_file(path: Path) -> tuple[int, int, list[int]]:
+    """Lightweight O(1)-RAM FLV tag scan returning ``(duration_ms, file_size, keyframes_ms)``."""
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return 0, 0, []
+    if file_size < FLV_HEADER_LEN:
+        return 0, file_size, []
+
+    max_ts_ms = 0
+    keyframes_ms: list[int] = []
+    try:
+        with path.open("rb") as fh:
+            file_header = fh.read(FLV_HEADER_LEN)
+            if len(file_header) < FLV_HEADER_LEN or file_header[:3] != b"FLV":
+                return 0, file_size, []
+
+            offset = FLV_HEADER_LEN
+            while offset + TAG_HEADER_LEN <= file_size:
+                tag_hdr = fh.read(TAG_HEADER_LEN)
+                if len(tag_hdr) < TAG_HEADER_LEN:
+                    break
+                tag_type = tag_hdr[0] & 0x1F
+                data_size = int.from_bytes(tag_hdr[1:4], "big")
+                tag_end = offset + TAG_HEADER_LEN + data_size + 4
+                if tag_end > file_size:
+                    # Truncated final tag from unclean process crash — stop cleanly
+                    break
+                ts_ms = (tag_hdr[7] << 24) | int.from_bytes(tag_hdr[4:7], "big")
+
+                if tag_type == 9 and data_size >= 1:
+                    prefix = fh.read(min(data_size, 5))
+                    tag = FlvTag(tag_type=9, data=prefix, raw=tag_hdr)
+                    if not tag.is_ignorable_video_info and not tag.is_sequence_header:
+                        if ts_ms > max_ts_ms:
+                            max_ts_ms = ts_ms
+                        if tag.is_keyframe and (not keyframes_ms or ts_ms > keyframes_ms[-1]):
+                            keyframes_ms.append(ts_ms)
+                elif tag_type == 8 and data_size >= 2:
+                    prefix = fh.read(min(data_size, 2))
+                    tag = FlvTag(tag_type=8, data=prefix, raw=tag_hdr)
+                    if not tag.is_sequence_header and ts_ms > max_ts_ms:
+                        max_ts_ms = ts_ms
+
+                fh.seek(tag_end)
+                offset = tag_end
+    except OSError as exc:
+        log.warning("Failed scanning FLV %s during crash recovery: %s", path, exc)
+    return max_ts_ms, file_size, keyframes_ms
+
+
 async def recover_crashed_sessions(
     conn: aiosqlite.Connection,
     *,
@@ -457,20 +513,109 @@ async def recover_crashed_sessions(
 ) -> list[str]:
     """Mark leftover ``status='recording'`` sessions as ``crash_recovered`` on startup.
 
-    Also refreshes ``raw_parts.size_bytes`` from disk (respecting ``base_dir`` when present)
-    and resets any interrupted ``master_export_status='exporting'`` rows to ``failed``.
-    Returns the list of recovered session IDs.
+    Also resets interrupted clip exports (``queued``/``exporting``), master exports, and
+    subtitle jobs to ``failed`` so users can retry them, and repairs zero-duration parts/sessions
+    by scanning on-disk FLV tags. Returns the list of newly recovered session IDs.
     """
     now_iso = format_utc_iso((clock or get_clock()).now())
 
     async with conn.execute(
-        "SELECT id, dir_rel_path, base_dir FROM record_sessions WHERE status = 'recording'"
+        """
+        SELECT id, dir_rel_path, base_dir, status, duration_ms
+        FROM record_sessions
+        WHERE status = 'recording'
+           OR (status = 'crash_recovered' AND raw_purged = 0 AND (
+                duration_ms <= 0
+                OR EXISTS (
+                    SELECT 1 FROM raw_parts p
+                    WHERE p.session_id = record_sessions.id AND p.duration_ms <= 0
+                )
+           ))
+        """
     ) as cursor:
-        stale = await cursor.fetchall()
+        candidate_sessions = await cursor.fetchall()
 
     recovered_ids: list[str] = []
+    # Pre-scan FLV files off-thread before opening the SQLite write transaction.
+    part_updates: list[tuple[int, int, int, str, str]] = []
+    part_size_only_updates: list[tuple[int, str]] = []
+    session_updates: list[tuple[str, bool, int]] = []
+
+    for row in candidate_sessions:
+        sid = str(row["id"])
+        was_recording = str(row["status"]) == "recording"
+        if was_recording:
+            recovered_ids.append(sid)
+
+        dir_rel = str(row["dir_rel_path"])
+        row_base = str(row["base_dir"] or "").strip()
+        effective_root = Path(row_base).expanduser() if row_base else recordings_root
+        raw_dir = (
+            effective_root / dir_rel / "raw"
+            if effective_root is not None and dir_rel
+            else None
+        )
+
+        async with conn.execute(
+            """
+            SELECT id, file_name, logical_start_ms, logical_end_ms, duration_ms, keyframes_json
+            FROM raw_parts
+            WHERE session_id = ?
+            ORDER BY part_index ASC
+            """,
+            (sid,),
+        ) as pcur:
+            parts = await pcur.fetchall()
+
+        session_max_end_ms = max(0, int(row["duration_ms"] or 0))
+        for part in parts:
+            pid = str(part["id"])
+            p_start = max(0, int(part["logical_start_ms"] or 0))
+            p_end = max(0, int(part["logical_end_ms"] or 0))
+            p_dur = max(0, int(part["duration_ms"] or 0))
+            try:
+                existing_kfs = json.loads(str(part["keyframes_json"] or "[]"))
+                if not isinstance(existing_kfs, list):
+                    existing_kfs = []
+            except json.JSONDecodeError:
+                existing_kfs = []
+
+            if raw_dir is not None and raw_dir.is_dir():
+                fpath = raw_dir / str(part["file_name"])
+                if fpath.is_file():
+                    needs_scan = p_dur <= 0 or p_end <= p_start or not existing_kfs
+                    if needs_scan:
+                        scanned_dur_ms, scanned_size, scanned_kfs = await asyncio.to_thread(
+                            _scan_flv_file, fpath
+                        )
+                        new_dur = max(p_dur, scanned_dur_ms)
+                        new_end = max(p_end, p_start + new_dur)
+                        final_kfs = scanned_kfs if scanned_kfs else [int(x) for x in existing_kfs]
+                        part_updates.append(
+                            (scanned_size, new_dur, new_end, json.dumps(final_kfs), pid)
+                        )
+                        session_max_end_ms = max(session_max_end_ms, new_end)
+                    else:
+                        size = fpath.stat().st_size
+                        part_size_only_updates.append((size, pid))
+                        session_max_end_ms = max(session_max_end_ms, p_end, p_start + p_dur)
+                    continue
+
+            session_max_end_ms = max(session_max_end_ms, p_end, p_start + p_dur)
+
+        session_updates.append((sid, was_recording, session_max_end_ms))
 
     async with transaction(conn):
+        await conn.execute(
+            """
+            UPDATE clips
+            SET status = 'failed',
+                error = '应用异常退出导致切片中断，请点击重试',
+                updated_at = ?
+            WHERE status IN ('queued', 'exporting')
+            """,
+            (now_iso,),
+        )
         await conn.execute(
             """
             UPDATE record_sessions
@@ -502,39 +647,47 @@ async def recover_crashed_sessions(
             (now_iso,),
         )
 
-        for row in stale:
-            sid = str(row["id"])
-            dir_rel = str(row["dir_rel_path"])
-            row_base = str(row["base_dir"] or "").strip()
-            effective_root = Path(row_base).expanduser() if row_base else recordings_root
-            recovered_ids.append(sid)
-
-            if effective_root is not None and dir_rel:
-                raw_dir = effective_root / dir_rel / "raw"
-                if raw_dir.is_dir():
-                    async with conn.execute(
-                        "SELECT id, file_name FROM raw_parts WHERE session_id = ?",
-                        (sid,),
-                    ) as pcur:
-                        parts = await pcur.fetchall()
-                    for part in parts:
-                        fpath = raw_dir / str(part["file_name"])
-                        if fpath.is_file():
-                            size = fpath.stat().st_size
-                            await conn.execute(
-                                "UPDATE raw_parts SET size_bytes = ? WHERE id = ?",
-                                (size, str(part["id"])),
-                            )
-
+        for size_bytes, new_dur, new_end, kfs_json, pid in part_updates:
             await conn.execute(
                 """
-                UPDATE record_sessions
-                SET status = 'crash_recovered',
-                    ended_at = COALESCE(ended_at, ?),
-                    updated_at = ?
+                UPDATE raw_parts
+                SET size_bytes = ?, duration_ms = ?, logical_end_ms = ?, keyframes_json = ?
                 WHERE id = ?
                 """,
-                (now_iso, now_iso, sid),
+                (size_bytes, new_dur, new_end, kfs_json, pid),
             )
+
+        for size_bytes, pid in part_size_only_updates:
+            await conn.execute(
+                "UPDATE raw_parts SET size_bytes = ? WHERE id = ?",
+                (size_bytes, pid),
+            )
+
+        for sid, was_recording, max_end_ms in session_updates:
+            if was_recording:
+                await conn.execute(
+                    """
+                    UPDATE record_sessions
+                    SET status = 'crash_recovered',
+                        duration_ms = CASE
+                            WHEN duration_ms <= 0 THEN ?
+                            ELSE MAX(duration_ms, ?)
+                        END,
+                        ended_at = COALESCE(ended_at, ?),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (max_end_ms, max_end_ms, now_iso, now_iso, sid),
+                )
+            elif max_end_ms > 0:
+                await conn.execute(
+                    """
+                    UPDATE record_sessions
+                    SET duration_ms = MAX(duration_ms, ?),
+                        updated_at = ?
+                    WHERE id = ? AND duration_ms < ?
+                    """,
+                    (max_end_ms, now_iso, sid, max_end_ms),
+                )
 
     return recovered_ids

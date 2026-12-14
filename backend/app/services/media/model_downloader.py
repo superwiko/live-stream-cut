@@ -27,6 +27,9 @@ from app.services.media.subtitle_asr import (
 
 log = logging.getLogger("model_downloader")
 
+# Prevent huggingface_hub Xet storage protocol from bypassing hf-mirror.com.
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
 QWEN_17B_REPO = "mlx-community/Qwen3-ASR-1.7B-6bit"
 QWEN_17B_DIRNAME = DEFAULT_ASR_MODEL_NAME
 HF_MIRROR_ENDPOINT = "https://hf-mirror.com"
@@ -180,6 +183,10 @@ def _default_download_qwen(
     """Download ``Qwen3-ASR-1.7B-6bit`` via ``huggingface_hub.snapshot_download`` with resume."""
     if cancel_event.is_set():
         raise ModelDownloadCancelledError("模型下载已取消")
+    if endpoint == HF_MIRROR_ENDPOINT:
+        os.environ["HF_HUB_DISABLE_XET"] = "1"
+    else:
+        os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     try:
         hf_hub = importlib.import_module("huggingface_hub")
     except Exception as exc:  # noqa: BLE001
@@ -532,6 +539,8 @@ class AsrModelDownloader:
                     for idx, endpoint in enumerate(endpoints):
                         if cancel_event.is_set():
                             raise ModelDownloadCancelledError("模型下载已取消")
+                        if use_mirror or endpoint == HF_MIRROR_ENDPOINT:
+                            os.environ["HF_HUB_DISABLE_XET"] = "1"
                         try:
                             await asyncio.to_thread(
                                 self._download_qwen_fn,

@@ -267,6 +267,9 @@ class FlvMasterWriter:
         self._keyframes_ms: list[int] = []
         self._header_written: bool = False
         self._written_init_keys: set[str] = set()
+        self._last_written_video_seq: bytes | None = None
+        self._last_written_audio_seq: bytes | None = None
+        self._error: BaseException | None = None
 
     def set_prebuffer_sec(self, sec: float) -> None:
         clamped = max(1.0, min(MAX_PREBUFFER_CAP_SEC, float(sec)))
@@ -301,6 +304,12 @@ class FlvMasterWriter:
     @property
     def keyframes_ms(self) -> list[int]:
         return list(self._keyframes_ms)
+
+    @property
+    def error(self) -> BaseException | None:
+        if self._writer is not None and self._writer.error is not None:
+            self._error = self._writer.error
+        return self._error
 
     def current_logical_ms(self) -> int:
         """Return current logical timeline position (ms) of the active master part."""
@@ -348,6 +357,10 @@ class FlvMasterWriter:
             if init_tag is not None:
                 out_chunks.append(init_tag.raw)
                 self._written_init_keys.add(key)
+                if key == "video_seq":
+                    self._last_written_video_seq = init_tag.data
+                elif key == "audio_seq":
+                    self._last_written_audio_seq = init_tag.data
         self._header_written = True
 
     def on_parsed_tags(self, header: bytes | None, tags: Sequence[FlvTag]) -> None:
@@ -356,7 +369,10 @@ class FlvMasterWriter:
             self._header = header
 
         out_chunks: list[bytes] = []
-        recording = self._writer is not None
+        writer_failed = self._writer is not None and self._writer.error is not None
+        if writer_failed and self._writer is not None:
+            self._error = self._writer.error
+        recording = self._writer is not None and not writer_failed
 
         if recording and not self._header_written and self._header is not None:
             self._emit_header_and_init(out_chunks)
@@ -382,9 +398,32 @@ class FlvMasterWriter:
                 key = "video_seq" if tag.is_video else "audio_seq"
                 zero_seq = tag.with_timestamp(0)
                 self._init_tags[key] = zero_seq
-                if recording and self._header_written and key not in self._written_init_keys:
-                    out_chunks.append(zero_seq.raw)
-                    self._written_init_keys.add(key)
+                if recording and self._header_written:
+                    if key not in self._written_init_keys:
+                        out_chunks.append(zero_seq.raw)
+                        self._written_init_keys.add(key)
+                        if tag.is_video:
+                            self._last_written_video_seq = tag.data
+                        else:
+                            self._last_written_audio_seq = tag.data
+                    else:
+                        last_written = (
+                            self._last_written_video_seq
+                            if tag.is_video
+                            else self._last_written_audio_seq
+                        )
+                        if last_written != tag.data:
+                            if self._base_ts_ms is None:
+                                rel_ts = 0
+                            else:
+                                rel_ts = max(0, tag.timestamp_ms - self._base_ts_ms)
+                                if tag.timestamp_ms == 0 and rel_ts < self._duration_ms:
+                                    rel_ts = self._duration_ms
+                            out_chunks.append(tag.with_timestamp(rel_ts).raw)
+                            if tag.is_video:
+                                self._last_written_video_seq = tag.data
+                            else:
+                                self._last_written_audio_seq = tag.data
                 continue
 
             # Regular audio / video media tag
@@ -420,6 +459,9 @@ class FlvMasterWriter:
         self._keyframes_ms = []
         self._header_written = False
         self._written_init_keys = set()
+        self._last_written_video_seq = None
+        self._last_written_audio_seq = None
+        self._error = None
 
         initial_chunks: list[bytes] = []
         if self._header is not None:
@@ -449,12 +491,25 @@ class FlvMasterWriter:
         if writer is None:
             return self._duration_ms, self._enqueued_bytes, list(self._keyframes_ms)
 
-        written = await writer.close()
+        try:
+            written = await writer.close()
+        except BaseException as exc:
+            self._error = writer.error or exc
+            self._enqueued_bytes = writer.written_bytes
+            self._base_ts_ms = None
+            self._header_written = False
+            self._written_init_keys.clear()
+            self._last_written_video_seq = None
+            self._last_written_audio_seq = None
+            raise
+
         self._enqueued_bytes = written
         result = (self._duration_ms, written, list(self._keyframes_ms))
         self._base_ts_ms = None
         self._header_written = False
         self._written_init_keys.clear()
+        self._last_written_video_seq = None
+        self._last_written_audio_seq = None
         return result
 
     def reset(self) -> None:
@@ -475,3 +530,6 @@ class FlvMasterWriter:
         self._keyframes_ms.clear()
         self._header_written = False
         self._written_init_keys.clear()
+        self._last_written_video_seq = None
+        self._last_written_audio_seq = None
+        self._error = None

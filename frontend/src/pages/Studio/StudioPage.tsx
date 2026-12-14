@@ -258,7 +258,7 @@ export function StudioPage() {
     if (!isRecording || playingClipId !== null) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || e.isComposing) {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || e.isComposing || e.keyCode === 229) {
         return;
       }
       if (isEditableElement(e.target) || isEditableElement(document.activeElement)) {

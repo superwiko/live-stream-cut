@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Clapperboard, Loader2, RefreshCw } from "lucide-react";
 
-import { Sidebar, type NavTab } from "@/components/layout/Sidebar";
+import { Sidebar, type NavTab, type SidebarUpdateBadge } from "@/components/layout/Sidebar";
 import { ToastViewport } from "@/components/ui/ToastViewport";
 import { api } from "@/lib/api";
 import { consoleWs } from "@/lib/ws";
@@ -23,6 +23,11 @@ export function App() {
   const setupQuery = useQuery({
     queryKey: ["setup-status"],
     queryFn: () => api.setup.status(),
+  });
+
+  const updateStatusQuery = useQuery({
+    queryKey: ["app-update-status"],
+    queryFn: () => api.app.updateStatus(),
   });
 
   useEffect(() => {
@@ -138,6 +143,10 @@ export function App() {
       }
     });
 
+    const unsubscribeAppUpdate = consoleWs.onAppUpdateProgress((ev) => {
+      queryClient.setQueryData(["app-update-status"], ev);
+    });
+
     consoleWs.start();
     return () => {
       cancelled = true;
@@ -145,6 +154,7 @@ export function App() {
       unsubscribeSubtitle();
       unsubscribeModelDownload();
       unsubscribeBrowserInstall();
+      unsubscribeAppUpdate();
       consoleWs.stop();
     };
   }, [queryClient]);
@@ -278,6 +288,25 @@ export function App() {
     );
   }
 
+  const updateStatus = updateStatusQuery.data;
+  const updateBadge: SidebarUpdateBadge | null =
+    updateStatus?.state === "ready_to_restart"
+      ? {
+          kind: "ready",
+          title: "新版本已就绪，前往设置点击立即重启生效",
+        }
+      : updateStatus?.state === "downloading" || updateStatus?.state === "verifying"
+        ? {
+            kind: "downloading",
+            title: "正在后台下载新版本更新...",
+          }
+        : updateStatus?.latest_check?.has_update
+          ? {
+              kind: "available",
+              title: `发现新版本 ${updateStatus.latest_check.latest_version ?? ""}`,
+            }
+          : null;
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-surface-app text-ink">
       <Sidebar
@@ -285,6 +314,7 @@ export function App() {
         onSelectTab={setActiveTab}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+        updateBadge={updateBadge}
       />
 
       <div className="min-h-0 min-w-0 flex-1 overflow-hidden">

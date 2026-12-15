@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import sys
 from collections.abc import AsyncIterator
@@ -55,7 +56,14 @@ async def transaction(conn: aiosqlite.Connection) -> AsyncIterator[aiosqlite.Con
 
 
 def migrations_dir() -> Path:
-    """Return SQL migrations directory (supports PyInstaller frozen ``sys._MEIPASS`` bundles)."""
+    """Return SQL migrations directory (supports active overlay and PyInstaller bundles)."""
+    overlay_dir = os.environ.get("LIVE_CUT_OVERLAY_DIR", "").strip()
+    if overlay_dir:
+        overlay_candidate = (
+            Path(overlay_dir).expanduser().resolve() / "backend" / "app" / "db" / "migrations"
+        )
+        if overlay_candidate.is_dir():
+            return overlay_candidate
     if getattr(sys, "frozen", False):
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:

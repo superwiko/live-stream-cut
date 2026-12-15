@@ -55,7 +55,7 @@ const RETENTION_PRESETS = [
 
 const FIXED_ASR_MODEL_NAME = "Qwen3-ASR-1.7B-6bit";
 const MAX_ASR_HOTWORDS = 150;
-const FALLBACK_APP_VERSION = "0.1.2";
+const FALLBACK_APP_VERSION = "0.1.3";
 const ACTIVE_UPDATE_STATES = new Set<UpdateInstallState>([
   "downloading",
   "verifying",
@@ -94,6 +94,7 @@ interface SettingsFormState {
   asr_model_name: string;
   asr_hotwords_text: string;
   asr_auto_transcribe: boolean;
+  auto_download_updates: boolean;
 }
 
 interface SettingsPageProps {
@@ -240,6 +241,7 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
       asr_model_name: d.asr_model_name || "Qwen3-ASR-1.7B-6bit",
       asr_hotwords_text: (d.asr_hotwords ?? []).join("\n"),
       asr_auto_transcribe: Boolean(d.asr_auto_transcribe),
+      auto_download_updates: d.auto_download_updates ?? true,
     });
   }, [settingsQuery.data]);
 
@@ -345,10 +347,24 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
     },
   });
 
+  const toggleAutoDownloadMutation = useMutation({
+    mutationFn: (next: boolean) => api.settings.update({ auto_download_updates: next }),
+    onSuccess: (updated, next) => {
+      const enabled = updated.auto_download_updates ?? next;
+      queryClient.setQueryData(["settings"], updated);
+      setForm((prev) => (prev ? { ...prev, auto_download_updates: enabled } : prev));
+      toast.success(enabled ? "已开启后台自动下载更新" : "已关闭后台自动下载更新");
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "更新自动下载设置失败");
+    },
+  });
+
   const checkUpdateMutation = useMutation({
     mutationFn: (repo?: string) => api.app.checkUpdate(repo),
     onSuccess: (res) => {
       setUpdateResult(res);
+      void queryClient.invalidateQueries({ queryKey: ["app-update-status"] });
     },
     onError: (err) => {
       toast.error(err instanceof ApiError ? err.detail : "检查更新失败");
@@ -553,6 +569,7 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
       asr_model_name: FIXED_ASR_MODEL_NAME,
       asr_hotwords: parsedHotwords,
       asr_auto_transcribe: form.asr_auto_transcribe,
+      auto_download_updates: form.auto_download_updates,
     });
   };
 
@@ -639,37 +656,64 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
   const asrModelStatus = asrModelStatusQuery.data;
   const browserInstallStatus = setupStatusQuery.data?.browser;
   const updateInstallStatus = updateStatusQuery.data;
+  const effectiveUpdateResult: UpdateCheckResponse | null =
+    updateResult ??
+    (updateInstallStatus?.latest_check?.has_update ? updateInstallStatus.latest_check : null);
+  const autoDownloadUpdates =
+    form?.auto_download_updates ?? settingsQuery.data?.auto_download_updates ?? true;
   const updateInstallState = updateInstallStatus?.state ?? "idle";
   const isSelfUpdateActive = ACTIVE_UPDATE_STATES.has(updateInstallState);
   const isSelfUpdateReadyToRestart = updateInstallState === "ready_to_restart";
   const isSelfUpdateFailed = updateInstallState === "failed";
   const isSelfUpdateCancelled = updateInstallState === "cancelled";
   const hasUpdatePanelContent = Boolean(
-    updateResult ||
+    effectiveUpdateResult ||
       isSelfUpdateActive ||
       isSelfUpdateReadyToRestart ||
       isSelfUpdateFailed ||
       isSelfUpdateCancelled
   );
   const selfUpdateDisabledReason =
-    updateResult?.self_update_reason || updateInstallStatus?.self_update_reason || null;
+    effectiveUpdateResult?.self_update_reason || updateInstallStatus?.self_update_reason || null;
   const canRetrySelfUpdate = Boolean(
-    updateResult?.can_self_update ?? updateInstallStatus?.can_self_update
+    effectiveUpdateResult?.can_self_update ?? updateInstallStatus?.can_self_update
   );
 
   const handleStartSelfUpdate = () => {
+    if (effectiveUpdateResult?.update_kind === "patch" && effectiveUpdateResult.patch_url) {
+      installUpdateMutation.mutate({
+        download_url: effectiveUpdateResult.patch_url,
+        target_version:
+          effectiveUpdateResult.latest_version ??
+          updateInstallStatus?.target_version ??
+          undefined,
+        asset_name:
+          effectiveUpdateResult.patch_asset_name ??
+          updateInstallStatus?.asset_name ??
+          undefined,
+        update_kind: "patch",
+        expected_sha256: effectiveUpdateResult.patch_sha256 ?? undefined,
+      });
+      return;
+    }
+
     installUpdateMutation.mutate({
-      download_url: updateResult?.download_url ?? undefined,
+      download_url: effectiveUpdateResult?.download_url ?? undefined,
       target_version:
-        updateResult?.latest_version ?? updateInstallStatus?.target_version ?? undefined,
-      asset_name: updateResult?.asset_name ?? updateInstallStatus?.asset_name ?? undefined,
+        effectiveUpdateResult?.latest_version ?? updateInstallStatus?.target_version ?? undefined,
+      asset_name:
+        effectiveUpdateResult?.asset_name ?? updateInstallStatus?.asset_name ?? undefined,
+      update_kind: effectiveUpdateResult
+        ? "dmg"
+        : (updateInstallStatus?.update_kind ?? undefined),
+      expected_sha256: effectiveUpdateResult?.dmg_sha256 ?? undefined,
     });
   };
 
   const renderSelfUpdateReadyToRestart = () => {
     if (!updateInstallStatus || !isSelfUpdateReadyToRestart) return null;
     const readyVersionTag = formatVersionTag(
-      updateInstallStatus.target_version || updateResult?.latest_version
+      updateInstallStatus.target_version || effectiveUpdateResult?.latest_version
     );
 
     if (deferUpdateRestart) {
@@ -851,12 +895,22 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-sky-900/90">
-          <span className="truncate font-mono">
-            {updateInstallStatus.asset_name ||
-              (updateInstallStatus.target_version
-                ? `LiveCut ${formatVersionTag(updateInstallStatus.target_version)}`
-                : "LiveCut 更新包")}
-          </span>
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate font-mono">
+              {updateInstallStatus.asset_name ||
+                (updateInstallStatus.target_version
+                  ? `LiveCut ${formatVersionTag(updateInstallStatus.target_version)}`
+                  : "LiveCut 更新包")}
+            </span>
+            {updateInstallStatus.source_label ? (
+              <span
+                data-testid="self-update-source-label"
+                className="shrink-0 rounded bg-sky-100/90 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-800"
+              >
+                {updateInstallStatus.source_label}
+              </span>
+            ) : null}
+          </div>
           {isDownloading ? (
             <span className="shrink-0 font-mono tabular-nums text-sky-800">
               {formatBytes(updateInstallStatus.downloaded_bytes)}
@@ -928,7 +982,9 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
     );
   };
   const savedRecordingsDir = settingsQuery.data?.recordings_dir ?? "";
-  const currentVersionTag = formatVersionTag(updateResult?.current_version);
+  const currentVersionTag = formatVersionTag(
+    effectiveUpdateResult?.current_version ?? updateInstallStatus?.latest_check?.current_version
+  );
   const defaultRecordingsDir = settingsQuery.data?.default_recordings_dir ?? "";
   const defaultAsrModelsDir = settingsQuery.data?.default_asr_models_dir ?? "";
   const savedAsrModelsDir = (
@@ -995,12 +1051,7 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
             data-testid="section-app-update"
             className="rounded-xl border border-line bg-surface-panel p-5 shadow-sm"
           >
-            <div
-              className={cn(
-                "flex flex-wrap items-center justify-between gap-3",
-                hasUpdatePanelContent ? "border-b border-line pb-3" : ""
-              )}
-            >
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
               <div className="flex items-center gap-2">
                 <ArrowUpCircle className="h-4 w-4 text-ink-secondary" />
                 <div>
@@ -1048,10 +1099,29 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
               </div>
             </div>
 
+            <label className="mt-3 flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line bg-surface-elevated/60 px-3.5 py-2.5">
+              <div>
+                <div className="text-[12.5px] font-medium text-ink">
+                  发现新版本时自动在后台下载更新
+                </div>
+                <div className="text-[11.5px] text-ink-muted">
+                  启动时自动检查一次更新；开启后在空闲时静默下载并校验（优先仅拉取 ~1 MB 增量包），绝不强制重启，由你手动点击生效
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                data-testid="toggle-auto-download-updates"
+                disabled={toggleAutoDownloadMutation.isPending || settingsQuery.isLoading}
+                checked={autoDownloadUpdates}
+                onChange={(e) => toggleAutoDownloadMutation.mutate(e.target.checked)}
+                className="h-4 w-4 shrink-0 accent-zinc-900"
+              />
+            </label>
+
             {hasUpdatePanelContent ? (
               <div className="mt-3 space-y-3">
-                {updateResult ? (
-                  updateResult.has_update ? (
+                {effectiveUpdateResult ? (
+                  effectiveUpdateResult.has_update ? (
                     <div
                       data-testid="card-update-available"
                       className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/80 p-4"
@@ -1062,27 +1132,38 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
                             <span className="inline-flex items-center gap-1 text-[13px] font-semibold text-emerald-950">
                               <CheckCircle2 className="h-4 w-4 text-emerald-600" />
                               <span>
-                                发现新版本 {formatVersionTag(updateResult.latest_version)}
+                                发现新版本 {formatVersionTag(effectiveUpdateResult.latest_version)}
                               </span>
                             </span>
-                            {updateResult.release_name &&
-                            updateResult.release_name !== updateResult.latest_version &&
-                            updateResult.release_name !==
-                              formatVersionTag(updateResult.latest_version) ? (
+                            {effectiveUpdateResult.release_name &&
+                            effectiveUpdateResult.release_name !==
+                              effectiveUpdateResult.latest_version &&
+                            effectiveUpdateResult.release_name !==
+                              formatVersionTag(effectiveUpdateResult.latest_version) ? (
                               <span className="rounded bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
-                                {updateResult.release_name}
+                                {effectiveUpdateResult.release_name}
                               </span>
                             ) : null}
                           </div>
                           <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-emerald-800/90">
-                            {updateResult.published_at ? (
-                              <span>发布时间：{formatShanghaiTime(updateResult.published_at)}</span>
+                            {effectiveUpdateResult.published_at ? (
+                              <span>
+                                发布时间：{formatShanghaiTime(effectiveUpdateResult.published_at)}
+                              </span>
                             ) : null}
-                            {updateResult.asset_name ? (
+                            {effectiveUpdateResult.update_kind === "patch" &&
+                            effectiveUpdateResult.patch_size_bytes ? (
+                              <span
+                                data-testid="badge-update-kind-patch"
+                                className="inline-flex items-center rounded-md border border-emerald-300/80 bg-emerald-100/90 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-900"
+                              >
+                                增量更新 · {formatBytes(effectiveUpdateResult.patch_size_bytes)}
+                              </span>
+                            ) : effectiveUpdateResult.asset_name ? (
                               <span className="font-mono">
-                                {updateResult.asset_name}
-                                {updateResult.asset_size_bytes
-                                  ? ` (${formatBytes(updateResult.asset_size_bytes)})`
+                                {effectiveUpdateResult.asset_name}
+                                {effectiveUpdateResult.asset_size_bytes
+                                  ? ` (${formatBytes(effectiveUpdateResult.asset_size_bytes)})`
                                   : ""}
                               </span>
                             ) : null}
@@ -1093,12 +1174,12 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
                         </span>
                       </div>
 
-                      {updateResult.release_notes ? (
+                      {effectiveUpdateResult.release_notes ? (
                         <div
                           data-testid="update-release-notes"
                           className="max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg border border-emerald-200/80 bg-white/90 p-3 text-[12px] leading-relaxed text-ink-secondary"
                         >
-                          {updateResult.release_notes}
+                          {effectiveUpdateResult.release_notes}
                         </div>
                       ) : null}
 
@@ -1112,7 +1193,7 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
 
                           <div className="space-y-2">
                             <div className="flex flex-wrap items-center gap-2">
-                              {updateResult.can_self_update ? (
+                              {effectiveUpdateResult.can_self_update ? (
                                 <>
                                   <button
                                     type="button"
@@ -1128,44 +1209,34 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
                                     )}
                                     <span>在线下载更新</span>
                                   </button>
-                                  {updateResult.download_url ? (
-                                    <button
-                                      type="button"
-                                      data-testid="btn-download-dmg"
-                                      disabled={openExternalMutation.isPending}
-                                      onClick={() =>
-                                        openExternalMutation.mutate(updateResult.download_url!)
-                                      }
-                                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-[12px] font-medium text-emerald-900 transition-colors hover:bg-emerald-50 disabled:opacity-50"
-                                    >
-                                      <Download className="h-3.5 w-3.5" />
-                                      <span>下载新版 .dmg</span>
-                                    </button>
-                                  ) : null}
-                                  {updateResult.release_url ? (
+                                  {effectiveUpdateResult.release_url ? (
                                     <button
                                       type="button"
                                       data-testid="btn-open-release-page"
                                       disabled={openExternalMutation.isPending}
                                       onClick={() =>
-                                        openExternalMutation.mutate(updateResult.release_url!)
+                                        openExternalMutation.mutate(
+                                          effectiveUpdateResult.release_url!
+                                        )
                                       }
                                       className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-[12px] font-medium text-emerald-900 transition-colors hover:bg-emerald-50 disabled:opacity-50"
                                     >
                                       <ExternalLink className="h-3.5 w-3.5" />
-                                      <span>查看更新日志 / Release 页面</span>
+                                      <span>查看更新日志</span>
                                     </button>
                                   ) : null}
                                 </>
                               ) : (
                                 <>
-                                  {updateResult.download_url ? (
+                                  {effectiveUpdateResult.download_url ? (
                                     <button
                                       type="button"
                                       data-testid="btn-download-dmg"
                                       disabled={openExternalMutation.isPending}
                                       onClick={() =>
-                                        openExternalMutation.mutate(updateResult.download_url!)
+                                        openExternalMutation.mutate(
+                                          effectiveUpdateResult.download_url!
+                                        )
                                       }
                                       className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-emerald-800 disabled:opacity-50"
                                     >
@@ -1173,13 +1244,15 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
                                       <span>下载新版 .dmg</span>
                                     </button>
                                   ) : null}
-                                  {updateResult.release_url ? (
+                                  {effectiveUpdateResult.release_url ? (
                                     <button
                                       type="button"
                                       data-testid="btn-open-release-page"
                                       disabled={openExternalMutation.isPending}
                                       onClick={() =>
-                                        openExternalMutation.mutate(updateResult.release_url!)
+                                        openExternalMutation.mutate(
+                                          effectiveUpdateResult.release_url!
+                                        )
                                       }
                                       className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-[12px] font-medium text-emerald-900 transition-colors hover:bg-emerald-50 disabled:opacity-50"
                                     >
@@ -1191,7 +1264,7 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
                               )}
                             </div>
 
-                            {!updateResult.can_self_update && selfUpdateDisabledReason ? (
+                            {!effectiveUpdateResult.can_self_update && selfUpdateDisabledReason ? (
                               <p
                                 data-testid="text-self-update-reason"
                                 className="text-[11.5px] text-emerald-900/75"
@@ -1208,27 +1281,33 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
                       data-testid="card-update-status"
                       className={cn(
                         "flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[12px]",
-                        updateResult.error
+                        effectiveUpdateResult.error
                           ? "border-red-200 bg-red-50 text-red-700"
-                          : updateResult.configured && updateResult.latest_version
+                          : effectiveUpdateResult.configured &&
+                              effectiveUpdateResult.latest_version
                             ? "border-emerald-200 bg-emerald-50/70 text-emerald-800"
                             : "border-amber-200 bg-amber-50/70 text-amber-800"
                       )}
                     >
-                      {updateResult.error ? (
+                      {effectiveUpdateResult.error ? (
                         <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
-                      ) : updateResult.configured && updateResult.latest_version ? (
+                      ) : effectiveUpdateResult.configured &&
+                        effectiveUpdateResult.latest_version ? (
                         <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
                       ) : (
                         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
                       )}
                       <div className="min-w-0">
-                        <span>{updateResult.message || updateResult.error || "已完成更新检测"}</span>
-                        {updateResult.error &&
-                        updateResult.message &&
-                        !updateResult.message.includes(updateResult.error) ? (
+                        <span>
+                          {effectiveUpdateResult.message ||
+                            effectiveUpdateResult.error ||
+                            "已完成更新检测"}
+                        </span>
+                        {effectiveUpdateResult.error &&
+                        effectiveUpdateResult.message &&
+                        !effectiveUpdateResult.message.includes(effectiveUpdateResult.error) ? (
                           <span className="ml-1.5 font-mono text-[11px] opacity-80">
-                            ({updateResult.error})
+                            ({effectiveUpdateResult.error})
                           </span>
                         ) : null}
                       </div>
@@ -1236,7 +1315,7 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
                   )
                 ) : null}
 
-                {!updateResult?.has_update
+                {!effectiveUpdateResult?.has_update
                   ? isSelfUpdateActive
                     ? renderSelfUpdateProgress()
                     : isSelfUpdateReadyToRestart

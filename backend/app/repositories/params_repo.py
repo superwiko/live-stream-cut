@@ -41,6 +41,7 @@ DEFAULT_PARAMS: dict[str, Any] = {
     "asr_provider": "local_qwen",
     "setup_completed": False,
     "update_repo": "",
+    "auto_download_updates": True,
 }
 
 
@@ -218,6 +219,10 @@ def _validate_param(key: str, value: Any) -> Any:
         if not isinstance(value, str):
             raise ValueError("update_repo must be a string")
         return validate_github_repo(value)
+    if key == "auto_download_updates":
+        if not isinstance(value, bool):
+            raise ValueError("auto_download_updates must be a boolean")
+        return value
     raise ValueError(f"Unknown parameter key: {key!r}")
 
 
@@ -250,6 +255,7 @@ async def get_all_params(
     if result.get("asr_provider") not in VALID_ASR_PROVIDERS:
         result["asr_provider"] = "local_qwen"
     result["setup_completed"] = bool(result.get("setup_completed", False))
+    result["auto_download_updates"] = bool(result.get("auto_download_updates", True))
     raw_repo = str(result.get("update_repo") or "").strip()
     if not raw_repo:
         env_repo = os.environ.get("LIVE_CUT_UPDATE_REPO", "").strip()

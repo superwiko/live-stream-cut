@@ -179,7 +179,7 @@ for meta_pkg in (
     datas += _safe_copy_metadata(meta_pkg)
 
 # --- 3. Hidden imports ---
-hiddenimports: list[str] = []
+hiddenimports: list[str] = ["overlay_bootstrap"]
 hiddenimports += _static_package_modules(BACKEND_DIR / "app", "app")
 hiddenimports += collect_submodules("mlx")
 
@@ -308,7 +308,7 @@ coll = COLLECT(
     name="LiveCut",
 )
 
-APP_VERSION = os.environ.get("LIVE_CUT_VERSION", "0.1.2").strip() or "0.1.2"
+APP_VERSION = os.environ.get("LIVE_CUT_VERSION", "0.1.3").strip() or "0.1.3"
 
 app = BUNDLE(
     coll,

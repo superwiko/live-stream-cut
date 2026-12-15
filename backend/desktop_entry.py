@@ -21,6 +21,8 @@ from typing import Any
 
 log = logging.getLogger("desktop_entry")
 
+BUNDLED_APP_VERSION = "0.1.3"
+
 # Prevent huggingface_hub Xet protocol from bypassing domestic mirrors (hf-mirror.com).
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 # Default GitHub Releases repository for out-of-the-box in-app update checks.
@@ -241,7 +243,7 @@ def _install_macos_reopen_hook(on_reopen: Any) -> bool:
         base_cls = rumps_mod.NSApp
 
         class LiveCutNSApp(base_cls):  # type: ignore[valid-type,misc]
-            def applicationShouldHandleReopen_hasVisibleWindows_(
+            def applicationShouldHandleReopen_hasVisibleWindows_(  # noqa: N802
                 self: Any,
                 _sender: Any,
                 _has_visible_windows: bool,
@@ -465,7 +467,7 @@ def _run_menubar(
     fastapi_app: Any | None = None,
 ) -> int:
     """Attach macOS menu bar icon via ``rumps`` and open the desktop UI window."""
-    import rumps  # type: ignore[import-untyped]
+    import rumps
 
     from app.core.paths import logs_dir
 
@@ -557,7 +559,20 @@ def _run_menubar(
     return 0
 
 
+def _resolve_data_root_stdlib() -> Path:
+    """Resolve LiveCut data root using stdlib only (safe before importing ``app.*``)."""
+    env_dir = os.environ.get("LIVE_CUT_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (Path.home() / ".live-stream-cut").resolve()
+
+
 def main() -> int:
+    from overlay_bootstrap import bootstrap_overlay, mark_overlay_healthy
+
+    raw_data_root = _resolve_data_root_stdlib()
+    active_overlay = bootstrap_overlay(raw_data_root, bundled_version=BUNDLED_APP_VERSION)
+
     configure_runtime_env()
 
     import uvicorn
@@ -569,6 +584,12 @@ def main() -> int:
     cfg = load_config()
     ensure_data_dirs(cfg.data_root)
     _setup_entry_logging(cfg.data_root)
+    if active_overlay is not None:
+        log.info(
+            "Activated hot-patch overlay v%s from %s",
+            cfg.app_version,
+            active_overlay,
+        )
 
     no_gui = os.environ.get("LIVE_CUT_NO_GUI", "").strip().lower() in ("1", "true", "yes")
     ui_host = _probe_host(cfg.host)
@@ -612,6 +633,7 @@ def main() -> int:
             raise server_exc[0]
         return 1
 
+    mark_overlay_healthy(cfg.data_root)
     log.info("LiveCut backend ready at %s (no_gui=%s)", base_url, no_gui)
     if no_gui:
         return _run_headless(server, thread, fastapi_app=fastapi_app, data_root=cfg.data_root)

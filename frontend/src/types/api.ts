@@ -292,6 +292,7 @@ export interface Settings {
   asr_provider: AsrProvider;
   setup_completed: boolean;
   update_repo: string;
+  auto_download_updates?: boolean;
 }
 
 export interface SettingsUpdateRequest {
@@ -311,6 +312,7 @@ export interface SettingsUpdateRequest {
   asr_provider?: AsrProvider;
   setup_completed?: boolean;
   update_repo?: string;
+  auto_download_updates?: boolean;
 }
 
 export interface ToolCheck {
@@ -398,6 +400,13 @@ export interface UpdateCheckResponse {
   error: string | null;
   can_self_update?: boolean;
   self_update_reason?: string | null;
+  update_kind?: "patch" | "dmg";
+  patch_url?: string | null;
+  patch_asset_name?: string | null;
+  patch_size_bytes?: number | null;
+  patch_sha256?: string | null;
+  dmg_sha256?: string | null;
+  runtime_abi?: string | null;
 }
 
 export interface UpdateInstallStatusModel {
@@ -412,12 +421,17 @@ export interface UpdateInstallStatusModel {
   speed_bps: number;
   message: string;
   error: string | null;
+  update_kind?: "patch" | "dmg" | null;
+  source_label?: string | null;
+  latest_check?: UpdateCheckResponse | null;
 }
 
 export interface UpdateInstallRequest {
   download_url?: string | null;
   target_version?: string | null;
   asset_name?: string | null;
+  update_kind?: "patch" | "dmg" | null;
+  expected_sha256?: string | null;
 }
 
 export interface OpenExternalRequest {

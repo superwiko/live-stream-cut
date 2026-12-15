@@ -31,6 +31,7 @@ UpdateInstallState = Literal[
     "failed",
     "cancelled",
 ]
+UpdateKind = Literal["patch", "dmg"]
 AsrProvider = Literal["local_qwen", "cloud_api"]
 MarkKind = Literal["cut", "skip"]
 
@@ -301,6 +302,7 @@ class SettingsModel(BaseModel):
     asr_provider: AsrProvider = "local_qwen"
     setup_completed: bool = False
     update_repo: str = ""
+    auto_download_updates: bool = True
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -320,6 +322,7 @@ class SettingsUpdateRequest(BaseModel):
     asr_provider: AsrProvider | None = None
     setup_completed: bool | None = None
     update_repo: str | None = Field(default=None, max_length=200)
+    auto_download_updates: bool | None = None
 
 
 class ToolCheckModel(BaseModel):
@@ -407,12 +410,21 @@ class UpdateCheckResponse(BaseModel):
     error: str | None = None
     can_self_update: bool = False
     self_update_reason: str | None = None
+    update_kind: UpdateKind = "dmg"
+    patch_url: str | None = None
+    patch_asset_name: str | None = None
+    patch_size_bytes: int | None = None
+    patch_sha256: str | None = None
+    dmg_sha256: str | None = None
+    runtime_abi: str | None = None
 
 
 class UpdateInstallRequest(BaseModel):
     download_url: str | None = Field(default=None, max_length=2048)
     target_version: str | None = Field(default=None, max_length=64)
     asset_name: str | None = Field(default=None, max_length=256)
+    update_kind: UpdateKind | None = None
+    expected_sha256: str | None = Field(default=None, max_length=128)
 
 
 class UpdateInstallStatusModel(BaseModel):
@@ -427,6 +439,9 @@ class UpdateInstallStatusModel(BaseModel):
     speed_bps: float = 0.0
     message: str = ""
     error: str | None = None
+    update_kind: UpdateKind | None = None
+    source_label: str | None = None
+    latest_check: UpdateCheckResponse | None = None
 
 
 class OpenExternalRequest(BaseModel):

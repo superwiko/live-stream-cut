@@ -35,7 +35,7 @@ from app.services.media.browser_installer import BrowserInstaller
 from app.services.media.model_downloader import AsrModelDownloader
 from app.services.media.subtitle_asr import ProbFn, TranscribeFn
 from app.services.recorder.runtime import AdapterFactory, PipeFactory, RecordRuntime
-from app.services.updater import AppUpdater
+from app.services.updater import AppUpdater, check_github_release
 
 log = logging.getLogger("main")
 
@@ -118,9 +118,63 @@ def create_app(
         app.state.browser_installer = runtime.browser_installer
         app.state.app_updater = updater
 
+        async def _startup_update_check() -> None:
+            try:
+                await asyncio.sleep(3.0)
+                current_params = await params_repo.get_all_params(conn, data_root=cfg.data_root)
+                update_repo = str(current_params.get("update_repo") or "").strip()
+                if not update_repo:
+                    return
+                check = await check_github_release(update_repo, cfg.app_version)
+                if check.error:
+                    return
+                updater.set_latest_check(check)
+                if not check.has_update or not check.can_self_update:
+                    return
+                if not bool(current_params.get("auto_download_updates", True)):
+                    return
+                if str(getattr(runtime, "record_state", "stopped")) not in ("stopped", "idle"):
+                    return
+                if check.update_kind == "patch" and check.patch_url:
+                    await updater.start_install(
+                        cfg.data_root,
+                        download_url=check.patch_url,
+                        target_version=check.latest_version,
+                        asset_name=check.patch_asset_name,
+                        update_kind="patch",
+                        expected_sha256=check.patch_sha256,
+                    )
+                elif check.download_url:
+                    await updater.start_install(
+                        cfg.data_root,
+                        download_url=check.download_url,
+                        target_version=check.latest_version,
+                        asset_name=check.asset_name,
+                        update_kind="dmg",
+                        expected_sha256=check.dmg_sha256,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Startup silent update check skipped: %s", exc)
+
+        startup_update_task: asyncio.Task[None] | None = None
+        if (
+            cfg.mode != "sim"
+            and os.environ.get("LIVE_CUT_DISABLE_STARTUP_UPDATE_CHECK", "").strip() != "1"
+        ):
+            startup_update_task = asyncio.create_task(
+                _startup_update_check(),
+                name="startup-update-check",
+            )
+
         try:
             yield
         finally:
+            if startup_update_task is not None and not startup_update_task.done():
+                startup_update_task.cancel()
+                with suppress(Exception, asyncio.CancelledError):
+                    await asyncio.wait_for(startup_update_task, timeout=1.0)
             with suppress(Exception, asyncio.CancelledError):
                 await asyncio.wait_for(updater.shutdown(), timeout=3.0)
             with suppress(Exception, asyncio.CancelledError):
@@ -179,6 +233,12 @@ def _mount_frontend_spa(app: FastAPI, dist_dir: Path) -> None:
             name="frontend-assets",
         )
 
+    no_cache_headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    }
+
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str) -> FileResponse:
         cleaned = full_path.lstrip("/")
@@ -193,9 +253,11 @@ def _mount_frontend_spa(app: FastAPI, dist_dir: Path) -> None:
         if cleaned:
             candidate = (resolved_dist / cleaned).resolve()
             if candidate.is_relative_to(resolved_dist) and candidate.is_file():
+                if candidate == index_html:
+                    return FileResponse(candidate, headers=no_cache_headers)
                 return FileResponse(candidate)
 
-        return FileResponse(index_html)
+        return FileResponse(index_html, headers=no_cache_headers)
 
 
 app = create_app()

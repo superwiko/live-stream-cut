@@ -6,6 +6,7 @@ Only requires ``room_title`` and ``live_ended_marker`` selector keys.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from collections.abc import Sequence
@@ -16,6 +17,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field, model_validator
 
 from app.core.paths import (
+    data_dir,
     default_selectors_resource,
     ensure_data_dirs,
     selectors_path,
@@ -55,14 +57,42 @@ class SelectorConfig(BaseModel):
         return list(self.selectors.get(key, ()))
 
 
+def _resolve_default_selectors_source() -> Path:
+    """Prefer active overlay ``douyin_selectors.default.json`` when present."""
+    overlay_dir = os.environ.get("LIVE_CUT_OVERLAY_DIR", "").strip()
+    if overlay_dir:
+        overlay_candidate = (
+            Path(overlay_dir).expanduser().resolve()
+            / "backend"
+            / "resources"
+            / "douyin_selectors.default.json"
+        )
+        if overlay_candidate.is_file():
+            return overlay_candidate
+    return default_selectors_resource()
+
+
 def ensure_selectors_file(data_root: Path | None = None) -> Path:
     """Ensure ``<data_root>/config/douyin_selectors.json`` exists."""
+    pre_target = selectors_path(data_dir(data_root))
+    existed_before = pre_target.is_file()
     base = ensure_data_dirs(data_root)
     target = selectors_path(base)
-    source = default_selectors_resource()
-    if not target.is_file() and source.is_file():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
+    bundled_source = default_selectors_resource()
+    source = _resolve_default_selectors_source()
+    if source.is_file():
+        should_copy = (not existed_before) or (not target.is_file())
+        if (
+            not should_copy
+            and source != bundled_source
+            and bundled_source.is_file()
+            and target.is_file()
+            and target.read_bytes() == bundled_source.read_bytes()
+        ):
+            should_copy = True
+        if should_copy:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
     return target
 
 

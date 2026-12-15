@@ -5,6 +5,7 @@ import type {
   BrowserInstallStatus,
   SessionMasterUpdatedEvent,
   SubtitleUpdatedEvent,
+  UpdateInstallStatusModel,
   WsConsoleFrame,
 } from "@/types/api";
 
@@ -12,6 +13,7 @@ export type MasterUpdatedListener = (ev: SessionMasterUpdatedEvent, ts: string) 
 export type SubtitleUpdatedListener = (ev: SubtitleUpdatedEvent, ts: string) => void;
 export type ModelDownloadUpdatedListener = (ev: AsrModelStatus, ts: string) => void;
 export type BrowserInstallUpdatedListener = (ev: BrowserInstallStatus, ts: string) => void;
+export type AppUpdateProgressListener = (ev: UpdateInstallStatusModel, ts: string) => void;
 
 function buildWsUrl(path: string): string {
   const proto = window.location.protocol === "https:" ? "wss" : "ws";
@@ -37,6 +39,7 @@ class ConsoleWsClient {
   private subtitleListeners = new Set<SubtitleUpdatedListener>();
   private modelDownloadListeners = new Set<ModelDownloadUpdatedListener>();
   private browserInstallListeners = new Set<BrowserInstallUpdatedListener>();
+  private appUpdateProgressListeners = new Set<AppUpdateProgressListener>();
 
   onMasterUpdated(listener: MasterUpdatedListener): () => void {
     this.masterListeners.add(listener);
@@ -63,6 +66,13 @@ class ConsoleWsClient {
     this.browserInstallListeners.add(listener);
     return () => {
       this.browserInstallListeners.delete(listener);
+    };
+  }
+
+  onAppUpdateProgress(listener: AppUpdateProgressListener): () => void {
+    this.appUpdateProgressListeners.add(listener);
+    return () => {
+      this.appUpdateProgressListeners.delete(listener);
     };
   }
 
@@ -205,6 +215,14 @@ class ConsoleWsClient {
           lastSeq: Math.max(state.lastSeq, frame.seq),
         }));
         for (const listener of this.browserInstallListeners) {
+          listener(frame.data, frame.ts);
+        }
+        break;
+      case "app_update_progress":
+        useRecorderStore.setState((state) => ({
+          lastSeq: Math.max(state.lastSeq, frame.seq),
+        }));
+        for (const listener of this.appUpdateProgressListeners) {
           listener(frame.data, frame.ts);
         }
         break;

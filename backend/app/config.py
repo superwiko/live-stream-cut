@@ -32,7 +32,7 @@ class AppConfig:
     host: str = "127.0.0.1"
     port: int = 8790
     data_root: Path = Path(".")
-    app_version: str = "0.1.2"
+    app_version: str = "0.1.3"
 
     @property
     def is_sim(self) -> bool:
@@ -49,11 +49,14 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
     port = int(raw_port) if raw_port.isdigit() else 8790
     raw_data = source.get("LIVE_CUT_DATA_DIR")
     override = Path(raw_data).expanduser() if raw_data else None
+    overlay_version = source.get("LIVE_CUT_OVERLAY_VERSION", "").strip()
+    app_version = overlay_version or AppConfig.app_version
     return AppConfig(
         mode=mode,
         host=host,
         port=port,
         data_root=data_dir(override),
+        app_version=app_version,
     )
 
 

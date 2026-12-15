@@ -147,12 +147,15 @@ async def check_update(
 ) -> UpdateCheckResponse:
     cfg: AppConfig = request.app.state.config
     conn = request.app.state.db.conn
+    updater: AppUpdater = request.app.state.app_updater
     if repo is not None and repo.strip():
         target_repo = repo.strip()
     else:
         params = await params_repo.get_all_params(conn, data_root=cfg.data_root)
         target_repo = str(params.get("update_repo") or "").strip()
-    return await check_github_release(target_repo, cfg.app_version)
+    result = await check_github_release(target_repo, cfg.app_version)
+    updater.set_latest_check(result)
+    return result
 
 
 def _is_runtime_busy_for_restart(request: Request) -> bool:
@@ -191,19 +194,39 @@ async def install_app_update(
     download_url = (req_body.download_url or "").strip()
     target_version = req_body.target_version
     asset_name = req_body.asset_name
+    update_kind = req_body.update_kind
+    expected_sha256 = req_body.expected_sha256
 
     if not download_url:
         params = await params_repo.get_all_params(conn, data_root=cfg.data_root)
         target_repo = str(params.get("update_repo") or "").strip()
         check = await check_github_release(target_repo, cfg.app_version)
-        if not check.has_update or not check.download_url:
+        updater.set_latest_check(check)
+        if not check.has_update:
+            raise HTTPException(
+                status_code=409,
+                detail=check.message or "当前没有可下载的新版本更新",
+            )
+        prefer_patch = update_kind == "patch" or (
+            update_kind is None and check.update_kind == "patch"
+        )
+        if prefer_patch and check.patch_url:
+            download_url = check.patch_url
+            target_version = target_version or check.latest_version
+            asset_name = asset_name or check.patch_asset_name
+            update_kind = "patch"
+            expected_sha256 = expected_sha256 or check.patch_sha256
+        elif check.download_url:
+            download_url = check.download_url
+            target_version = target_version or check.latest_version
+            asset_name = asset_name or check.asset_name
+            update_kind = "dmg"
+            expected_sha256 = expected_sha256 or check.dmg_sha256
+        else:
             raise HTTPException(
                 status_code=409,
                 detail=check.message or "当前没有可下载的 macOS 安装包更新",
             )
-        download_url = check.download_url
-        target_version = target_version or check.latest_version
-        asset_name = asset_name or check.asset_name
 
     try:
         return await updater.start_install(
@@ -211,6 +234,8 @@ async def install_app_update(
             download_url=download_url,
             target_version=target_version,
             asset_name=asset_name,
+            update_kind=update_kind,
+            expected_sha256=expected_sha256,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

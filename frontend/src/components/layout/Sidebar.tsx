@@ -11,11 +11,17 @@ import { useRecorderStore } from "@/store/useRecorderStore";
 
 export type NavTab = "studio" | "library" | "settings";
 
+export interface SidebarUpdateBadge {
+  kind: "ready" | "downloading" | "available";
+  title: string;
+}
+
 interface SidebarProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   collapsed: boolean;
   onToggleCollapse: () => void;
+  updateBadge?: SidebarUpdateBadge | null;
 }
 
 const PRIMARY_ITEMS: ReadonlyArray<{
@@ -32,6 +38,7 @@ export function Sidebar({
   onSelectTab,
   collapsed,
   onToggleCollapse,
+  updateBadge,
 }: SidebarProps) {
   const mode = useRecorderStore((s) => s.mode);
   const connectionState = useRecorderStore((s) => s.connection_state);
@@ -129,9 +136,15 @@ export function Sidebar({
           type="button"
           data-testid="nav-settings"
           onClick={() => onSelectTab("settings")}
-          title={collapsed ? "设置" : undefined}
+          title={
+            collapsed
+              ? updateBadge
+                ? `设置 · ${updateBadge.title}`
+                : "设置"
+              : updateBadge?.title
+          }
           className={cn(
-            "flex w-full items-center rounded-lg text-[13px] font-medium transition-colors",
+            "relative flex w-full items-center rounded-lg text-[13px] font-medium transition-colors",
             collapsed ? "h-9 justify-center px-0" : "h-9 gap-2.5 px-2.5",
             activeTab === "settings"
               ? "bg-zinc-900 text-white shadow-sm"
@@ -140,6 +153,37 @@ export function Sidebar({
         >
           <Settings className="h-[16px] w-[16px] shrink-0" />
           {!collapsed ? <span className="truncate">设置</span> : null}
+          {updateBadge ? (
+            !collapsed && updateBadge.kind === "ready" ? (
+              <span
+                data-testid="sidebar-update-badge"
+                title={updateBadge.title}
+                className={cn(
+                  "ml-auto inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+                  activeTab === "settings"
+                    ? "bg-emerald-500/20 text-emerald-300"
+                    : "bg-emerald-100 text-emerald-800"
+                )}
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                <span>待重启</span>
+              </span>
+            ) : (
+              <span
+                data-testid="sidebar-update-badge"
+                title={updateBadge.title}
+                className={cn(
+                  "h-2 w-2 shrink-0 rounded-full",
+                  collapsed ? "absolute right-1.5 top-1.5" : "ml-auto",
+                  updateBadge.kind === "ready"
+                    ? "bg-emerald-500"
+                    : updateBadge.kind === "downloading"
+                      ? "animate-pulse bg-sky-500"
+                      : "bg-amber-500"
+                )}
+              />
+            )
+          ) : null}
         </button>
       </div>
     </aside>

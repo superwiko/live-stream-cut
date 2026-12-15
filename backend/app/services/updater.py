@@ -1,22 +1,25 @@
-"""GitHub Releases update checker and two-phase macOS in-app self-updater."""
+"""GitHub Releases update checker, delta hot-patcher, and two-phase macOS self-updater."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import os
 import platform
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -29,13 +32,16 @@ from app.schemas.models import (
     UpdateCheckResponse,
     UpdateInstallState,
     UpdateInstallStatusModel,
+    UpdateKind,
 )
+from overlay_bootstrap import CURRENT_RUNTIME_ABI, stage_overlay_activation
 
 log = logging.getLogger("updater")
 
 _SEMVER_RE = re.compile(r"^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?$")
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SAFE_ASSET_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _ALLOWED_EXACT_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
     {
         "github.com",
@@ -45,6 +51,12 @@ _ALLOWED_EXACT_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
 )
 _DOWNLOAD_CHUNK_SIZE = 131_072
 _SELF_UPDATE_TARGET_ENV = "LIVE_CUT_SELF_UPDATE_TARGET_APP"
+_REQUIRED_PATCH_FILES: frozenset[str] = frozenset(
+    {
+        "backend/app/__init__.py",
+        "frontend_dist/index.html",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -62,6 +74,7 @@ DownloadProgressFn = Callable[[int, int, float], None]
 DownloadDmgFn = Callable[[str, Path, DownloadProgressFn, asyncio.Event], Awaitable[None]]
 VerifyDmgFn = Callable[[Path, asyncio.Event], Awaitable[None]]
 SpawnHelperFn = Callable[[Path], None]
+ProbeCandidatesFn = Callable[[Sequence[tuple[str, str]]], Awaitable[list[tuple[str, str]]]]
 
 
 class UpdateCancelledError(RuntimeError):
@@ -78,6 +91,28 @@ def parse_semver(tag: str) -> tuple[int, int, int]:
     minor = int(match.group(2)) if match.group(2) is not None else 0
     patch = int(match.group(3)) if match.group(3) is not None else 0
     return (major, minor, patch)
+
+
+def normalize_sha256(raw: str | None) -> str | None:
+    """Return lowercase 64-char hex SHA-256 string if valid, else ``None``."""
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if _SHA256_RE.match(cleaned):
+        return cleaned.lower()
+    return None
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute SHA-256 hex digest of a local file in streaming chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(_DOWNLOAD_CHUNK_SIZE)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def select_macos_dmg_asset(assets: Sequence[Any]) -> Mapping[str, Any] | None:
@@ -100,6 +135,32 @@ def select_macos_dmg_asset(assets: Sequence[Any]) -> Mapping[str, Any] | None:
             return asset
 
     return dmg_assets[0]
+
+
+def select_manifest_asset(assets: Sequence[Any]) -> Mapping[str, Any] | None:
+    """Pick the release ``*-manifest.json`` asset if present."""
+    for item in assets:
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("name") or "").strip()
+        download_url = str(item.get("browser_download_url") or "").strip()
+        lower = name.lower()
+        if (lower.endswith("-manifest.json") or lower == "manifest.json") and download_url:
+            return item
+    return None
+
+
+def select_patch_asset(assets: Sequence[Any]) -> Mapping[str, Any] | None:
+    """Pick the release ``*-patch.tar.gz`` delta patch asset if present."""
+    for item in assets:
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("name") or "").strip()
+        download_url = str(item.get("browser_download_url") or "").strip()
+        lower = name.lower()
+        if lower.endswith("-patch.tar.gz") and download_url:
+            return item
+    return None
 
 
 def _find_enclosing_app_bundle(path: Path) -> Path | None:
@@ -161,7 +222,7 @@ def detect_updatable_app_bundle(
 
 
 def validate_update_download_url(raw_url: str) -> str:
-    """Strictly allow only trusted GitHub Releases ``https://`` ``.dmg`` download URLs."""
+    """Strictly allow only trusted GitHub Releases ``https://`` ``.dmg`` or ``.tar.gz`` URLs."""
     if not raw_url or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_url):
         raise ValueError("升级包下载地址无效（不允许控制字符）")
     if any(ch.isspace() for ch in raw_url):
@@ -185,17 +246,89 @@ def validate_update_download_url(raw_url: str) -> str:
     if not trusted_host:
         raise ValueError(f"不受信任的升级包下载域名：{host}")
 
-    if not parsed.path.lower().endswith(".dmg"):
-        raise ValueError("升级包下载地址必须指向 .dmg 镜像文件")
+    lower_path = parsed.path.lower()
+    if not (lower_path.endswith(".dmg") or lower_path.endswith(".tar.gz")):
+        raise ValueError("升级包下载地址必须指向 .dmg 镜像或 .tar.gz 热更新包")
 
     return raw_url
 
 
-def _sanitize_dmg_asset_name(
+def build_release_download_candidates(
+    official_url: str,
+    *,
+    expected_sha256: str | None = None,
+) -> list[tuple[str, str]]:
+    """Build ordered ``(source_label, url)`` download candidates.
+
+    Third-party domestic mirrors are ONLY enabled when a valid 64-char SHA-256
+    digest is provided so tampered mirrors are always rejected.
+    """
+    if normalize_sha256(expected_sha256) is not None:
+        return [
+            ("国内加速线路 1", f"https://ghfast.top/{official_url}"),
+            ("国内加速线路 2", f"https://gh-proxy.com/{official_url}"),
+            ("GitHub 官方", official_url),
+        ]
+    return [("GitHub 官方", official_url)]
+
+
+async def _default_probe_download_candidates(
+    candidates: Sequence[tuple[str, str]],
+    *,
+    timeout_sec: float = 2.5,
+) -> list[tuple[str, str]]:
+    """Probe download candidates in parallel (HEAD) and put fastest responders first."""
+    items = list(candidates)
+    if len(items) <= 1:
+        return items
+
+    timeout = httpx.Timeout(timeout_sec)
+
+    async def _probe_one(
+        client: httpx.AsyncClient,
+        idx: int,
+        label: str,
+        url: str,
+    ) -> tuple[bool, float, int, tuple[str, str]]:
+        started = time.monotonic()
+        try:
+            resp = await client.head(url, headers={"User-Agent": "live-stream-cut-updater"})
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            ok = resp.status_code in (200, 206) and not ctype.startswith("text/html")
+            return (ok, time.monotonic() - started, idx, (label, url))
+        except Exception:  # noqa: BLE001
+            return (False, float("inf"), idx, (label, url))
+
+    async with httpx.AsyncClient(follow_redirects=True, trust_env=True, timeout=timeout) as client:
+        results = await asyncio.gather(
+            *(_probe_one(client, idx, label, url) for idx, (label, url) in enumerate(items))
+        )
+
+    responsive = sorted(
+        (r for r in results if r[0]),
+        key=lambda item: (item[1], item[2]),
+    )
+    unresponsive = sorted(
+        (r for r in results if not r[0]),
+        key=lambda item: item[2],
+    )
+
+    ordered: list[tuple[str, str]] = [r[3] for r in responsive] + [r[3] for r in unresponsive]
+    # Guarantee the official GitHub URL is always present as fallback.
+    official = items[-1]
+    if official not in ordered:
+        ordered.append(official)
+    return ordered
+
+
+def _sanitize_asset_name(
     asset_name: str | None,
     download_url: str,
     target_version: str | None = None,
+    *,
+    update_kind: UpdateKind = "dmg",
 ) -> str:
+    ext = ".tar.gz" if update_kind == "patch" else ".dmg"
     candidate = ""
     if asset_name and asset_name.strip():
         candidate = Path(asset_name.strip()).name
@@ -206,10 +339,155 @@ def _sanitize_dmg_asset_name(
     cleaned = _SAFE_ASSET_CHARS_RE.sub("_", candidate).strip("._-")
     if not cleaned:
         ver_slug = _SAFE_ASSET_CHARS_RE.sub("_", (target_version or "").strip()).strip("._-")
-        cleaned = f"LiveCut-{ver_slug}.dmg" if ver_slug else "LiveCut-update.dmg"
-    if not cleaned.lower().endswith(".dmg"):
-        cleaned = f"{cleaned}.dmg"
+        suffix = f"patch{ext}" if update_kind == "patch" else f"update{ext}"
+        cleaned = f"LiveCut-{ver_slug}-{suffix}" if ver_slug else f"LiveCut-{suffix}"
+    if not cleaned.lower().endswith(ext):
+        cleaned = f"{cleaned}{ext}"
     return cleaned[:200]
+
+
+def _normalize_tar_member_path(raw_name: str) -> PurePosixPath:
+    if not raw_name or "\x00" in raw_name or "\\" in raw_name:
+        raise RuntimeError(f"热更新包包含非法路径：{raw_name!r}")
+    if raw_name.startswith("/"):
+        raise RuntimeError(f"热更新包禁止绝对路径：{raw_name!r}")
+    cleaned = raw_name
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if cleaned in ("", "."):
+        return PurePosixPath(".")
+    posix_path = PurePosixPath(cleaned)
+    if posix_path.is_absolute():
+        raise RuntimeError(f"热更新包禁止绝对路径：{raw_name!r}")
+    for part in posix_path.parts:
+        if part == ".." or ":" in part:
+            raise RuntimeError(f"热更新包包含越界路径：{raw_name!r}")
+    return posix_path
+
+
+def _validate_tar_members(tf: tarfile.TarFile) -> list[tuple[tarfile.TarInfo, PurePosixPath]]:
+    validated: list[tuple[tarfile.TarInfo, PurePosixPath]] = []
+    seen_files: set[str] = set()
+    for member in tf.getmembers():
+        if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+            raise RuntimeError(
+                f"热更新包包含不安全的文件类型（禁止符号链接或特殊设备文件）：{member.name!r}"
+            )
+        if not (member.isfile() or member.isdir()):
+            raise RuntimeError(f"热更新包包含不支持的文件类型：{member.name!r}")
+
+        rel_path = _normalize_tar_member_path(member.name)
+        if rel_path == PurePosixPath("."):
+            continue
+        validated.append((member, rel_path))
+        if member.isfile():
+            seen_files.add(rel_path.as_posix())
+
+    missing = [req for req in sorted(_REQUIRED_PATCH_FILES) if req not in seen_files]
+    if missing:
+        raise RuntimeError(f"热更新包结构不完整，缺少必要文件：{', '.join(missing)}")
+    return validated
+
+
+def verify_patch_archive(archive_path: Path) -> None:
+    """Verify a ``.tar.gz`` hot-patch archive is safe and contains required overlay entries."""
+    try:
+        with tarfile.open(archive_path, mode="r:gz") as tf:
+            _validate_tar_members(tf)
+    except tarfile.TarError as exc:
+        raise RuntimeError(f"热更新包损坏或无法解压：{exc}") from exc
+
+
+def safe_extract_patch_archive(archive_path: Path, dest_dir: Path) -> None:
+    """Safely extract a validated ``.tar.gz`` hot-patch archive into ``dest_dir``."""
+    resolved_dest = dest_dir.expanduser().resolve()
+    if resolved_dest.exists():
+        shutil.rmtree(resolved_dest)
+    resolved_dest.mkdir(parents=True, exist_ok=True)
+
+    try:
+        with tarfile.open(archive_path, mode="r:gz") as tf:
+            validated = _validate_tar_members(tf)
+            for member, rel_path in validated:
+                target = (resolved_dest / Path(*rel_path.parts)).resolve()
+                if not target.is_relative_to(resolved_dest):
+                    raise RuntimeError(f"热更新包路径越界：{member.name!r}")
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif member.isfile():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    src_fh = tf.extractfile(member)
+                    if src_fh is None:
+                        raise RuntimeError(f"无法读取热更新包内文件：{member.name!r}")
+                    with src_fh, target.open("wb") as out_fh:
+                        shutil.copyfileobj(src_fh, out_fh, length=_DOWNLOAD_CHUNK_SIZE)
+                    mode = 0o755 if (member.mode & 0o111) else 0o644
+                    with contextlib.suppress(OSError):
+                        os.chmod(target, mode)
+    except tarfile.TarError as exc:
+        shutil.rmtree(resolved_dest, ignore_errors=True)
+        raise RuntimeError(f"解压热更新包失败：{exc}") from exc
+    except Exception:
+        shutil.rmtree(resolved_dest, ignore_errors=True)
+        raise
+
+    if not (resolved_dest / "backend" / "app" / "__init__.py").is_file() or not (
+        resolved_dest / "frontend_dist" / "index.html"
+    ).is_file():
+        shutil.rmtree(resolved_dest, ignore_errors=True)
+        raise RuntimeError("解压后的热更新目录缺少必要文件")
+
+
+def render_relaunch_script(
+    pid: int,
+    target_app: Path,
+    log_file: Path,
+    *,
+    script_path: Path | None = None,
+) -> str:
+    """Render a minimal detached ``/bin/sh`` script that waits for PID exit and reopens app."""
+    if pid <= 0:
+        raise ValueError(f"无效的进程 PID：{pid}")
+
+    q_target = shlex.quote(str(target_app))
+    q_log = shlex.quote(str(log_file))
+    q_log_dir = shlex.quote(str(log_file.parent))
+    q_script = shlex.quote(str(script_path)) if script_path is not None else "''"
+
+    return (
+        "#!/bin/sh\n"
+        "set -u\n\n"
+        f"APP_PID={int(pid)}\n"
+        f"TARGET_APP={q_target}\n"
+        f"LOG_FILE={q_log}\n"
+        f"LOG_DIR={q_log_dir}\n"
+        f"SCRIPT_PATH={q_script}\n\n"
+        'mkdir -p "$LOG_DIR"\n'
+        'exec >>"$LOG_FILE" 2>&1\n\n'
+        "log_msg() {\n"
+        '  printf "[%s] %s\\n" "$(date \'+%Y-%m-%d %H:%M:%S\')" "$1"\n'
+        "}\n\n"
+        'log_msg "Starting LiveCut relaunch helper (pid=$APP_PID, target=$TARGET_APP)"\n\n'
+        "i=0\n"
+        'while [ "$i" -lt 100 ]; do\n'
+        '  if ! kill -0 "$APP_PID" 2>/dev/null; then\n'
+        "    break\n"
+        "  fi\n"
+        "  sleep 0.2\n"
+        "  i=$((i + 1))\n"
+        "done\n\n"
+        'if kill -0 "$APP_PID" 2>/dev/null; then\n'
+        '  log_msg "Process $APP_PID still running after 20s; sending SIGTERM"\n'
+        '  kill -TERM "$APP_PID" 2>/dev/null || true\n'
+        "  sleep 1\n"
+        "fi\n\n"
+        'if [ -n "$SCRIPT_PATH" ] && [ -f "$SCRIPT_PATH" ]; then\n'
+        '  rm -f "$SCRIPT_PATH" >/dev/null 2>&1 || true\n'
+        "fi\n\n"
+        'log_msg "Hot-patch overlay staged; relaunching $TARGET_APP"\n'
+        'open "$TARGET_APP"\n'
+        "exit 0\n"
+    )
 
 
 def render_apply_update_script(
@@ -366,8 +644,12 @@ async def _default_download_dmg(
         httpx.AsyncClient(follow_redirects=True, trust_env=True, timeout=timeout) as client,
         client.stream("GET", url, headers={"User-Agent": "live-stream-cut-updater"}) as resp,
     ):
-        if resp.status_code != 200:
+        if resp.status_code not in (200, 206):
             raise RuntimeError(f"下载升级包失败（HTTP {resp.status_code}）")
+
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if ctype.startswith("text/html"):
+            raise RuntimeError("下载线路返回了非法的 HTML 页面")
 
         total_bytes = _safe_int_or_none(resp.headers.get("Content-Length")) or 0
         downloaded_bytes = 0
@@ -456,7 +738,7 @@ def _default_spawn_update_helper(script_path: Path) -> None:
 
 
 class AppUpdater:
-    """Two-phase macOS in-app self-updater: download+verify first, apply+restart on user confirm."""
+    """Two-phase macOS in-app self-updater supporting delta hot-patches and full DMG upgrades."""
 
     def __init__(
         self,
@@ -466,14 +748,17 @@ class AppUpdater:
         download_fn: DownloadDmgFn | None = None,
         verify_fn: VerifyDmgFn | None = None,
         spawn_helper_fn: SpawnHelperFn | None = None,
+        probe_candidates_fn: ProbeCandidatesFn | None = None,
         restart_delay_sec: float = 0.4,
         progress_emit_interval_sec: float = 0.25,
     ) -> None:
         self._events = events
         self._detect_bundle_fn: DetectBundleFn = detect_bundle_fn or detect_updatable_app_bundle
+        self._custom_download_fn = download_fn is not None
         self._download_fn: DownloadDmgFn = download_fn or _default_download_dmg
         self._verify_fn: VerifyDmgFn = verify_fn or _default_verify_dmg
         self._spawn_helper_fn: SpawnHelperFn = spawn_helper_fn or _default_spawn_update_helper
+        self._probe_candidates_fn: ProbeCandidatesFn | None = probe_candidates_fn
         self._restart_delay_sec = max(0.0, float(restart_delay_sec))
         self._progress_emit_interval_sec = max(0.05, float(progress_emit_interval_sec))
 
@@ -487,6 +772,9 @@ class AppUpdater:
         self._state: UpdateInstallState = "idle"
         self._target_version: str | None = None
         self._asset_name: str | None = None
+        self._update_kind: UpdateKind | None = None
+        self._source_label: str | None = None
+        self._latest_check: UpdateCheckResponse | None = None
         self._downloaded_bytes: int = 0
         self._total_bytes: int = 0
         self._percent: float = 0.0
@@ -495,15 +783,21 @@ class AppUpdater:
         self._error: str | None = None
 
         self._active_part_path: Path | None = None
-        self._verified_dmg_path: Path | None = None
+        self._verified_artifact_path: Path | None = None
         self._verified_data_root: Path | None = None
         self._verified_url: str | None = None
+        self._verified_update_kind: UpdateKind | None = None
         self._target_app_bundle: Path | None = None
         self._last_progress_emit_mono: float = 0.0
 
     def bind_events(self, events: EventBus) -> None:
         """Attach or replace the EventBus used to broadcast ``app_update_progress`` frames."""
         self._events = events
+
+    def set_latest_check(self, check: UpdateCheckResponse | None) -> UpdateInstallStatusModel:
+        """Record the latest update check result and emit an updated status event."""
+        self._latest_check = check
+        return self._emit_status(force=True)
 
     @property
     def is_busy(self) -> bool:
@@ -523,6 +817,9 @@ class AppUpdater:
             speed_bps=round(self._speed_bps, 1),
             message=self._message,
             error=self._error,
+            update_kind=self._update_kind,
+            source_label=self._source_label,
+            latest_check=self._latest_check,
         )
 
     def _emit_status(self, *, force: bool = True) -> UpdateInstallStatusModel:
@@ -546,8 +843,10 @@ class AppUpdater:
         download_url: str,
         target_version: str | None = None,
         asset_name: str | None = None,
+        update_kind: UpdateKind | None = None,
+        expected_sha256: str | None = None,
     ) -> UpdateInstallStatusModel:
-        """Phase 1: download and verify the macOS DMG, stopping at ``ready_to_restart``."""
+        """Phase 1: download and verify the update artifact, stopping at ``ready_to_restart``."""
         async with self._lock:
             if self._state in ("downloading", "verifying", "installing", "restarting") and (
                 self.is_busy or self._state in ("installing", "restarting")
@@ -559,7 +858,27 @@ class AppUpdater:
                 raise RuntimeError(self_update_reason or "当前环境不支持在线自动升级")
 
             validated_url = validate_update_download_url(download_url)
-            safe_asset = _sanitize_dmg_asset_name(asset_name, validated_url, target_version)
+            url_is_tar_gz = urlsplit(validated_url).path.lower().endswith(".tar.gz")
+            resolved_kind: UpdateKind = (
+                update_kind if update_kind is not None else ("patch" if url_is_tar_gz else "dmg")
+            )
+            if resolved_kind == "patch" and not url_is_tar_gz:
+                raise ValueError("热更新下载地址必须指向 .tar.gz 增量补丁包")
+            if resolved_kind == "dmg" and url_is_tar_gz:
+                raise ValueError("完整安装包下载地址必须指向 .dmg 镜像文件")
+
+            normalized_sha: str | None = None
+            if expected_sha256 is not None and expected_sha256.strip():
+                normalized_sha = normalize_sha256(expected_sha256)
+                if normalized_sha is None:
+                    raise ValueError("expected_sha256 必须为 64 位十六进制 SHA-256 摘要")
+
+            safe_asset = _sanitize_asset_name(
+                asset_name,
+                validated_url,
+                target_version,
+                update_kind=resolved_kind,
+            )
             resolved_root = data_root.expanduser().resolve()
             updates_dir = resolved_root / "updates"
 
@@ -567,8 +886,9 @@ class AppUpdater:
             if (
                 self._state == "ready_to_restart"
                 and self._verified_url == validated_url
-                and self._verified_dmg_path is not None
-                and self._verified_dmg_path.is_file()
+                and self._verified_update_kind == resolved_kind
+                and self._verified_artifact_path is not None
+                and self._verified_artifact_path.is_file()
             ):
                 return self._build_status()
 
@@ -577,16 +897,20 @@ class AppUpdater:
             self._state = "downloading"
             self._target_version = target_version
             self._asset_name = safe_asset
+            self._update_kind = resolved_kind
+            self._source_label = None
             self._downloaded_bytes = 0
             self._total_bytes = 0
             self._percent = 0.0
             self._speed_bps = 0.0
-            self._message = "正在准备下载新版本安装包…"
+            pkg_label = "增量热更新包" if resolved_kind == "patch" else "新版本安装包"
+            self._message = f"正在准备下载{pkg_label}…"
             self._error = None
             self._active_part_path = updates_dir / f"{safe_asset}.part"
-            self._verified_dmg_path = None
+            self._verified_artifact_path = None
             self._verified_data_root = None
             self._verified_url = None
+            self._verified_update_kind = None
             self._target_app_bundle = target_app
             self._idle_event.clear()
 
@@ -597,11 +921,71 @@ class AppUpdater:
                     validated_url=validated_url,
                     safe_asset=safe_asset,
                     target_app=target_app,
+                    update_kind=resolved_kind,
+                    expected_sha256=normalized_sha,
                     cancel_event=cancel_event,
                 ),
                 name="app-self-update-download",
             )
             return self._emit_status(force=True)
+
+    async def _verify_artifact(
+        self,
+        artifact_path: Path,
+        *,
+        update_kind: UpdateKind,
+        expected_sha256: str | None,
+        cancel_event: asyncio.Event,
+    ) -> None:
+        if cancel_event.is_set():
+            raise UpdateCancelledError("已取消更新校验")
+
+        if expected_sha256 is not None:
+            actual_sha = await asyncio.to_thread(compute_file_sha256, artifact_path)
+            if actual_sha != expected_sha256:
+                raise RuntimeError("更新包 SHA-256 校验不匹配")
+
+        if update_kind == "patch":
+            await asyncio.to_thread(verify_patch_archive, artifact_path)
+        else:
+            await self._verify_fn(artifact_path, cancel_event)
+
+    async def _try_reuse_staged_artifact(
+        self,
+        artifact_path: Path,
+        *,
+        update_kind: UpdateKind,
+        expected_sha256: str | None,
+        target_version: str | None,
+        cancel_event: asyncio.Event,
+    ) -> bool:
+        if not artifact_path.is_file():
+            return False
+        # Require either an explicit SHA-256 or a version-scoped asset name before trusting cache.
+        version_in_name = bool(
+            target_version and target_version.strip().lstrip("vV") in artifact_path.name
+        )
+        if expected_sha256 is None and not version_in_name:
+            return False
+        try:
+            await self._verify_artifact(
+                artifact_path,
+                update_kind=update_kind,
+                expected_sha256=expected_sha256,
+                cancel_event=cancel_event,
+            )
+            return True
+        except (asyncio.CancelledError, UpdateCancelledError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.info(
+                "Staged update artifact %s failed verification (%s); redownloading",
+                artifact_path,
+                exc,
+            )
+            with contextlib.suppress(OSError):
+                artifact_path.unlink()
+            return False
 
     async def _run_download_and_verify(
         self,
@@ -610,41 +994,131 @@ class AppUpdater:
         validated_url: str,
         safe_asset: str,
         target_app: Path,
+        update_kind: UpdateKind,
+        expected_sha256: str | None,
         cancel_event: asyncio.Event,
     ) -> None:
         current_task = asyncio.current_task()
         updates_dir = data_root / "updates"
         part_path = updates_dir / f"{safe_asset}.part"
-        dmg_path = updates_dir / safe_asset
+        artifact_path = updates_dir / safe_asset
+        pkg_label = "增量热更新包" if update_kind == "patch" else "新版本安装包"
 
         def _on_progress(downloaded: int, total: int, speed_bps: float) -> None:
             if cancel_event.is_set() or self._cancel_event is not cancel_event:
                 return
             self._downloaded_bytes = max(0, int(downloaded))
             self._total_bytes = max(0, int(total))
+            source_prefix = f"（{self._source_label}）" if self._source_label else ""
             if self._total_bytes > 0:
                 pct = round(self._downloaded_bytes * 100.0 / self._total_bytes, 1)
                 self._percent = min(100.0, pct)
-                self._message = f"正在下载新版本安装包（{self._percent:.1f}%）…"
+                self._message = f"正在下载{pkg_label}{source_prefix}（{self._percent:.1f}%）…"
             else:
                 self._percent = 0.0
-                self._message = "正在下载新版本安装包…"
+                self._message = f"正在下载{pkg_label}{source_prefix}…"
             self._speed_bps = max(0.0, float(speed_bps))
             self._emit_status(force=False)
 
         try:
             updates_dir.mkdir(parents=True, exist_ok=True)
-            await self._download_fn(validated_url, part_path, _on_progress, cancel_event)
+
+            # Fast path: reuse already-staged valid artifact for this target_version.
+            reused = await self._try_reuse_staged_artifact(
+                artifact_path,
+                update_kind=update_kind,
+                expected_sha256=expected_sha256,
+                target_version=self._target_version,
+                cancel_event=cancel_event,
+            )
+            if reused:
+                final_size = artifact_path.stat().st_size
+                self._active_part_path = None
+                self._source_label = "本地缓存"
+                self._downloaded_bytes = final_size
+                self._total_bytes = final_size
+                self._verified_artifact_path = artifact_path
+                self._verified_data_root = data_root
+                self._verified_url = validated_url
+                self._verified_update_kind = update_kind
+                self._target_app_bundle = target_app
+                self._state = "ready_to_restart"
+                self._percent = 100.0
+                self._speed_bps = 0.0
+                self._error = None
+                self._message = "新版本已下载并校验完成，可立即重启生效，或稍后再重启"
+                if self._task is current_task:
+                    self._task = None
+                self._emit_status(force=True)
+                return
+
+            candidates = build_release_download_candidates(
+                validated_url,
+                expected_sha256=expected_sha256,
+            )
+            if len(candidates) > 1:
+                if self._probe_candidates_fn is not None:
+                    candidates = await self._probe_candidates_fn(candidates)
+                elif not self._custom_download_fn:
+                    candidates = await _default_probe_download_candidates(candidates)
+
+            last_exc: Exception | None = None
+            downloaded_ok = False
+            for source_label, candidate_url in candidates:
+                if cancel_event.is_set() or self._cancel_event is not cancel_event:
+                    raise UpdateCancelledError("已取消更新下载")
+
+                self._source_label = source_label
+                self._downloaded_bytes = 0
+                self._total_bytes = 0
+                self._percent = 0.0
+                self._speed_bps = 0.0
+                self._message = f"正在通过{source_label}下载{pkg_label}…"
+                self._emit_status(force=True)
+
+                with contextlib.suppress(OSError):
+                    if part_path.exists():
+                        part_path.unlink()
+
+                try:
+                    await self._download_fn(candidate_url, part_path, _on_progress, cancel_event)
+                    if cancel_event.is_set() or self._cancel_event is not cancel_event:
+                        raise UpdateCancelledError("已取消更新下载")
+                    if not part_path.is_file() or part_path.stat().st_size == 0:
+                        raise RuntimeError("下载完成后未找到有效的安装包文件")
+
+                    if expected_sha256 is not None:
+                        actual_sha = await asyncio.to_thread(compute_file_sha256, part_path)
+                        if actual_sha != expected_sha256:
+                            raise RuntimeError(
+                                f"{source_label} SHA-256 校验不匹配（期望 {expected_sha256[:12]}…，"
+                                f"实际 {actual_sha[:12]}…）"
+                            )
+
+                    downloaded_ok = True
+                    break
+                except (asyncio.CancelledError, UpdateCancelledError):
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    with contextlib.suppress(OSError):
+                        part_path.unlink()
+                    log.warning(
+                        "Update download via %s (%s) failed: %s; trying next source",
+                        source_label,
+                        candidate_url,
+                        exc,
+                    )
+
+            if not downloaded_ok:
+                raise last_exc or RuntimeError("所有下载线路均失败")
 
             if cancel_event.is_set() or self._cancel_event is not cancel_event:
                 raise UpdateCancelledError("已取消更新下载")
 
-            if not part_path.is_file():
-                raise RuntimeError("下载完成后未找到安装包文件")
-
-            os.replace(part_path, dmg_path)
+            os.replace(part_path, artifact_path)
             self._active_part_path = None
-            final_size = dmg_path.stat().st_size
+            final_size = artifact_path.stat().st_size
             self._downloaded_bytes = max(self._downloaded_bytes, final_size)
             if self._total_bytes <= 0:
                 self._total_bytes = final_size
@@ -653,18 +1127,28 @@ class AppUpdater:
             self._state = "verifying"
             self._percent = 100.0
             self._speed_bps = 0.0
-            self._message = "正在校验安装包完整性与签名…"
+            self._message = (
+                "正在校验增量热更新包结构与完整性…"
+                if update_kind == "patch"
+                else "正在校验安装包完整性与签名…"
+            )
             self._emit_status(force=True)
 
-            await self._verify_fn(dmg_path, cancel_event)
+            await self._verify_artifact(
+                artifact_path,
+                update_kind=update_kind,
+                expected_sha256=expected_sha256,
+                cancel_event=cancel_event,
+            )
 
             if cancel_event.is_set() or self._cancel_event is not cancel_event:
                 raise UpdateCancelledError("已取消更新校验")
 
             # Phase 1 complete: wait for explicit user confirmation before applying/restarting!
-            self._verified_dmg_path = dmg_path
+            self._verified_artifact_path = artifact_path
             self._verified_data_root = data_root
             self._verified_url = validated_url
+            self._verified_update_kind = update_kind
             self._target_app_bundle = target_app
             self._state = "ready_to_restart"
             self._percent = 100.0
@@ -726,15 +1210,15 @@ class AppUpdater:
         *,
         request_quit: Callable[[], None] | None = None,
     ) -> UpdateInstallStatusModel:
-        """Phase 2: spawn detached swap helper and trigger graceful restart after user confirms."""
+        """Phase 2: stage overlay (patch) or spawn DMG swap helper, then trigger restart."""
         async with self._lock:
             if self._state in ("installing", "restarting"):
                 return self._build_status()
 
             if (
                 self._state != "ready_to_restart"
-                or self._verified_dmg_path is None
-                or not self._verified_dmg_path.is_file()
+                or self._verified_artifact_path is None
+                or not self._verified_artifact_path.is_file()
             ):
                 raise RuntimeError("尚未有已校验就绪的更新包，请先下载更新")
 
@@ -742,7 +1226,8 @@ class AppUpdater:
             if not can_self_update or target_app is None:
                 raise RuntimeError(self_update_reason or "当前环境不支持在线自动升级")
 
-            dmg_path = self._verified_dmg_path
+            artifact_path = self._verified_artifact_path
+            update_kind: UpdateKind = self._verified_update_kind or "dmg"
             effective_root = (self._verified_data_root or data_root).expanduser().resolve()
             updates_dir = effective_root / "updates"
             updates_dir.mkdir(parents=True, exist_ok=True)
@@ -750,23 +1235,73 @@ class AppUpdater:
             self._state = "installing"
             self._speed_bps = 0.0
             self._error = None
-            self._message = "正在准备替换应用包并重启…"
+            self._message = (
+                "正在部署增量热更新并准备重启…"
+                if update_kind == "patch"
+                else "正在准备替换应用包并重启…"
+            )
             self._emit_status(force=True)
 
-            script_path = updates_dir / "apply_update.sh"
-            script_content = render_apply_update_script(
-                pid=os.getpid(),
-                dmg_path=dmg_path,
-                target_app=target_app,
-                log_file=logs_dir(effective_root) / "updater.log",
-                script_path=script_path,
-            )
             try:
+                if update_kind == "patch":
+                    raw_version = (self._target_version or "").strip().lstrip("vV")
+                    if not raw_version:
+                        raise RuntimeError("缺少热更新目标版本号")
+                    parse_semver(raw_version)
+
+                    overlay_root = effective_root / "overlay"
+                    overlay_root.mkdir(parents=True, exist_ok=True)
+                    staging_dir = overlay_root / f"v{raw_version}.staging"
+                    final_dir = overlay_root / f"v{raw_version}"
+
+                    await asyncio.to_thread(safe_extract_patch_archive, artifact_path, staging_dir)
+
+                    old_backup: Path | None = None
+                    if final_dir.exists():
+                        old_backup = overlay_root / f"v{raw_version}.old.{uuid.uuid4().hex[:8]}"
+                        os.replace(final_dir, old_backup)
+                    try:
+                        os.replace(staging_dir, final_dir)
+                    except Exception:
+                        if old_backup is not None and old_backup.exists():
+                            with contextlib.suppress(OSError):
+                                os.replace(old_backup, final_dir)
+                        raise
+                    finally:
+                        if old_backup is not None and old_backup.exists():
+                            shutil.rmtree(old_backup, ignore_errors=True)
+
+                    stage_overlay_activation(
+                        effective_root,
+                        version=raw_version,
+                        overlay_dir=final_dir,
+                        runtime_abi=CURRENT_RUNTIME_ABI,
+                    )
+                    with contextlib.suppress(OSError):
+                        artifact_path.unlink()
+
+                    script_path = updates_dir / "relaunch_overlay.sh"
+                    script_content = render_relaunch_script(
+                        os.getpid(),
+                        target_app,
+                        logs_dir(effective_root) / "updater.log",
+                        script_path=script_path,
+                    )
+                else:
+                    script_path = updates_dir / "apply_update.sh"
+                    script_content = render_apply_update_script(
+                        pid=os.getpid(),
+                        dmg_path=artifact_path,
+                        target_app=target_app,
+                        log_file=logs_dir(effective_root) / "updater.log",
+                        script_path=script_path,
+                    )
+
                 script_path.write_text(script_content, encoding="utf-8")
                 os.chmod(script_path, 0o700)
                 self._spawn_helper_fn(script_path)
             except Exception as exc:  # noqa: BLE001
-                log.exception("Failed to spawn apply_update helper: %s", exc)
+                log.exception("Failed to apply update / spawn helper: %s", exc)
                 self._state = "failed"
                 self._error = str(exc)
                 self._message = f"启动更新安装程序失败：{exc}"
@@ -794,7 +1329,7 @@ class AppUpdater:
             os.kill(os.getpid(), signal.SIGTERM)
 
     async def cancel_install(self) -> UpdateInstallStatusModel:
-        """Cancel an in-flight download/verify (or discard a staged DMG if requested)."""
+        """Cancel an in-flight download/verify (or discard a staged artifact if requested)."""
         task_to_wait: asyncio.Task[None] | None = None
         part_to_remove: Path | None = None
 
@@ -815,12 +1350,13 @@ class AppUpdater:
                 task.cancel()
                 task_to_wait = task
             elif self._state == "ready_to_restart":
-                if self._verified_dmg_path is not None:
+                if self._verified_artifact_path is not None:
                     with contextlib.suppress(OSError):
-                        self._verified_dmg_path.unlink()
-                self._verified_dmg_path = None
+                        self._verified_artifact_path.unlink()
+                self._verified_artifact_path = None
                 self._verified_data_root = None
                 self._verified_url = None
+                self._verified_update_kind = None
                 self._state = "cancelled"
                 self._speed_bps = 0.0
                 self._message = "已取消待安装的更新"
@@ -904,7 +1440,7 @@ async def check_github_release(
     timeout_sec: float = 10.0,
     http_get: HttpGetFn | None = None,
 ) -> UpdateCheckResponse:
-    """Query GitHub Releases ``/latest`` and report update availability without raising 500."""
+    """Query GitHub Releases ``/latest`` and report delta patch / DMG update availability."""
     _bundle, can_self_update, self_update_reason = detect_updatable_app_bundle()
 
     cleaned_repo = repo.strip()
@@ -1008,9 +1544,11 @@ async def check_github_release(
     published_at = str(payload.get("published_at") or "").strip() or None
 
     raw_assets = payload.get("assets")
-    selected_asset = (
-        select_macos_dmg_asset(raw_assets) if isinstance(raw_assets, Sequence) else None
-    )
+    assets_seq: Sequence[Any] = raw_assets if isinstance(raw_assets, Sequence) else ()
+    selected_asset = select_macos_dmg_asset(assets_seq)
+    manifest_asset = select_manifest_asset(assets_seq)
+    patch_asset = select_patch_asset(assets_seq)
+
     download_url = (
         str(selected_asset.get("browser_download_url") or "").strip()
         if selected_asset is not None
@@ -1031,6 +1569,67 @@ async def check_github_release(
             has_update = (
                 latest_version is not None and latest_version != current_version.lstrip("vV")
             )
+
+    update_kind: UpdateKind = "dmg"
+    patch_url: str | None = None
+    patch_asset_name: str | None = None
+    patch_size_bytes: int | None = None
+    patch_sha256: str | None = None
+    dmg_sha256: str | None = None
+    runtime_abi: str | None = None
+
+    if manifest_asset is not None:
+        manifest_url = str(manifest_asset.get("browser_download_url") or "").strip()
+        if manifest_url:
+            manifest_headers = {
+                "Accept": "application/json",
+                "User-Agent": f"live-stream-cut/{current_version}",
+            }
+            try:
+                manifest_res = await getter(manifest_url, manifest_headers, 5.0)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Failed to fetch release manifest %s: %s", manifest_url, exc)
+                manifest_res = None
+
+            if (
+                manifest_res is not None
+                and manifest_res.status_code == 200
+                and isinstance(manifest_res.payload, Mapping)
+            ):
+                m_payload: Mapping[str, Any] = manifest_res.payload
+                runtime_abi = str(m_payload.get("runtime_abi") or "").strip() or None
+
+                dmg_section = m_payload.get("dmg")
+                if isinstance(dmg_section, Mapping):
+                    dmg_sha256 = normalize_sha256(str(dmg_section.get("sha256") or ""))
+                elif m_payload.get("dmg_sha256"):
+                    dmg_sha256 = normalize_sha256(str(m_payload.get("dmg_sha256") or ""))
+
+                manifest_patch_sha: str | None = None
+                manifest_patch_size: int | None = None
+                patch_section = m_payload.get("patch")
+                if isinstance(patch_section, Mapping):
+                    manifest_patch_sha = normalize_sha256(str(patch_section.get("sha256") or ""))
+                    manifest_patch_size = _safe_int_or_none(patch_section.get("size"))
+                elif m_payload.get("patch_sha256"):
+                    manifest_patch_sha = normalize_sha256(str(m_payload.get("patch_sha256") or ""))
+
+                if (
+                    runtime_abi == CURRENT_RUNTIME_ABI
+                    and patch_asset is not None
+                    and manifest_patch_sha is not None
+                ):
+                    candidate_patch_url = str(
+                        patch_asset.get("browser_download_url") or ""
+                    ).strip()
+                    if candidate_patch_url:
+                        update_kind = "patch"
+                        patch_url = candidate_patch_url
+                        patch_asset_name = str(patch_asset.get("name") or "").strip() or None
+                        patch_size_bytes = (
+                            _safe_int_or_none(patch_asset.get("size")) or manifest_patch_size
+                        )
+                        patch_sha256 = manifest_patch_sha
 
     if has_update:
         message = f"发现新版本 {raw_tag or latest_version}"
@@ -1056,4 +1655,11 @@ async def check_github_release(
         error=None,
         can_self_update=can_self_update,
         self_update_reason=self_update_reason,
+        update_kind=update_kind,
+        patch_url=patch_url,
+        patch_asset_name=patch_asset_name,
+        patch_size_bytes=patch_size_bytes,
+        patch_sha256=patch_sha256,
+        dmg_sha256=dmg_sha256,
+        runtime_abi=runtime_abi,
     )

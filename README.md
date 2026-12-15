@@ -1,74 +1,76 @@
 # LiveCut
 
-把抖音直播录成原画，边看边一键切片的 Mac 桌面工具。
+**English** | [简体中文](./README_zh.md)
+
+A lightweight macOS desktop tool for recording Douyin livestreams at maximum original quality and slicing clips in real time while watching.
 
 [![Release](https://img.shields.io/github/v/release/superwiko/live-stream-cut)](https://github.com/superwiko/live-stream-cut/releases/latest)
+[![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-black)](https://github.com/superwiko/live-stream-cut/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-## 能做什么
+## Features
 
-- **原画录制，横竖屏原样保留**：自动选择直播间最高清晰度原画，竖屏播就录竖屏、横屏播就录横屏，不拉伸也不降画质；网络波动时会自动重连并保留已录内容。
-- **边看边一键切片，立即可用**：看到精彩片段按 `C` 或空格键，几秒内导出独立 MP4（直接兼容 macOS 播放与剪映剪辑）；按 `R` 可重置切片起点，录完后也能对每段切片二次调整起止时间，或一键导出整场录像。
-- **可选本地自动字幕**：需要整理文案或加字幕时，可在「设置 → 自动字幕」一键下载离线字幕组件，全程在本机运行，支持导出 SRT / 纯文本与自定义热词表。
+- **Original-Quality Adaptive Recording**: Automatically selects the highest available stream quality and preserves the native portrait (`9:16`) or landscape (`16:9`) aspect ratio without stretching or re-encoding. Auto-reconnects on network drops while preserving already recorded footage.
+- **One-Click Live Slicing & Post-Recut**: Press `C` or `Space` while watching to export an independent MP4 clip within seconds (ready for macOS QuickTime and CapCut / Jianying). Press `R` to reset the slice start cursor, fine-tune start/end timestamps afterward (fast lossless or frame-accurate), or export the full-session recording in one click.
+- **Optional Local Offline Subtitles (Apple Silicon MLX)**: Download the local `Qwen3-ASR-1.7B` + `Silero VAD` component on demand inside **Settings → Auto Subtitles** (`设置 → 自动字幕`) to generate high-accuracy Chinese subtitles completely offline, with custom vocabulary/hotwords and `.srt` / `.txt` export.
+- **Lightweight Desktop Experience**: Menu bar status with live recording timer, standard macOS shortcuts (`⌘W`, `⌘,`, `⌘1/2/3`, `⌘B`), instant-save settings, and ~300 KB incremental in-app updates (never forces restarts while recording).
 
-## 下载与安装
+## Download & Install
 
-仅支持 **Apple Silicon Mac（M1 / M2 / M3 / M4）**。
+Requires **Apple Silicon Mac (M1 / M2 / M3 / M4)** running macOS.
 
-1. 前往 **[GitHub Releases](https://github.com/superwiko/live-stream-cut/releases/latest)** 下载最新的 `LiveCut-v*-arm64.dmg`。
-2. 双击打开安装包，将 `LiveCut.app` 拖入「应用程序」文件夹。
-3. 打开「应用程序」文件夹，双击 `LiveCut` 启动。
+1. Download the latest `LiveCut-v*-arm64.dmg` from **[GitHub Releases](https://github.com/superwiko/live-stream-cut/releases/latest)**.
+2. Open the `.dmg` and drag `LiveCut.app` into **Applications**.
+3. Launch **LiveCut** from **Applications**.
 
-### 首次打开提示「无法验证开发者」怎么办？（macOS 15 及以上）
+### First Launch on macOS 15+ ("Unverified Developer" Notice)
 
-安装包暂未做 Apple 商业公证，首次打开会弹出系统安全提示，按下面任一方式放行一次即可：
+Because this open-source build is not commercially notarized with Apple, macOS will block the first launch. Allow it once using either method:
 
-- **方法一（推荐）**：先关闭弹窗 → 打开「系统设置 → 隐私与安全性」→ 滑到底部找到 LiveCut 提示 → 点击「仍要打开」并输入开机密码。
-- **方法二（终端命令）**：打开「终端」粘贴并回车：
+- **Option 1 (Recommended)**: Dismiss the dialog → open **System Settings → Privacy & Security** → scroll to the bottom → click **Open Anyway** next to LiveCut and authenticate.
+- **Option 2 (Terminal)**:
   ```bash
   xattr -cr /Applications/LiveCut.app
   ```
 
-> 首次打开时，LiveCut 会自动检测本机的 Chrome 或 Edge 浏览器；如果电脑里没有安装，界面内点一下按钮即可一键安装内置组件，不需要手动配置任何环境。
+> On first launch, LiveCut automatically detects Chrome or Edge on your Mac. If neither is installed, you can install the built-in browser component in one click inside the setup wizard—no manual setup required.
 
-## 常见问题
+## FAQ
 
-**Q：关掉窗口后，录制会停吗？**
-不会。LiveCut 运行时会在屏幕顶部菜单栏显示 `LiveCut`（录制时会显示红点和计时），关闭窗口后它仍在后台继续录制；点击菜单栏的 `LiveCut` 或 Dock 图标就能重新打开窗口。
+**Q: Does closing the window stop an active recording?**  
+No. LiveCut stays active in the macOS menu bar (showing a red dot and live timer while recording). Closing the window with `⌘W` or the red button keeps recording uninterrupted; click the menu bar item or Dock icon anytime to reopen the window.
 
-**Q：录下来的视频和切片存在哪里？**
-默认保存在个人主目录下的 `~/.live-stream-cut/recordings/`，你可以在菜单栏点击「打开录像文件夹」直接打开，也可以在「设置 → 录像与存储」里修改保存位置（支持外接硬盘）。
+**Q: Where are recordings and clips saved?**  
+By default, files are stored in `~/.live-stream-cut/recordings/`. You can open it directly from the menu bar or change the folder (including external drives) in **Settings → Recording**.
 
-**Q：自动字幕一定要装吗？**
-不需要。自动字幕是完全可选的功能，不下载也可以正常看直播、录原画、一键切片和导出整场录像。
+**Q: Do I have to download the subtitle model?**  
+No. Offline subtitles are completely optional (~1.9 GB). Without it, live monitoring, original-quality recording, real-time slicing, recutting, and full-session MP4 export all work out of the box. You can also choose a custom directory or uninstall the model component anytime.
 
----
+## Build from Source
 
-## 开发者从源码运行
-
-需要 Apple Silicon Mac、Python 3.12+、Node.js 20+、FFmpeg 6.1+（`brew install ffmpeg`）。
+Requires Apple Silicon Mac, Python 3.12+, Node.js 20+, and FFmpeg 6.1+ (`brew install ffmpeg`).
 
 ```bash
-# 安装后端与前端依赖
+# Install backend and frontend dependencies
 make install
 
-# 可选：安装本地 MLX 自动字幕运行依赖
+# Optional: install local MLX ASR dependencies
 make install-asr
 
-# 离线模拟模式启动（可连接 sim:portrait 或 sim:landscape 测试）
+# Run in offline simulation mode (connect to sim:portrait or sim:landscape)
 make dev-sim
 
-# 真实开发模式启动（与正式版端口和数据目录完全隔离）
+# Run in real development mode (isolated port & data directory from production app)
 make dev
 
-# 运行全量检查与测试
+# Run full lint, typecheck, and test suite
 make test
 
-# 构建 Apple Silicon 安装包（产物位于 dist/LiveCut-v*-arm64.dmg）
+# Build Apple Silicon .app, .dmg, delta patch tarball, and manifest in dist/
 make dmg
 ```
 
-## 许可证与第三方组件
+## License & Third-Party Notices
 
-- 应用源码基于 **[MIT License](./LICENSE)** 开源。
-- 安装包内附带的独立可执行文件 `ffmpeg` / `ffprobe` 遵循 **GNU GPLv3**，详细声明与源码说明见 **[THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)**。
+- Source code is licensed under the **[MIT License](./LICENSE)**.
+- The standalone `ffmpeg` and `ffprobe` binaries bundled inside the `.dmg` are licensed under **GNU GPLv3**. See **[THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)** for full attributions and license details.

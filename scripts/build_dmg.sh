@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${ROOT_DIR}/backend/.venv/bin/python"
 PYINSTALLER="${ROOT_DIR}/backend/.venv/bin/pyinstaller"
-VERSION="${LIVE_CUT_VERSION:-0.1.3}"
+VERSION="${LIVE_CUT_VERSION:-0.1.4}"
 RUNTIME_ABI="${LIVE_CUT_RUNTIME_ABI:-1}"
 APP_NAME="LiveCut"
 APP_BUNDLE="${ROOT_DIR}/dist/${APP_NAME}.app"

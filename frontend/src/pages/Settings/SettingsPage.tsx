@@ -7,6 +7,7 @@ import {
   Captions,
   Check,
   CheckCircle2,
+  ChevronDown,
   Cpu,
   Download,
   ExternalLink,
@@ -55,7 +56,7 @@ const RETENTION_PRESETS = [
 
 const FIXED_ASR_MODEL_NAME = "Qwen3-ASR-1.7B-6bit";
 const MAX_ASR_HOTWORDS = 150;
-const FALLBACK_APP_VERSION = "0.1.3";
+const FALLBACK_APP_VERSION = "0.1.4";
 const ACTIVE_UPDATE_STATES = new Set<UpdateInstallState>([
   "downloading",
   "verifying",
@@ -218,6 +219,7 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
   const [useMirror, setUseMirror] = useState(true);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResponse | null>(null);
   const [deferUpdateRestart, setDeferUpdateRestart] = useState(false);
+  const [envDetailsExpanded, setEnvDetailsExpanded] = useState(false);
   const hotwordsFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [editingRoomId, setEditingRoomId] = useState<string | null>(null);
@@ -657,8 +659,14 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
   const browserInstallStatus = setupStatusQuery.data?.browser;
   const updateInstallStatus = updateStatusQuery.data;
   const effectiveUpdateResult: UpdateCheckResponse | null =
-    updateResult ??
-    (updateInstallStatus?.latest_check?.has_update ? updateInstallStatus.latest_check : null);
+    updateResult ?? updateInstallStatus?.latest_check ?? null;
+  const isUpToDate = Boolean(
+    effectiveUpdateResult &&
+      !effectiveUpdateResult.has_update &&
+      !effectiveUpdateResult.error &&
+      effectiveUpdateResult.configured &&
+      effectiveUpdateResult.latest_version
+  );
   const autoDownloadUpdates =
     form?.auto_download_updates ?? settingsQuery.data?.auto_download_updates ?? true;
   const updateInstallState = updateInstallStatus?.state ?? "idle";
@@ -666,8 +674,12 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
   const isSelfUpdateReadyToRestart = updateInstallState === "ready_to_restart";
   const isSelfUpdateFailed = updateInstallState === "failed";
   const isSelfUpdateCancelled = updateInstallState === "cancelled";
+  const showNonLatestStatusCard = Boolean(
+    effectiveUpdateResult && !effectiveUpdateResult.has_update && !isUpToDate
+  );
   const hasUpdatePanelContent = Boolean(
-    effectiveUpdateResult ||
+    effectiveUpdateResult?.has_update ||
+      showNonLatestStatusCard ||
       isSelfUpdateActive ||
       isSelfUpdateReadyToRestart ||
       isSelfUpdateFailed ||
@@ -751,16 +763,11 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
         data-testid="card-self-update-ready"
         className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/90 p-3.5"
       >
-        <div className="flex items-start gap-2.5">
-          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
-          <div className="min-w-0 flex-1">
-            <p className="text-[12.5px] font-semibold text-emerald-950">
-              新版本 {readyVersionTag} 已下载并校验完成
-            </p>
-            <p className="mt-0.5 text-[11.5px] text-emerald-800/90">
-              不会强制重启；你可以立即重启生效，或先继续使用、稍后再重启
-            </p>
-          </div>
+        <div className="flex items-center gap-2">
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+          <p className="text-[12.5px] font-semibold text-emerald-950">
+            新版本 {readyVersionTag} 已就绪
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -1052,22 +1059,24 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
             className="rounded-xl border border-line bg-surface-panel p-5 shadow-sm"
           >
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <ArrowUpCircle className="h-4 w-4 text-ink-secondary" />
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-[14px] font-semibold text-ink">软件版本与检查更新</h2>
-                    <span
-                      data-testid="badge-app-version"
-                      className="rounded-md bg-surface-muted px-2 py-0.5 font-mono text-[11px] font-semibold text-ink"
-                    >
-                      {currentVersionTag}
-                    </span>
-                  </div>
-                  <p className="text-[12px] text-ink-muted">
-                    检测 GitHub Releases 最新版本，或随时重新打开环境引导向导
-                  </p>
-                </div>
+                <h2 className="text-[14px] font-semibold text-ink">软件版本与检查更新</h2>
+                <span
+                  data-testid="badge-app-version"
+                  className="rounded-md bg-surface-muted px-2 py-0.5 font-mono text-[11px] font-semibold text-ink"
+                >
+                  {currentVersionTag}
+                </span>
+                {isUpToDate ? (
+                  <span
+                    data-testid="badge-up-to-date"
+                    className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700"
+                  >
+                    <CheckCircle2 className="h-3 w-3" />
+                    <span>已是最新版本</span>
+                  </span>
+                ) : null}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -1085,29 +1094,13 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
                   )}
                   <span>检查更新</span>
                 </button>
-                {onOpenSetupWizard ? (
-                  <button
-                    type="button"
-                    data-testid="btn-open-setup-wizard"
-                    onClick={onOpenSetupWizard}
-                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-surface-elevated px-3 text-[12px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink"
-                  >
-                    <Wand2 className="h-3.5 w-3.5" />
-                    <span>重新打开环境向导</span>
-                  </button>
-                ) : null}
               </div>
             </div>
 
             <label className="mt-3 flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line bg-surface-elevated/60 px-3.5 py-2.5">
-              <div>
-                <div className="text-[12.5px] font-medium text-ink">
-                  发现新版本时自动在后台下载更新
-                </div>
-                <div className="text-[11.5px] text-ink-muted">
-                  启动时自动检查一次更新；开启后在空闲时静默下载并校验（优先仅拉取 ~1 MB 增量包），绝不强制重启，由你手动点击生效
-                </div>
-              </div>
+              <span className="text-[12.5px] font-medium text-ink">
+                发现新版本时自动下载更新
+              </span>
               <input
                 type="checkbox"
                 data-testid="toggle-auto-download-updates"
@@ -1276,24 +1269,18 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
                         </>
                       )}
                     </div>
-                  ) : (
+                  ) : showNonLatestStatusCard ? (
                     <div
                       data-testid="card-update-status"
                       className={cn(
                         "flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[12px]",
                         effectiveUpdateResult.error
                           ? "border-red-200 bg-red-50 text-red-700"
-                          : effectiveUpdateResult.configured &&
-                              effectiveUpdateResult.latest_version
-                            ? "border-emerald-200 bg-emerald-50/70 text-emerald-800"
-                            : "border-amber-200 bg-amber-50/70 text-amber-800"
+                          : "border-amber-200 bg-amber-50/70 text-amber-800"
                       )}
                     >
                       {effectiveUpdateResult.error ? (
                         <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
-                      ) : effectiveUpdateResult.configured &&
-                        effectiveUpdateResult.latest_version ? (
-                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
                       ) : (
                         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
                       )}
@@ -1312,7 +1299,7 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
                         ) : null}
                       </div>
                     </div>
-                  )
+                  ) : null
                 ) : null}
 
                 {!effectiveUpdateResult?.has_update
@@ -2353,43 +2340,101 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
             </div>
           </section>
 
-          {/* 3. Host Environment Self-Check */}
-          <section className="rounded-xl border border-line bg-surface-panel p-5 shadow-sm">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-3">
-              <div className="flex items-center gap-2">
+          {/* 3. Host Environment & Setup Wizard */}
+          <section
+            data-testid="section-env-check"
+            className="rounded-xl border border-line bg-surface-panel p-5 shadow-sm"
+          >
+            <div
+              className={cn(
+                "flex flex-wrap items-center justify-between gap-3",
+                envDetailsExpanded || (selfCheck && !selfCheck.ok) || selfCheckQuery.isError
+                  ? "border-b border-line pb-3"
+                  : ""
+              )}
+            >
+              <div className="flex flex-wrap items-center gap-2">
                 <Cpu className="h-4 w-4 text-ink-secondary" />
-                <div>
-                  <h2 className="text-[14px] font-semibold text-ink">本机环境自检</h2>
-                  <p className="text-[12px] text-ink-muted">
-                    检测可用浏览器（Chrome / Edge / 内置 Chromium）、FFmpeg（需 ≥ 6.1 支持 Enhanced FLV hvc1）、ffprobe、磁盘空间与代理环境
-                  </p>
-                </div>
+                <h2 className="text-[14px] font-semibold text-ink">运行环境与自检</h2>
+                {selfCheck ? (
+                  <span
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium",
+                      selfCheck.ok
+                        ? "bg-emerald-50 text-emerald-700"
+                        : "bg-amber-50 text-amber-800"
+                    )}
+                  >
+                    {selfCheck.ok ? (
+                      <CheckCircle2 className="h-3 w-3" />
+                    ) : (
+                      <AlertTriangle className="h-3 w-3" />
+                    )}
+                    <span>{selfCheck.ok ? "全部就绪" : "存在待处理项"}</span>
+                  </span>
+                ) : selfCheckQuery.isLoading ? (
+                  <span className="inline-flex items-center gap-1 text-[11.5px] text-ink-muted">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    <span>检测中…</span>
+                  </span>
+                ) : null}
+                {selfCheck && selfCheck.ok && !envDetailsExpanded ? (
+                  <span className="text-[12px] text-ink-muted">
+                    {browserInstallStatus?.browser_name || "浏览器"} · FFmpeg{" "}
+                    {selfCheck.ffmpeg.version || ""} · 可用 {selfCheck.disk_free_gb.toFixed(1)} GB
+                  </span>
+                ) : null}
               </div>
-              <button
-                type="button"
-                data-testid="btn-recheck-env"
-                disabled={selfCheckQuery.isFetching}
-                onClick={() => void selfCheckQuery.refetch()}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-surface-elevated px-3 text-[12px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={cn("h-3.5 w-3.5", selfCheckQuery.isFetching && "animate-spin")}
-                />
-                <span>重新检测</span>
-              </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {onOpenSetupWizard ? (
+                  <button
+                    type="button"
+                    data-testid="btn-open-setup-wizard"
+                    onClick={onOpenSetupWizard}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-zinc-800"
+                  >
+                    <Wand2 className="h-3.5 w-3.5" />
+                    <span>打开环境向导</span>
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  data-testid="btn-toggle-env-details"
+                  onClick={() => setEnvDetailsExpanded((v) => !v)}
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-line bg-surface-elevated px-2.5 text-[12px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink"
+                >
+                  <span>{envDetailsExpanded || (selfCheck && !selfCheck.ok) ? "收起详情" : "详情"}</span>
+                  <ChevronDown
+                    className={cn(
+                      "h-3.5 w-3.5 transition-transform",
+                      (envDetailsExpanded || (selfCheck && !selfCheck.ok)) && "rotate-180"
+                    )}
+                  />
+                </button>
+              </div>
             </div>
 
-            {selfCheckQuery.isLoading ? (
-              <div className="flex items-center gap-2 py-8 text-[12.5px] text-ink-muted">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                <span>正在执行环境检测…</span>
-              </div>
-            ) : selfCheckQuery.isError || !selfCheck ? (
+            {selfCheckQuery.isError ? (
               <div className="mt-4 rounded-lg border border-red-200 bg-red-50 p-3 text-[12.5px] text-red-700">
                 环境自检失败：{selfCheckQuery.error?.message ?? "无法连接后端接口"}
               </div>
-            ) : (
+            ) : selfCheck && (envDetailsExpanded || !selfCheck.ok) ? (
               <div className="mt-4 space-y-3">
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    data-testid="btn-recheck-env"
+                    disabled={selfCheckQuery.isFetching}
+                    onClick={() => void selfCheckQuery.refetch()}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-surface-elevated px-2.5 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={cn("h-3 w-3", selfCheckQuery.isFetching && "animate-spin")}
+                    />
+                    <span>重新检测</span>
+                  </button>
+                </div>
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                   <ToolCheckCard
                     title="直播侦察浏览器"
@@ -2530,52 +2575,51 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
                       )}
                     </span>
                   </div>
-                </div>
-
-                {/* Proxy Env Detection Card */}
-                <div className="flex items-start justify-between gap-3 rounded-xl border border-line bg-surface-elevated/60 p-3.5">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <ShieldAlert className="h-3.5 w-3.5 text-ink-secondary" />
-                      <span className="text-[13px] font-semibold text-ink">
-                        系统代理环境变量检测
-                      </span>
-                    </div>
-                    {selfCheck.proxy_env_detected.length > 0 ? (
-                      <>
+                  {/* Proxy Env Detection Card */}
+                  <div className="flex items-start justify-between gap-3 rounded-xl border border-line bg-surface-elevated/60 p-3.5">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <ShieldAlert className="h-3.5 w-3.5 text-ink-secondary" />
+                        <span className="text-[13px] font-semibold text-ink">
+                          系统代理环境变量检测
+                        </span>
+                      </div>
+                      {selfCheck.proxy_env_detected.length > 0 ? (
+                        <>
+                          <p className="mt-1 text-[12px] text-ink-secondary">
+                            检测到代理环境变量，拉流时自动剥离以直连 CDN：
+                          </p>
+                          <div className="mt-1.5 flex flex-wrap gap-1.5">
+                            {selfCheck.proxy_env_detected.map((name) => (
+                              <span
+                                key={name}
+                                className="rounded border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-[11px] text-amber-800"
+                              >
+                                {name}
+                              </span>
+                            ))}
+                          </div>
+                        </>
+                      ) : (
                         <p className="mt-1 text-[12px] text-ink-secondary">
-                          检测到以下代理环境变量，后端启动 Chrome 与 FFmpeg 时会自动剥离以确保直连直播 CDN：
+                          未检测到代理环境变量，网络直连纯净。
                         </p>
-                        <div className="mt-2 flex flex-wrap gap-1.5">
-                          {selfCheck.proxy_env_detected.map((name) => (
-                            <span
-                              key={name}
-                              className="rounded border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-[11px] text-amber-800"
-                            >
-                              {name}
-                            </span>
-                          ))}
-                        </div>
-                      </>
-                    ) : (
-                      <p className="mt-1 text-[12px] text-ink-secondary">
-                        未检测到 HTTP/HTTPS/ALL_PROXY 代理环境变量，网络直连环境纯净。
-                      </p>
-                    )}
+                      )}
+                    </div>
+                    <span
+                      className={cn(
+                        "inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium",
+                        selfCheck.proxy_env_detected.length > 0
+                          ? "bg-sky-100 text-sky-800"
+                          : "bg-emerald-100 text-emerald-800"
+                      )}
+                    >
+                      {selfCheck.proxy_env_detected.length > 0 ? "自动剥离" : "无代理"}
+                    </span>
                   </div>
-                  <span
-                    className={cn(
-                      "inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium",
-                      selfCheck.proxy_env_detected.length > 0
-                        ? "bg-sky-100 text-sky-800"
-                        : "bg-emerald-100 text-emerald-800"
-                    )}
-                  >
-                    {selfCheck.proxy_env_detected.length > 0 ? "自动剥离" : "无代理"}
-                  </span>
                 </div>
               </div>
-            )}
+            ) : null}
           </section>
         </div>
       </div>

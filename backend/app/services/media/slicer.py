@@ -138,7 +138,7 @@ def map_interval_to_parts(
     req_start = max(0, int(start_ms))
     req_end = max(0, int(end_ms))
     if req_end <= req_start:
-        raise SliceMappingError(f"无效的切片区间：[{req_start}, {req_end}]")
+        raise SliceMappingError("切片起止时间无效，请重新调整")
 
     ordered = sorted(parts, key=lambda p: (p.logical_start_ms, p.part_index))
     segments: list[PartSegment] = []
@@ -167,7 +167,7 @@ def map_interval_to_parts(
         )
 
     if not segments:
-        raise SliceMappingError(f"未找到覆盖区间 [{req_start}, {req_end}] 的母带分段")
+        raise SliceMappingError("这段时间里没有录到有效画面，请调整起止时间后重试")
 
     gap_ms = 0
     first_overlap_logical = segments[0].logical_start_ms + segments[0].part_ss_ms
@@ -476,7 +476,8 @@ async def _run_ffmpeg(cmd: Sequence[str], *, timeout_sec: float) -> tuple[int, s
         _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
     except TimeoutError as exc:
         await _reap_process(proc)
-        raise SliceError(f"FFmpeg 切片超时（>{timeout_sec:.0f}s）") from exc
+        log.warning("FFmpeg slice command timed out after %.0fs", timeout_sec)
+        raise SliceError("视频处理超时，请稍后重试") from exc
     except BaseException:
         await _reap_process(proc)
         raise
@@ -559,7 +560,8 @@ async def _export_single_segment(
         )
         rc, err = await _run_ffmpeg(cmd, timeout_sec=timeout_sec)
         if rc != 0:
-            raise SliceError(f"FFmpeg 切片失败 (rc={rc}): {err or 'unknown error'}")
+            log.warning("FFmpeg copy slice failed (rc=%s): %s", rc, err or "unknown error")
+            raise SliceError("这段切片导出失败，可以点击重试或使用「调整」微调起止时间")
         return
 
     cmd = build_single_smart_cut_command(
@@ -598,7 +600,8 @@ async def _export_single_segment(
         fb_timeout = fallback_timeout_sec if fallback_timeout_sec is not None else timeout_sec
         rc, err = await _run_ffmpeg(fb_cmd, timeout_sec=fb_timeout)
     if rc != 0:
-        raise SliceError(f"FFmpeg 精准切片失败 (rc={rc}): {err or 'unknown error'}")
+        log.warning("FFmpeg smart_cut slice failed (rc=%s): %s", rc, err or "unknown error")
+        raise SliceError("这段切片导出失败，可以点击重试或使用「调整」微调起止时间")
 
 
 async def export_slice_files(
@@ -617,12 +620,13 @@ async def export_slice_files(
     """Execute FFmpeg slicing (``copy`` or ``smart_cut``, single or multi-part) + thumbnail."""
     ffmpeg_bin = ffmpeg_path or detect_ffmpeg()
     if ffmpeg_bin is None:
-        raise SliceError("未检测到 FFmpeg 可执行文件，无法执行切片")
+        raise SliceError("视频处理组件缺失，请重新安装 LiveCut")
 
     mapped = map_interval_to_parts(start_ms, end_ms, parts)
     for seg in mapped.segments:
         if not seg.file_path.is_file() or seg.file_path.stat().st_size == 0:
-            raise SliceError(f"母带文件缺失或为空：{seg.file_path.name}")
+            log.warning("Missing or empty raw file during slice: %s", seg.file_path)
+            raise SliceError("原始录制文件缺失或损坏，无法导出这段切片")
 
     clip_duration_sec = max(0.0, (end_ms - start_ms) / 1000.0)
     effective_timeout = (
@@ -693,7 +697,12 @@ async def export_slice_files(
                         fallback_encoder=fallback_encoder,
                     )
                     if not seg_out.is_file() or seg_out.stat().st_size == 0:
-                        raise SliceError(f"跨段切片第 {idx + 1} 段输出为空")
+                        log.warning(
+                            "Cross-gap slice segment %d output is empty for %s",
+                            idx + 1,
+                            output_mp4_path,
+                        )
+                        raise SliceError("这段切片导出失败，可以点击重试或使用「调整」微调起止时间")
                     seg_files.append(seg_out)
 
                 list_txt = work_dir / "list.txt"
@@ -708,12 +717,18 @@ async def export_slice_files(
                 )
                 rc, err = await _run_ffmpeg(concat_cmd, timeout_sec=effective_timeout)
                 if rc != 0:
-                    raise SliceError(f"跨段拼接失败 (rc={rc}): {err or 'unknown error'}")
+                    log.warning(
+                        "FFmpeg concat slice failed (rc=%s): %s",
+                        rc,
+                        err or "unknown error",
+                    )
+                    raise SliceError("这段切片导出失败，可以点击重试或使用「调整」微调起止时间")
             finally:
                 shutil.rmtree(work_dir, ignore_errors=True)
 
         if not tmp_mp4_path.is_file() or tmp_mp4_path.stat().st_size == 0:
-            raise SliceError("切片导出文件为空，请检查母带是否包含有效视频关键帧")
+            log.warning("Exported slice file is empty: %s", tmp_mp4_path)
+            raise SliceError("这段时间里没有录到有效画面，请调整起止时间后重试")
 
         os.replace(tmp_mp4_path, output_mp4_path)
     except BaseException:
@@ -759,12 +774,12 @@ async def export_master_mp4(
     """Losslessly remux/concat all raw master ``part_*.flv`` files into a single MP4."""
     ffmpeg_bin = ffmpeg_path or detect_ffmpeg()
     if ffmpeg_bin is None:
-        raise SliceError("未检测到 FFmpeg 可执行文件，无法导出整场母带")
+        raise SliceError("视频处理组件缺失，请重新安装 LiveCut")
 
     ordered = sorted(parts, key=lambda p: (p.part_index, p.logical_start_ms))
     valid_parts = [p for p in ordered if p.file_path.is_file() and p.file_path.stat().st_size > 0]
     if not valid_parts:
-        raise SliceError("未找到可用的母带分段文件，无法导出整场母带")
+        raise SliceError("未找到可用的原始录制文件，无法导出整场录像")
 
     output_mp4_path.parent.mkdir(parents=True, exist_ok=True)
     run_token = uuid.uuid4().hex[:8]
@@ -783,7 +798,8 @@ async def export_master_mp4(
             )
             rc, err = await _run_ffmpeg(cmd, timeout_sec=timeout_sec)
             if rc != 0:
-                raise SliceError(f"母带封装 MP4 失败 (rc={rc}): {err or 'unknown error'}")
+                log.warning("FFmpeg master remux failed (rc=%s): %s", rc, err or "unknown error")
+                raise SliceError("整场录像导出失败，请点击重试")
         else:
             work_dir = (
                 output_mp4_path.parent / f".master_concat_{temp_tag}_{os.getpid()}_{run_token}"
@@ -802,12 +818,16 @@ async def export_master_mp4(
                 )
                 rc, err = await _run_ffmpeg(concat_cmd, timeout_sec=timeout_sec)
                 if rc != 0:
-                    raise SliceError(f"多段母带拼接 MP4 失败 (rc={rc}): {err or 'unknown error'}")
+                    log.warning(
+                        "FFmpeg master concat failed (rc=%s): %s", rc, err or "unknown error"
+                    )
+                    raise SliceError("整场录像导出失败，请点击重试")
             finally:
                 shutil.rmtree(work_dir, ignore_errors=True)
 
         if not tmp_mp4_path.is_file() or tmp_mp4_path.stat().st_size == 0:
-            raise SliceError("导出的整场母带 MP4 文件为空")
+            log.warning("Exported master MP4 is empty: %s", tmp_mp4_path)
+            raise SliceError("整场录像导出结果为空，请检查原始录制文件后重试")
 
         os.replace(tmp_mp4_path, output_mp4_path)
     except BaseException:

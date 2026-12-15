@@ -35,7 +35,11 @@ from app.services.media.browser_installer import BrowserInstaller
 from app.services.media.model_downloader import AsrModelDownloader
 from app.services.media.subtitle_asr import ProbFn, TranscribeFn
 from app.services.recorder.runtime import AdapterFactory, PipeFactory, RecordRuntime
-from app.services.updater import AppUpdater, check_github_release
+from app.services.updater import (
+    AppUpdater,
+    check_github_release,
+    prune_obsolete_update_packages,
+)
 
 log = logging.getLogger("main")
 
@@ -129,7 +133,12 @@ def create_app(
                 if check.error:
                     return
                 updater.set_latest_check(check)
-                if not check.has_update or not check.can_self_update:
+                if not check.has_update:
+                    await asyncio.to_thread(
+                        prune_obsolete_update_packages, cfg.data_root / "updates"
+                    )
+                    return
+                if not check.can_self_update:
                     return
                 if not bool(current_params.get("auto_download_updates", True)):
                     return

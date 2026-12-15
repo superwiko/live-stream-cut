@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import platform
 from urllib.parse import urlsplit
 
@@ -26,6 +27,7 @@ from app.services.media.model_downloader import AsrModelDownloader
 from app.services.media.probe import check_ffmpeg_version
 from app.services.updater import AppUpdater, check_github_release
 
+log = logging.getLogger("routes_setup")
 router = APIRouter(tags=["setup"])
 
 
@@ -65,7 +67,11 @@ async def _collect_setup_status(request: Request) -> SetupStatusResponse:
         ok=ffprobe_path is not None,
         path=str(ffprobe_path) if ffprobe_path is not None else None,
         meets_minimum=ffprobe_path is not None,
-        message="ffprobe 就绪" if ffprobe_path is not None else "未检测到 ffprobe",
+        message=(
+            "视频分析组件已就绪"
+            if ffprobe_path is not None
+            else "视频处理组件缺失或版本过低，请重新安装 LiveCut"
+        ),
     )
 
     browser_installer: BrowserInstaller = request.app.state.browser_installer
@@ -106,12 +112,12 @@ async def complete_setup(request: Request) -> SetupStatusResponse:
     if not status.required_ready:
         missing: list[str] = []
         if not status.ffmpeg.ok:
-            missing.append("FFmpeg（≥ 6.1）")
+            missing.append("视频处理组件（FFmpeg）")
         if not status.ffprobe.ok:
-            missing.append("ffprobe")
+            missing.append("视频分析组件")
         if not status.browser.ready and status.mode != "sim":
-            missing.append("可用浏览器（Chrome / Edge / 内置 Chromium）")
-        detail = f"基础运行环境尚未就绪，缺少：{'、'.join(missing) or '必要依赖'}"
+            missing.append("直播间读取浏览器")
+        detail = f"运行环境尚未就绪，缺少：{'、'.join(missing) or '必要组件'}"
         raise HTTPException(status_code=409, detail=detail)
 
     cfg: AppConfig = request.app.state.config
@@ -292,5 +298,6 @@ async def open_external(body: OpenExternalRequest) -> OkResponse:
     _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=5.0)
     if proc.returncode != 0:
         err = stderr_bytes.decode("utf-8", errors="replace").strip()
-        raise HTTPException(status_code=500, detail=f"打开外部链接失败：{err or proc.returncode}")
+        log.warning("Failed to open external URL %s (rc=%s): %s", safe_url, proc.returncode, err)
+        raise HTTPException(status_code=500, detail="无法打开外部链接，请稍后重试")
     return OkResponse(ok=True)

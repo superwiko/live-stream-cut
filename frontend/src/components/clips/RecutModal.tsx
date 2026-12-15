@@ -84,7 +84,7 @@ export function RecutModal({
   const [startText, setStartText] = useState("00:00:00");
   const [endText, setEndText] = useState("00:00:00");
   const [mode, setMode] = useState<SliceMode>("copy");
-  const [createNew, setCreateNew] = useState(false);
+  const [replaceOriginal, setReplaceOriginal] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -97,7 +97,7 @@ export function RecutModal({
     setStartText(formatEditableTimecode(clip.start_ms));
     setEndText(formatEditableTimecode(clip.end_ms));
     setMode(clip.mode);
-    setCreateNew(false);
+    setReplaceOriginal(false);
     setError(null);
     setSubmitting(false);
   }, [clip]);
@@ -187,10 +187,11 @@ export function RecutModal({
     const finalStart = commitStartText();
     const finalEnd = commitEndText();
     if (finalEnd - finalStart < 1000) {
-      setError("重切区间时长需至少 1 秒（终点必须晚于起点至少 1 秒）");
+      setError("结束时间要比开始时间晚至少 1 秒");
       return;
     }
 
+    const createNew = !replaceOriginal;
     setSubmitting(true);
     setError(null);
     try {
@@ -203,12 +204,12 @@ export function RecutModal({
       await onSuccess(result, createNew);
       toast.success(
         createNew
-          ? `已另存为新切片 #${String(result.seq_no).padStart(3, "0")}，后台导出中…`
-          : `已提交切片 #${String(result.seq_no).padStart(3, "0")} 微调重切，后台导出中…`
+          ? `已保存为新切片 #${String(result.seq_no).padStart(3, "0")}，正在导出…`
+          : `正在重新导出切片 #${String(result.seq_no).padStart(3, "0")}…`
       );
       onClose();
     } catch (err) {
-      const msg = err instanceof ApiError ? err.detail : "提交微调重切失败";
+      const msg = err instanceof ApiError ? err.detail : "调整切片失败";
       setError(msg);
       toast.error(msg);
     } finally {
@@ -220,7 +221,7 @@ export function RecutModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={`微调重切 ${displayTitle}`}
+      aria-label={`调整切片 ${displayTitle}`}
       data-testid="recut-modal"
       onClick={() => {
         if (!submitting) onClose();
@@ -236,14 +237,14 @@ export function RecutModal({
           <div className="flex min-w-0 items-center gap-2">
             <SlidersHorizontal className="h-4 w-4 shrink-0 text-accent" />
             <h3 className="truncate text-[14.5px] font-semibold text-ink">
-              微调切点重切 · #{String(clip.seq_no).padStart(3, "0")}
+              调整切片 #{String(clip.seq_no).padStart(3, "0")}
             </h3>
           </div>
           <button
             type="button"
             disabled={submitting}
             onClick={onClose}
-            aria-label="关闭重切弹窗"
+            aria-label="关闭弹窗"
             className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-surface-muted hover:text-ink disabled:opacity-40"
           >
             <X className="h-4 w-4" />
@@ -277,7 +278,7 @@ export function RecutModal({
                 htmlFor="recut-start-input"
                 className="text-[12.5px] font-semibold text-ink"
               >
-                起点（start）
+                开始时间
               </label>
               <span className="font-mono text-[11.5px] tabular-nums text-ink-muted">
                 {(startMs / 1000).toFixed(1)} 秒
@@ -317,7 +318,7 @@ export function RecutModal({
                 htmlFor="recut-end-input"
                 className="text-[12.5px] font-semibold text-ink"
               >
-                终点（end）
+                结束时间
               </label>
               <span className="font-mono text-[11.5px] tabular-nums text-ink-muted">
                 {(endMs / 1000).toFixed(1)} 秒
@@ -367,14 +368,14 @@ export function RecutModal({
             </span>
             <span className="font-mono font-semibold tabular-nums" data-testid="recut-duration">
               {durationValid
-                ? `重切后时长 ${formatEditableTimecode(nextDurationMs)}（${(nextDurationMs / 1000).toFixed(1)}s）`
-                : "区间时长需 ≥ 1 秒"}
+                ? `调整后时长 ${formatEditableTimecode(nextDurationMs)}（${(nextDurationMs / 1000).toFixed(1)}s）`
+                : "结束时间要比开始时间晚至少 1 秒"}
             </span>
           </div>
 
           {/* Slice mode selection */}
           <div>
-            <span className="block text-[12.5px] font-medium text-ink">重切模式</span>
+            <span className="block text-[12.5px] font-medium text-ink">剪辑模式</span>
             <div className="mt-1.5 grid grid-cols-2 gap-2.5">
               <button
                 type="button"
@@ -389,7 +390,7 @@ export function RecutModal({
               >
                 <div className="flex items-center gap-1.5 text-[12.5px] font-semibold">
                   <Scissors className="h-3.5 w-3.5" />
-                  <span>极速无损（copy）</span>
+                  <span>快速</span>
                 </div>
                 <p
                   className={cn(
@@ -397,7 +398,7 @@ export function RecutModal({
                     mode === "copy" ? "text-zinc-300" : "text-ink-muted"
                   )}
                 >
-                  流复制秒级出片，零画质损耗，起点自动向关键帧对齐
+                  几秒出片，画质不变。开头可能比所选位置提前 1–3 秒。
                 </p>
               </button>
 
@@ -414,7 +415,7 @@ export function RecutModal({
               >
                 <div className="flex items-center gap-1.5 text-[12.5px] font-semibold">
                   <Sparkles className="h-3.5 w-3.5" />
-                  <span>帧级精准（smart_cut）</span>
+                  <span>精准</span>
                 </div>
                 <p
                   className={cn(
@@ -422,26 +423,26 @@ export function RecutModal({
                     mode === "smart_cut" ? "text-indigo-100" : "text-ink-muted"
                   )}
                 >
-                  Apple Silicon 硬件编码精准对齐切点，消除首尾冗余帧
+                  起止时间精确到帧，导出稍慢一点。
                 </p>
               </button>
             </div>
           </div>
 
-          {/* Create new vs overwrite checkbox */}
+          {/* Replace original checkbox (default off -> saves as new clip) */}
           <label className="flex cursor-pointer items-center justify-between rounded-xl border border-line bg-surface-elevated/60 px-3.5 py-2.5">
             <div>
-              <div className="text-[12.5px] font-medium text-ink">另存为新切片</div>
+              <div className="text-[12.5px] font-medium text-ink">替换原切片</div>
               <div className="text-[11.5px] text-ink-muted">
-                默认不勾选将原地覆盖当前切片；勾选后保留原切片并新增一条微调版本
+                不勾选时会保存为新切片并保留原切片；勾选后将覆盖当前切片
               </div>
             </div>
             <input
               type="checkbox"
-              data-testid="checkbox-recut-create-new"
-              checked={createNew}
-              onChange={(e) => setCreateNew(e.target.checked)}
-              className="h-4 w-4 accent-zinc-900"
+              data-testid="checkbox-recut-replace-original"
+              checked={replaceOriginal}
+              onChange={(e) => setReplaceOriginal(e.target.checked)}
+              className="h-4 w-4 accent-red-600"
             />
           </label>
 
@@ -466,14 +467,19 @@ export function RecutModal({
               type="submit"
               data-testid="btn-submit-recut"
               disabled={submitting || !durationValid}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-zinc-900 px-4 text-[12.5px] font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+              className={cn(
+                "inline-flex h-9 items-center gap-1.5 rounded-lg px-4 text-[12.5px] font-medium text-white shadow-sm transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                replaceOriginal
+                  ? "bg-red-600 hover:bg-red-700"
+                  : "bg-zinc-900 hover:bg-zinc-800"
+              )}
             >
               {submitting ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <Scissors className="h-3.5 w-3.5" />
               )}
-              <span>{createNew ? "另存并导出" : "确认重切"}</span>
+              <span>{replaceOriginal ? "替换原切片" : "保存为新切片"}</span>
             </button>
           </div>
         </form>

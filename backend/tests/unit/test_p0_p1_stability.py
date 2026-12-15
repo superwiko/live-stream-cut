@@ -207,7 +207,7 @@ async def test_p0_1_master_export_and_open_dir_without_asr_model(
         # 2) Subtitle transcription STILL requires ASR model -> 409
         sub_resp = client.post("/api/sessions/ses_p01_real/subtitles")
         assert sub_resp.status_code == 409
-        assert "Qwen3-ASR" in sub_resp.json()["detail"]
+        assert "自动字幕组件尚未下载" in sub_resp.json()["detail"]
 
         # 3) open-dir translates FileNotFoundError -> 404 and RecorderStateError -> 409
         rt: RecordRuntime = app.state.runtime
@@ -516,7 +516,7 @@ async def test_p1_2_runtime_handles_oserror_during_stop_and_tick_auto_stop(
         assert rt.snapshot().record_state == "stopped"
         assert any(
             a.get("kind") == "disk_write_error"
-            and "磁盘写入异常，已自动停止录制" in str(a.get("message", ""))
+            and "写入录像文件失败，已自动停止录制" in str(a.get("message", ""))
             for a in alerts
         )
         session = await sessions_repo.get_session(db.conn, sid)
@@ -973,9 +973,9 @@ async def test_p1_9_crash_recovery_resets_stuck_clips_and_repairs_flv_duration(
     e_after = await clips_repo.get_clip(db.conn, str(exporting_clip["id"]))
     r_after = await clips_repo.get_clip(db.conn, str(ready_clip["id"]))
     assert q_after is not None and q_after["status"] == "failed"
-    assert q_after["error"] == "应用异常退出导致切片中断，请点击重试"
+    assert q_after["error"] == "LiveCut 上次意外退出，这项任务没有完成，请点击重试"
     assert e_after is not None and e_after["status"] == "failed"
-    assert e_after["error"] == "应用异常退出导致切片中断，请点击重试"
+    assert e_after["error"] == "LiveCut 上次意外退出，这项任务没有完成，请点击重试"
     assert r_after is not None and r_after["status"] == "ready"
 
     # Active part & session duration_ms + keyframes repaired from on-disk FLV

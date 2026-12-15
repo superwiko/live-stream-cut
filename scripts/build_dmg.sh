@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${ROOT_DIR}/backend/.venv/bin/python"
 PYINSTALLER="${ROOT_DIR}/backend/.venv/bin/pyinstaller"
-VERSION="${LIVE_CUT_VERSION:-0.1.4}"
+VERSION="${LIVE_CUT_VERSION:-0.1.5}"
 RUNTIME_ABI="${LIVE_CUT_RUNTIME_ABI:-1}"
 APP_NAME="LiveCut"
 APP_BUNDLE="${ROOT_DIR}/dist/${APP_NAME}.app"
@@ -107,29 +107,29 @@ cp "${ROOT_DIR}/LICENSE" "${STAGING_DIR}/LICENSE"
 cp "${ROOT_DIR}/THIRD_PARTY_NOTICES.md" "${STAGING_DIR}/THIRD_PARTY_NOTICES.md"
 
 cat > "${STAGING_DIR}/首次打开说明.txt" <<'EOF'
-LiveCut (Apple Silicon macOS) 首次打开说明
+LiveCut（Apple Silicon Mac）首次打开说明
 ========================================
 
 安装步骤：
-1. 将 LiveCut.app 拖拽到右侧 Applications（应用程序）文件夹中。
-2. 弹出镜像后，从「应用程序」中双击启动 LiveCut。
+1. 将 LiveCut.app 拖入右侧「应用程序（Applications）」文件夹。
+2. 打开「应用程序」文件夹，双击 LiveCut。
 
-首次打开提示“无法验证开发者”或“Apple 无法验证”的处理方式（未公证版本）：
+首次打开提示“无法验证开发者”或“Apple 无法验证”怎么办？
 
-方式一（推荐，适用于 macOS 15 Sequoia 及以上）：
-1. 先将 LiveCut.app 拖入「应用程序（Applications）」文件夹并双击运行一次；
-2. 看到系统拦截弹窗后点击「完成 / 好」关闭弹窗；
-3. 打开「系统设置 → 隐私与安全性」，拉到底部找到 LiveCut 拦截记录，点击「仍要打开」并输入本机密码确认，此后即可正常双击运行。
+方式一（推荐，适用于 macOS 15 及以上）：
+1. 看到系统拦截弹窗后，点击「完成 / 好」关闭弹窗；
+2. 打开「系统设置 → 隐私与安全性」，拉到底部找到 LiveCut 提示；
+3. 点击「仍要打开」并输入本机密码确认，此后即可正常双击打开。
 
-方式二（终端快捷命令，移除隔离属性）：
-- 打开 macOS「终端」，执行以下命令：
+方式二（终端一行放行）：
+打开「终端」，粘贴执行以下命令即可：
   xattr -cr /Applications/LiveCut.app
-- 执行完成后即可正常双击打开 LiveCut.app。
 
-运行说明：
-- 启动后会自动在本地 127.0.0.1:8790 提供服务并打开独立工作台窗口；
-- 可通过顶部菜单栏「LiveCut」图标快速重新打开工作台、录像目录、日志目录或优雅退出；
-- 开源许可及内置 FFmpeg（GPLv3）合规声明请见同目录 LICENSE 与 THIRD_PARTY_NOTICES.md。
+日常使用说明：
+- LiveCut 运行时会在屏幕顶部菜单栏显示「LiveCut」，关闭窗口后它仍在后台运行，录制不会中断；点菜单栏「LiveCut」或 Dock 图标可重新打开窗口。
+- 首次启动会自动检测本机 Chrome / Edge 浏览器；若未安装，可在欢迎页一键安装内置组件，开箱即用。
+- 如需彻底退出，请点击顶部菜单栏「LiveCut → 退出 LiveCut」。
+- 开源许可及内置 FFmpeg（GPLv3）声明见同目录 LICENSE 与 THIRD_PARTY_NOTICES.md。
 EOF
 
 echo "==> [7/8] Creating ${DMG_PATH}"

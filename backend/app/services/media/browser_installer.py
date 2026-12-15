@@ -31,6 +31,15 @@ class BrowserInstallCancelledError(RuntimeError):
     """Raised internally when an in-flight Chromium installation is cancelled."""
 
 
+def detect_available_browser(
+    data_root: Path | None = None,
+    *,
+    system_name: str | None = None,
+) -> DetectedBrowser | None:
+    """Detect an available Chromium-family browser (Chrome > Edge > bundled Chromium)."""
+    return detect_browser(data_root, system_name=system_name)
+
+
 def resolve_playwright_driver_cmd() -> list[str]:
     """Build ``[driver_exec, (driver_cli,) 'install', 'chromium']`` via Playwright's driver API.
 
@@ -46,7 +55,8 @@ def resolve_playwright_driver_cmd() -> list[str]:
         parts = [single] if single else []
 
     if not parts:
-        raise RuntimeError("无法定位 Playwright 驱动可执行文件")
+        log.warning("Unable to locate Playwright driver executable")
+        raise RuntimeError("直播间读取组件安装失败，请重新安装 LiveCut")
     return [*parts, "install", "chromium"]
 
 
@@ -86,7 +96,7 @@ async def _run_playwright_install_once(
     on_progress: ProgressCallback,
     cancel_event: asyncio.Event,
 ) -> None:
-    on_progress(0.0, f"正在通过{source_label}启动内置 Chromium 安装…")
+    on_progress(0.0, "正在准备下载直播间读取组件…")
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdin=asyncio.subprocess.DEVNULL,
@@ -110,7 +120,7 @@ async def _run_playwright_install_once(
                 if not chunk:
                     break
                 if cancel_event.is_set():
-                    raise BrowserInstallCancelledError("已取消内置 Chromium 安装")
+                    raise BrowserInstallCancelledError("已取消组件安装")
 
                 text = chunk.decode("utf-8", errors="replace")
                 buffer += text
@@ -128,10 +138,10 @@ async def _run_playwright_install_once(
                         capped = min(99.0, pct)
                         on_progress(
                             capped,
-                            f"正在通过{source_label}下载内置 Chromium（{capped:.0f}%）…",
+                            f"正在下载直播间读取组件（{capped:.0f}%）…",
                         )
                     elif "downloading" in cleaned.lower():
-                        on_progress(0.0, f"正在通过{source_label}下载内置 Chromium…")
+                        on_progress(0.0, "正在下载直播间读取组件…")
 
         if buffer.strip():
             cleaned = buffer.strip()
@@ -139,14 +149,20 @@ async def _run_playwright_install_once(
             pct = extract_progress_percent(cleaned)
             if pct is not None:
                 capped = min(99.0, pct)
-                on_progress(capped, f"正在通过{source_label}下载内置 Chromium（{capped:.0f}%）…")
+                on_progress(capped, f"正在下载直播间读取组件（{capped:.0f}%）…")
 
         rc = await proc.wait()
         if cancel_event.is_set():
-            raise BrowserInstallCancelledError("已取消内置 Chromium 安装")
+            raise BrowserInstallCancelledError("已取消组件安装")
         if rc != 0:
             detail = tail_lines[-1] if tail_lines else f"exit code {rc}"
-            raise RuntimeError(f"Playwright Chromium 安装失败 (rc={rc}): {detail}")
+            log.warning(
+                "Playwright Chromium install failed via %s (rc=%s): %s",
+                source_label,
+                rc,
+                detail,
+            )
+            raise RuntimeError("直播间读取组件安装失败，请检查网络后重试")
     except BaseException:
         await _reap_process(proc)
         raise
@@ -167,7 +183,7 @@ async def _default_install_chromium(
     Preserves system proxy environment variables so corporate/local proxies also work.
     """
     if cancel_event.is_set():
-        raise BrowserInstallCancelledError("已取消内置 Chromium 安装")
+        raise BrowserInstallCancelledError("已取消组件安装")
 
     target_browsers_dir.mkdir(parents=True, exist_ok=True)
     cmd = resolve_playwright_driver_cmd()
@@ -215,8 +231,9 @@ async def _default_install_chromium(
             last_err = exc
             log.warning("Chromium install failed via %s: %s", label, exc)
             if idx + 1 < len(attempts):
-                on_progress(0.0, f"{label}下载失败，正在回退官方源重试…")
-    raise RuntimeError(str(last_err or "内置 Chromium 安装失败"))
+                on_progress(0.0, "正在切换备用线路重试下载…")
+    log.warning("All Chromium install attempts failed: %s", last_err)
+    raise RuntimeError("直播间读取组件安装失败，请检查网络后重试")
 
 
 class BrowserInstaller:
@@ -265,7 +282,7 @@ class BrowserInstaller:
                 browser_path=None,
                 install_state="installing",
                 percent=self._percent,
-                message=self._message or "正在安装内置 Chromium…",
+                message=self._message or "正在安装直播间读取组件…",
                 error=None,
                 estimated_size_mb=ESTIMATED_CHROMIUM_SIZE_MB,
             )
@@ -304,7 +321,7 @@ class BrowserInstaller:
             browser_path=None,
             install_state="idle",
             percent=0.0,
-            message="未检测到可用浏览器（Chrome / Edge / 内置 Chromium），可一键安装内置 Chromium",
+            message="尚未检测到可用浏览器，可一键安装直播间读取组件",
             error=None,
             estimated_size_mb=ESTIMATED_CHROMIUM_SIZE_MB,
         )
@@ -342,7 +359,7 @@ class BrowserInstaller:
             self._state_data_root = resolved
             self._install_state = "installing"
             self._percent = 0.0
-            self._message = "正在准备安装内置 Chromium…"
+            self._message = "正在准备安装直播间读取组件…"
             self._error = None
             self._idle_event.clear()
 
@@ -372,11 +389,15 @@ class BrowserInstaller:
             await self._install_fn(target_browsers_dir, _on_progress, cancel_event)
 
             if cancel_event.is_set() or self._cancel_event is not cancel_event:
-                raise BrowserInstallCancelledError("已取消内置 Chromium 安装")
+                raise BrowserInstallCancelledError("已取消组件安装")
 
             detected = self._detect_browser_fn(data_root)
             if detected is None:
-                raise RuntimeError("安装命令已结束，但未检测到可用的内置 Chromium 可执行文件")
+                log.warning(
+                    "Chromium install finished but binary was not detected in %s",
+                    data_root,
+                )
+                raise RuntimeError("直播间读取组件安装未完成，请重试")
 
             self._percent = 100.0
             self._install_state = "ready"
@@ -394,7 +415,7 @@ class BrowserInstaller:
             if is_current:
                 already_cancelled = self._install_state == "cancelled"
                 self._install_state = "cancelled"
-                self._message = "已取消内置 Chromium 安装"
+                self._message = "已取消组件安装"
                 self._error = None
                 if not already_cancelled:
                     self._emit_status(data_root)
@@ -409,15 +430,15 @@ class BrowserInstaller:
                 if cancel_event.is_set():
                     already_cancelled = self._install_state == "cancelled"
                     self._install_state = "cancelled"
-                    self._message = "已取消内置 Chromium 安装"
+                    self._message = "已取消组件安装"
                     self._error = None
                     if not already_cancelled:
                         self._emit_status(data_root)
                 else:
                     log.warning("Bundled Chromium installation failed: %s", exc)
                     self._install_state = "failed"
-                    self._error = str(exc)
-                    self._message = f"内置 Chromium 安装失败：{exc}"
+                    self._error = "直播间读取组件安装失败，请检查网络后重试"
+                    self._message = self._error
                     self._emit_status(data_root)
         finally:
             if self._task is current_task:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -15,6 +16,8 @@ from app.config import strip_proxy_env
 from app.core.paths import detect_ffmpeg, detect_ffprobe
 from app.services.adapters.base import Orientation, ProtocolKind, StreamMeta
 from app.services.media.ingest_pipe import format_ffmpeg_headers
+
+log = logging.getLogger("media_probe")
 
 MIN_FFMPEG_VERSION: tuple[int, int] = (6, 1)
 _FFMPEG_VERSION_RE = re.compile(
@@ -231,7 +234,8 @@ async def _run_ffprobe_json(
 ) -> dict[str, Any]:
     ffprobe_bin = ffprobe_path or detect_ffprobe()
     if ffprobe_bin is None:
-        raise ProbeError("未检测到 ffprobe 可执行文件，请安装 FFmpeg 后重试")
+        log.warning("ffprobe binary not found (dev: brew install ffmpeg)")
+        raise ProbeError("视频处理组件缺失或版本过低，请重新安装 LiveCut")
 
     cmd: list[str] = [
         str(ffprobe_bin),
@@ -366,13 +370,14 @@ async def check_ffmpeg_version(
     """Detect FFmpeg and verify its version is >= 6.1 (required for Enhanced FLV hvc1)."""
     ffmpeg_bin = ffmpeg_path or detect_ffmpeg()
     if ffmpeg_bin is None:
+        log.warning("ffmpeg binary not found (dev: brew install ffmpeg)")
         return FFmpegVersionInfo(
             ok=False,
             path=None,
             version_raw=None,
             parsed_version=None,
             meets_minimum=False,
-            message="未检测到 FFmpeg，请安装 FFmpeg ≥ 6.1",
+            message="视频处理组件缺失或版本过低，请重新安装 LiveCut",
         )
     proc = await asyncio.create_subprocess_exec(
         str(ffmpeg_bin),
@@ -392,7 +397,7 @@ async def check_ffmpeg_version(
             version_raw=None,
             parsed_version=None,
             meets_minimum=False,
-            message="FFmpeg 版本检测超时",
+            message="视频处理组件检测超时，请稍后重试",
         )
     except BaseException:
         await _reap_process(proc)
@@ -401,22 +406,26 @@ async def check_ffmpeg_version(
     out = stdout_b.decode("utf-8", errors="replace")
     ver_str, parsed, meets = parse_ffmpeg_version(out)
     if proc.returncode != 0 or ver_str is None:
+        log.warning("Unable to parse ffmpeg -version output (rc=%s)", proc.returncode)
         return FFmpegVersionInfo(
             ok=False,
             path=ffmpeg_bin,
             version_raw=ver_str,
             parsed_version=parsed,
             meets_minimum=False,
-            message="无法解析 FFmpeg 版本输出",
+            message="视频处理组件缺失或版本过低，请重新安装 LiveCut",
         )
     if not meets:
+        log.warning(
+            "FFmpeg version %s is below minimum 6.1 (dev: brew install ffmpeg)", ver_str
+        )
         return FFmpegVersionInfo(
             ok=False,
             path=ffmpeg_bin,
             version_raw=ver_str,
             parsed_version=parsed,
             meets_minimum=False,
-            message=f"FFmpeg 版本 {ver_str} 低于最低要求 6.1，请升级以支持 Enhanced FLV (HEVC)",
+            message="视频处理组件缺失或版本过低，请重新安装 LiveCut",
         )
     return FFmpegVersionInfo(
         ok=True,
@@ -424,5 +433,5 @@ async def check_ffmpeg_version(
         version_raw=ver_str,
         parsed_version=parsed,
         meets_minimum=True,
-        message=f"FFmpeg {ver_str} 就绪",
+        message=f"视频处理组件已就绪（{ver_str}）",
     )

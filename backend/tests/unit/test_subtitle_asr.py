@@ -36,6 +36,7 @@ from app.services.media.subtitle_asr import (
     FRAME_MS,
     FRAME_SAMPLES,
     SAMPLE_RATE,
+    SILERO_VAD_FILENAME,
     SileroVadRunner,
     SubtitleCue,
     SubtitleJob,
@@ -374,7 +375,12 @@ async def test_subtitle_worker_serial_atomic_and_idle_unload(tmp_path: Path) -> 
         await worker.shutdown()
 
 
-def test_asr_settings_self_check_and_model_dir_detection(tmp_path: Path) -> None:
+def test_asr_settings_self_check_and_model_dir_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.api import routes_settings
+
+    monkeypatch.setattr(routes_settings, "disk_free_gb", lambda _path: 50.0)
     # Local <data_root>/models/Qwen3-ASR-1.7B-6bit takes top priority when present
     local_model = tmp_path / "models" / "Qwen3-ASR-1.7B-6bit"
     local_model.mkdir(parents=True, exist_ok=True)
@@ -707,15 +713,23 @@ async def test_crash_recovery_marks_pending_subtitles_failed(tmp_path: Path) -> 
         s1 = client.get(f"/api/sessions/{ses1['id']}").json()
         s2 = client.get(f"/api/sessions/{ses2['id']}").json()
         assert s1["master_subtitle_status"] == "failed"
-        assert "服务重启导致字幕识别中断" in (s1["master_subtitle_error"] or "")
+        assert "LiveCut 上次意外退出，这项任务没有完成，请点击重试" in (
+            s1["master_subtitle_error"] or ""
+        )
         assert s2["master_subtitle_status"] == "failed"
-        assert "服务重启导致字幕识别中断" in (s2["master_subtitle_error"] or "")
+        assert "LiveCut 上次意外退出，这项任务没有完成，请点击重试" in (
+            s2["master_subtitle_error"] or ""
+        )
 
         clips_by_id = {c["id"]: c for c in s1["clips"]}
         assert clips_by_id[clp1["id"]]["subtitle_status"] == "failed"
-        assert "服务重启导致字幕识别中断" in (clips_by_id[clp1["id"]]["subtitle_error"] or "")
+        assert "LiveCut 上次意外退出，这项任务没有完成，请点击重试" in (
+            clips_by_id[clp1["id"]]["subtitle_error"] or ""
+        )
         assert clips_by_id[clp2["id"]]["subtitle_status"] == "failed"
-        assert "服务重启导致字幕识别中断" in (clips_by_id[clp2["id"]]["subtitle_error"] or "")
+        assert "LiveCut 上次意外退出，这项任务没有完成，请点击重试" in (
+            clips_by_id[clp2["id"]]["subtitle_error"] or ""
+        )
 
 
 def test_pick_directory_empty_and_optional_body(
@@ -819,7 +833,7 @@ async def test_missing_local_model_returns_409_before_enqueueing(tmp_path: Path)
             == 200
         )
 
-        expected_msg = "尚未检测到本地 Qwen3-ASR-1.7B 模型，请前往「设置」一键下载后再识别字幕"
+        expected_msg = "自动字幕组件尚未下载，可在「设置 → 自动字幕」一键下载"
 
         clip_resp = client.post(f"/api/clips/{clip['id']}/subtitles")
         assert clip_resp.status_code == 409
@@ -970,7 +984,7 @@ async def test_model_downloader_unit_progress_idempotent_fallback_and_cancel(
     assert failed_status.download_state == "failed"
     assert failed_status.ready is False
     assert failed_status.error is not None
-    assert HF_MIRROR_ENDPOINT in failed_status.error
+    assert "自动字幕组件下载失败" in failed_status.error
 
     # 3. Cancel in-flight download
     cancel_dir = tmp_path / "models_cancel"
@@ -1137,3 +1151,61 @@ def test_asr_models_rest_and_ws_lifecycle(tmp_path: Path) -> None:
         assert cancel_r.status_code == 200
         assert cancel_r.json()["download_state"] == "cancelled"
         assert cancel_r.json()["ready"] is False
+
+
+def test_uninstall_asr_models_removes_only_known_artifacts_and_resets_auto_transcribe(
+    tmp_path: Path,
+) -> None:
+    models_dir = tmp_path / "custom_shared_models"
+    qwen_dir = models_dir / QWEN_17B_DIRNAME
+    qwen_dir.mkdir(parents=True)
+    (qwen_dir / "config.json").write_text('{"model_type": "qwen3_asr"}', encoding="utf-8")
+    (qwen_dir / "model.safetensors").write_bytes(b"\x01" * 1024)
+    vad_path = models_dir / SILERO_VAD_FILENAME
+    vad_path.write_bytes(b"vad-bytes")
+    vad_part = models_dir / f"{SILERO_VAD_FILENAME}.part"
+    vad_part.write_bytes(b"partial")
+
+    # Unrelated user files inside the same folder must NEVER be touched
+    unrelated_file = models_dir / "keep_me.txt"
+    unrelated_file.write_text("user personal file", encoding="utf-8")
+    unrelated_dir = models_dir / "other_model"
+    unrelated_dir.mkdir()
+    unrelated_nested = unrelated_dir / "notes.txt"
+    unrelated_nested.write_text("do not delete", encoding="utf-8")
+
+    downloader = AsrModelDownloader(mlx_installed_fn=lambda: True)
+    app = create_app(
+        config=AppConfig(mode="sim", data_root=tmp_path),
+        model_downloader=downloader,
+    )
+    with TestClient(app) as client:
+        assert (
+            client.put(
+                "/api/settings",
+                json={"asr_models_dir": str(models_dir), "asr_auto_transcribe": True},
+            ).status_code
+            == 200
+        )
+
+        before = client.get("/api/settings/asr-models/status").json()
+        assert before["qwen_ready"] is True
+        assert before["vad_ready"] is True
+        assert before["ready"] is True
+
+        uninstall_r = client.post("/api/settings/asr-models/uninstall")
+        assert uninstall_r.status_code == 200
+        body = uninstall_r.json()
+        assert body["qwen_ready"] is False
+        assert body["vad_ready"] is False
+        assert body["ready"] is False
+        assert body["download_state"] == "idle"
+
+        assert not qwen_dir.exists()
+        assert not vad_path.exists()
+        assert not vad_part.exists()
+        assert unrelated_file.read_text(encoding="utf-8") == "user personal file"
+        assert unrelated_nested.read_text(encoding="utf-8") == "do not delete"
+
+        after_settings = client.get("/api/settings").json()
+        assert after_settings["asr_auto_transcribe"] is False

@@ -56,7 +56,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   if (!response.ok) {
-    let detail = `请求失败 (${response.status})`;
+    let detail = "操作没有成功，请稍后重试";
     try {
       const data = (await response.json()) as { detail?: unknown };
       if (typeof data.detail === "string" && data.detail.trim()) {
@@ -269,6 +269,16 @@ export const api = {
         method: "POST",
       });
     },
+    openStorageSettings(): Promise<OkResponse> {
+      return request<OkResponse>("/api/settings/open-storage-settings", {
+        method: "POST",
+      });
+    },
+    openAsrModelsDir(): Promise<OkResponse> {
+      return request<OkResponse>("/api/settings/open-asr-models-dir", {
+        method: "POST",
+      });
+    },
     selfCheck(): Promise<SelfCheckResponse> {
       return request<SelfCheckResponse>("/api/settings/self-check");
     },
@@ -283,6 +293,11 @@ export const api = {
     },
     cancelAsrModelsDownload(): Promise<AsrModelStatus> {
       return request<AsrModelStatus>("/api/settings/asr-models/cancel", {
+        method: "POST",
+      });
+    },
+    uninstallAsrModels(): Promise<AsrModelStatus> {
+      return request<AsrModelStatus>("/api/settings/asr-models/uninstall", {
         method: "POST",
       });
     },

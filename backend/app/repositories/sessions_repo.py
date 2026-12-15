@@ -610,7 +610,7 @@ async def recover_crashed_sessions(
             """
             UPDATE clips
             SET status = 'failed',
-                error = '应用异常退出导致切片中断，请点击重试',
+                error = 'LiveCut 上次意外退出，这项任务没有完成，请点击重试',
                 updated_at = ?
             WHERE status IN ('queued', 'exporting')
             """,
@@ -620,7 +620,7 @@ async def recover_crashed_sessions(
             """
             UPDATE record_sessions
             SET master_export_status = 'failed',
-                master_export_error = '进程重启，母带导出已中断，请重试',
+                master_export_error = 'LiveCut 上次意外退出，这项任务没有完成，请点击重试',
                 updated_at = ?
             WHERE master_export_status = 'exporting'
             """,
@@ -630,7 +630,7 @@ async def recover_crashed_sessions(
             """
             UPDATE record_sessions
             SET master_subtitle_status = 'failed',
-                master_subtitle_error = '服务重启导致字幕识别中断，请重试',
+                master_subtitle_error = 'LiveCut 上次意外退出，这项任务没有完成，请点击重试',
                 updated_at = ?
             WHERE master_subtitle_status IN ('queued', 'running')
             """,
@@ -640,7 +640,7 @@ async def recover_crashed_sessions(
             """
             UPDATE clips
             SET subtitle_status = 'failed',
-                subtitle_error = '服务重启导致字幕识别中断，请重试',
+                subtitle_error = 'LiveCut 上次意外退出，这项任务没有完成，请点击重试',
                 updated_at = ?
             WHERE subtitle_status IN ('queued', 'running')
             """,

@@ -152,13 +152,13 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
           await (props.onReveal as (clip: Clip) => Promise<void> | void)(activeClip);
         } else {
           await api.clips.reveal(activeClip.id);
-          toast.success("已在 Finder 中定位该切片文件");
+          toast.success("已在 Finder 中显示切片");
         }
       } else if (props.onReveal) {
         await (props.onReveal as () => Promise<void> | void)();
       }
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.detail : "Finder 定位失败");
+      toast.error(err instanceof ApiError ? err.detail : "在 Finder 中显示失败");
     } finally {
       setRevealing(false);
     }
@@ -197,7 +197,7 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
             ) : (
               <span className="inline-flex shrink-0 items-center gap-1 rounded bg-sky-500/20 px-1.5 py-0.5 text-[11px] font-semibold text-sky-200">
                 <Film className="h-3 w-3" />
-                <span>{props.badge ?? "整场母带 MP4"}</span>
+                <span>{props.badge ?? "整场录像"}</span>
               </span>
             )}
             <h3 className="truncate text-[14px] font-semibold text-white" title={displayTitle}>
@@ -207,11 +207,11 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
               activeClip.mode === "smart_cut" ? (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-indigo-400/30 bg-indigo-500/20 px-1.5 py-0.5 text-[10.5px] font-medium text-indigo-200">
                   <Sparkles className="h-2.5 w-2.5" />
-                  <span>帧级精准</span>
+                  <span>精准</span>
                 </span>
               ) : (
                 <span className="shrink-0 rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-300">
-                  极速无损
+                  快速
                 </span>
               )
             ) : null}
@@ -241,7 +241,7 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
                 type="button"
                 data-testid="btn-toggle-subtitle-panel"
                 onClick={() => setSubtitlesOpen((v) => !v)}
-                title={subtitlesOpen ? "收起离线字幕面板" : "展开离线字幕面板"}
+                title={subtitlesOpen ? "收起字幕面板" : "展开字幕面板"}
                 className={cn(
                   "inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors",
                   subtitlesOpen
@@ -378,7 +378,7 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
                 ) : (
                   <FolderSearch className="h-3.5 w-3.5" />
                 )}
-                <span>在 Finder 中定位</span>
+                <span>在 Finder 中显示</span>
               </button>
             </div>
           ) : null}

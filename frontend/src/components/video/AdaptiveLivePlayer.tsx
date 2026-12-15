@@ -3,14 +3,13 @@ import mpegts from "mpegts.js";
 import {
   AlertTriangle,
   Loader2,
-  Radio,
   RefreshCw,
   Tv,
   Volume2,
   VolumeX,
 } from "lucide-react";
 
-import { cn, formatBitrate, formatFps } from "@/lib/format";
+import { cn } from "@/lib/format";
 import { wsStreamUrl } from "@/lib/ws";
 import { useRecorderStore } from "@/store/useRecorderStore";
 
@@ -28,7 +27,6 @@ export function AdaptiveLivePlayer() {
   const isPreviewing = useRecorderStore((s) => s.connection_state === "previewing");
   const stream = useRecorderStore((s) => s.stream);
   const streamUrlKey = useRecorderStore((s) => s.stream?.stream_url ?? null);
-  const bitrateBps = useRecorderStore((s) => s.bitrate_bps);
   const lastError = useRecorderStore((s) => s.last_error);
 
   const [muted, setMuted] = useState(true);
@@ -167,31 +165,17 @@ export function AdaptiveLivePlayer() {
   // Portrait fits full height centered; landscape fills width, clamping by height only if stage is wider than video.
   const fitByHeight = hasStageSize ? stageRatio >= videoRatio : isPortrait;
 
-  // Quality badge text segments:
-  // 竖屏/横屏 · {display_width}×{display_height} · {fps}fps · {VIDEO_CODEC} · {quality_label} · 实时码率
-  const liveBitrate = bitrateBps > 0 ? bitrateBps : stream?.bitrate_bps ?? 0;
-  const qualitySegments = stream
-    ? [
-        isPortrait ? "竖屏" : "横屏",
-        `${stream.display_width}×${stream.display_height}`,
-        formatFps(stream.fps),
-        (stream.video_codec || "UNKNOWN").toUpperCase(),
-        stream.quality_label ? stream.quality_label.toUpperCase() : null,
-        formatBitrate(liveBitrate),
-      ].filter((part): part is string => Boolean(part))
-    : [];
-
   const statusMeta = (() => {
     if (connectionState === "previewing") {
       return playing
         ? { label: "实时预览中", dotClass: "bg-emerald-400 animate-pulse" }
-        : { label: "缓冲起播中", dotClass: "bg-sky-400 animate-pulse" };
+        : { label: "画面加载中", dotClass: "bg-sky-400 animate-pulse" };
     }
     if (connectionState === "reconnecting") {
       return { label: "断流重连中", dotClass: "bg-amber-400 animate-pulse" };
     }
     if (connectionState === "connecting") {
-      return { label: "侦察最高画质中", dotClass: "bg-sky-400 animate-pulse" };
+      return { label: "正在获取最高画质", dotClass: "bg-sky-400 animate-pulse" };
     }
     if (connectionState === "ended") {
       return { label: "直播已结束", dotClass: "bg-zinc-400" };
@@ -211,19 +195,6 @@ export function AdaptiveLivePlayer() {
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(255,255,255,0.035)_0%,rgba(0,0,0,0)_70%)]"
       />
-
-      {/* Top-left quality badge */}
-      {stream ? (
-        <div
-          data-testid="quality-badge"
-          className="pointer-events-none absolute left-3 top-3 z-20 flex max-w-[calc(100%-210px)] items-center gap-1.5 rounded-lg border border-white/10 bg-black/70 px-2.5 py-1 text-[11.5px] font-medium text-zinc-100 backdrop-blur-md"
-        >
-          <Radio className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-          <span className="truncate font-mono tabular-nums tracking-tight">
-            {qualitySegments.join(" · ")}
-          </span>
-        </div>
-      ) : null}
 
       {/* Top-right stream status light & mute/unmute button */}
       <div className="absolute right-3 top-3 z-20 flex items-center gap-1.5">
@@ -290,15 +261,13 @@ export function AdaptiveLivePlayer() {
                 <>
                   <RefreshCw className="h-6 w-6 animate-spin text-amber-400" />
                   <span className="text-[13px] font-medium text-amber-200">
-                    流信号暂时中断，正在自动重连…
+                    信号暂时中断，正在自动重连…
                   </span>
                 </>
               ) : (
                 <>
                   <Loader2 className="h-6 w-6 animate-spin text-sky-400" />
-                  <span className="text-[12.5px] text-zinc-300">
-                    正在接入原生画幅 FLV 预览流…
-                  </span>
+                  <span className="text-[12.5px] text-zinc-300">画面加载中…</span>
                 </>
               )}
             </div>
@@ -312,12 +281,7 @@ export function AdaptiveLivePlayer() {
               <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-sky-400/25 bg-sky-500/10 text-sky-400">
                 <Loader2 className="h-6 w-6 animate-spin" />
               </div>
-              <p className="text-[14px] font-medium text-zinc-100">
-                正在侦察直播间最高原画流…
-              </p>
-              <p className="mt-1 text-[12px] text-zinc-400">
-                自动解析全档位流地址并通过 ffprobe 锁定最高有效分辨率与原生画幅
-              </p>
+              <p className="text-[14px] font-medium text-zinc-100">正在获取最高画质…</p>
             </>
           ) : connectionState === "ended" ? (
             <>
@@ -334,11 +298,9 @@ export function AdaptiveLivePlayer() {
               <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/10 bg-zinc-900/90 text-zinc-400">
                 <Tv className="h-6 w-6" />
               </div>
-              <p className="text-[14px] font-medium text-zinc-100">
-                原生画幅无损监播舞台
-              </p>
+              <p className="text-[14px] font-medium text-zinc-100">粘贴直播间链接开始</p>
               <p className="mt-1.5 text-[12px] leading-relaxed text-zinc-400">
-                在上方输入抖音直播间链接 / 房间号，或从常用直播间快选连接；连接后将按直播源真实宽高与旋转元数据自适应呈现竖屏或横屏画面。
+                支持抖音直播间链接、分享口令或房间号，竖屏、横屏会自动适配。
               </p>
               {lastError ? (
                 <div className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-200">

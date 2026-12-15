@@ -791,7 +791,7 @@ class DouyinAdapter:
         detected = detect_browser(self._data_root)
         if detected is None:
             raise StreamDiscoveryError(
-                "未检测到可用浏览器（Google Chrome / Edge / 内置 Chromium），请先完成环境初始化"
+                "未检测到可用浏览器，请先在引导页一键安装直播间读取组件"
             )
 
         from playwright.async_api import async_playwright
@@ -957,7 +957,8 @@ class DouyinAdapter:
             try:
                 await page.goto(room_url, wait_until="domcontentloaded", timeout=25000)
             except Exception as exc:  # noqa: BLE001
-                raise StreamDiscoveryError(f"打开抖音直播间页面失败：{exc}") from exc
+                log.warning("Douyin page navigation failed after retry (%s): %s", room_url, exc)
+                raise StreamDiscoveryError("打开抖音直播间页面失败，请检查网络后重试") from exc
 
         # Wait for /webcast/room/web/enter/ first (gives full multi-tier stream_data)
         deadline = asyncio.get_running_loop().time() + self._capture_timeout_sec
@@ -996,11 +997,13 @@ class DouyinAdapter:
         if not self._candidates:
             if self._enter_live_status == 4 or await self.check_live_ended():
                 raise LiveEndedError("该抖音直播间未开播或已下播")
-            raise StreamDiscoveryError("未能从抖音直播间解析到可用拉流地址，请确认房间号或稍后重试")
+            raise StreamDiscoveryError(
+                "没能打开这个直播间，请确认链接或房间号正确且主播正在直播"
+            )
 
         ranked = rank_candidates(self._candidates)
         if not ranked:
-            raise StreamDiscoveryError("未找到包含视频轨的有效直播流")
+            raise StreamDiscoveryError("暂时没有检测到这个直播间的视频画面，请确认主播正在直播")
 
         # Stop page <video> decoding BEFORE ffprobe/ingest to avoid concurrent CDN pull 403s
         await self._suppress_video(page)
@@ -1009,7 +1012,10 @@ class DouyinAdapter:
         if locked_meta is None:
             if self._enter_live_status == 4 or await self.check_live_ended():
                 raise LiveEndedError("该抖音直播间已下播")
-            raise StreamDiscoveryError("候选直播流 ffprobe 探测均失败，可能已过期或触发风控")
+            raise StreamDiscoveryError(
+                "暂时拿不到这个直播间的画面，可能是链接已过期或访问暂时受限，"
+                "请重新复制链接或稍后再试"
+            )
 
         canonical_id = parsed_id
         if canonical_id.startswith(("http://", "https://")) and page.url:

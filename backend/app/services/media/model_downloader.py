@@ -8,6 +8,7 @@ import importlib
 import importlib.util
 import logging
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -98,20 +99,50 @@ def _total_models_bytes(models_dir: Path) -> int:
     return total
 
 
+def _remove_known_model_artifacts(models_dir: Path) -> bool:
+    """Remove only LiveCut's known ASR model artifacts inside ``models_dir``.
+
+    Never deletes ``models_dir`` itself or unrelated user files in that folder.
+    """
+    target_dir = models_dir.expanduser().resolve()
+    if not target_dir.is_dir():
+        return False
+
+    removed_any = False
+    qwen_dir = target_dir / QWEN_17B_DIRNAME
+    if qwen_dir.parent == target_dir:
+        if qwen_dir.is_symlink() or qwen_dir.is_file():
+            qwen_dir.unlink()
+            removed_any = True
+        elif qwen_dir.is_dir():
+            shutil.rmtree(qwen_dir)
+            removed_any = True
+
+    for filename in (SILERO_VAD_FILENAME, f"{SILERO_VAD_FILENAME}.part"):
+        artifact = target_dir / filename
+        if artifact.parent == target_dir and (artifact.is_symlink() or artifact.is_file()):
+            artifact.unlink()
+            removed_any = True
+
+    return removed_any
+
+
 def _ensure_writable_models_dir(models_dir: Path) -> Path:
     """Validate that ``models_dir`` can be created and written to without touching external dirs."""
     try:
         resolved = models_dir.expanduser().resolve()
     except (OSError, RuntimeError) as exc:
-        raise ValueError(f"模型目录路径无效：{exc}") from exc
+        log.warning("Invalid models_dir path %s: %s", models_dir, exc)
+        raise ValueError("模型保存路径无效，请重新选择文件夹") from exc
 
     if resolved.exists() and not resolved.is_dir():
-        raise ValueError(f"模型目录路径不是文件夹：{resolved}")
+        raise ValueError("所选路径不是文件夹，请重新选择")
 
     try:
         resolved.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        raise ValueError(f"无法创建模型目录 {resolved}：{exc}") from exc
+        log.warning("Failed creating models_dir %s: %s", resolved, exc)
+        raise ValueError("无法创建模型文件夹，请检查保存路径权限") from exc
 
     probe_path: Path | None = None
     try:
@@ -119,7 +150,8 @@ def _ensure_writable_models_dir(models_dir: Path) -> Path:
         probe_path = Path(probe_name)
         os.close(fd)
     except OSError as exc:
-        raise ValueError(f"模型目录无写入权限 {resolved}：{exc}") from exc
+        log.warning("Models dir %s is not writable: %s", resolved, exc)
+        raise ValueError("所选文件夹没有写入权限，请重新选择") from exc
     finally:
         if probe_path is not None:
             with contextlib.suppress(OSError):
@@ -163,7 +195,7 @@ async def _default_download_vad(
                     downloaded += len(chunk)
                     on_progress(downloaded, total)
         if downloaded <= 0:
-            raise RuntimeError("下载的 Silero VAD 文件为空")
+            raise RuntimeError("语音断句组件下载不完整")
         if cancel_event.is_set():
             raise ModelDownloadCancelledError("模型下载已取消")
         os.replace(tmp_path, target_path)
@@ -190,9 +222,8 @@ def _default_download_qwen(
     try:
         hf_hub = importlib.import_module("huggingface_hub")
     except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(
-            f"未安装 huggingface_hub 依赖（请运行 make install-asr）：{exc}"
-        ) from exc
+        log.warning("Failed to import huggingface_hub (dev: make install-asr): %s", exc)
+        raise RuntimeError("本机字幕组件暂不可用，请更新到最新版本后重试") from exc
 
     local_dir.mkdir(parents=True, exist_ok=True)
     hf_hub.snapshot_download(
@@ -281,9 +312,9 @@ class AsrModelDownloader:
                 else _total_models_bytes(resolved)
             )
             msg = (
-                "本地 Qwen3-ASR-1.7B 与 Silero VAD 已就绪"
+                "自动字幕组件已就绪"
                 if mlx_installed
-                else "模型权重已就绪（请运行 make install-asr 安装 mlx-audio）"
+                else "本机字幕组件暂不可用，请更新到最新版本后重试"
             )
             return AsrModelStatusModel(
                 models_dir=str(resolved),
@@ -321,9 +352,9 @@ class AsrModelDownloader:
             )
 
         if qwen_ready and not vad_ready:
-            msg = "Qwen3-ASR-1.7B 已就绪（缺少 Silero VAD，可一键补齐）"
+            msg = "自动字幕组件基本就绪，可一键补齐语音断句组件"
         else:
-            msg = "尚未检测到本地 Qwen3-ASR-1.7B 模型，可一键下载"
+            msg = "自动字幕组件尚未下载，可在「设置 → 自动字幕」一键下载"
 
         return AsrModelStatusModel(
             models_dir=str(resolved),
@@ -376,7 +407,7 @@ class AsrModelDownloader:
                 self._total_bytes = disk_bytes
                 self._percent = 100.0
                 self._error = None
-                self._message = "本地 Qwen3-ASR-1.7B 与 Silero VAD 已就绪"
+                self._message = "自动字幕组件已就绪"
                 return self._build_status(resolved)
 
             resolved = await asyncio.to_thread(_ensure_writable_models_dir, resolved)
@@ -390,9 +421,9 @@ class AsrModelDownloader:
             self._download_state = "downloading"
             self._stage = "downloading_vad" if need_vad else "downloading_qwen"
             self._message = (
-                "正在准备下载 Silero VAD 语音检测模型…"
+                "正在准备下载语音断句组件…"
                 if need_vad
-                else "正在准备下载 Qwen3-ASR-1.7B 模型…"
+                else "正在准备下载自动字幕组件…"
             )
             self._downloaded_bytes = 0
             self._total_bytes = (ESTIMATED_VAD_BYTES if need_vad else 0) + (
@@ -434,7 +465,7 @@ class AsrModelDownloader:
             # Stage 1: Silero VAD ONNX
             if need_vad:
                 self._stage = "downloading_vad"
-                self._message = "正在下载 Silero VAD 语音检测模型…"
+                self._message = "正在下载语音断句组件…"
                 self._emit_status(models_dir)
                 last_emit_mono = 0.0
 
@@ -476,17 +507,12 @@ class AsrModelDownloader:
                         last_vad_err = exc
                         log.warning("Silero VAD download failed from %s: %s", url, exc)
                         if idx + 1 < len(vad_urls):
-                            self._message = (
-                                "Silero VAD 国内镜像失败，正在回退官方源重试…"
-                                if use_mirror
-                                else "Silero VAD 官方源失败，正在切换国内镜像重试…"
-                            )
+                            self._message = "正在切换备用线路重试下载…"
                             self._emit_status(models_dir)
 
                 if not _is_vad_ready(models_dir):
-                    raise RuntimeError(
-                        f"Silero VAD 下载失败：{last_vad_err or '未获取到有效模型文件'}"
-                    )
+                    log.warning("Silero VAD download failed from all sources: %s", last_vad_err)
+                    raise RuntimeError("自动字幕组件下载失败，请检查网络后重试")
 
                 vad_done_bytes = vad_path.stat().st_size
                 self._downloaded_bytes = vad_done_bytes
@@ -510,9 +536,8 @@ class AsrModelDownloader:
                     if use_mirror
                     else (HF_OFFICIAL_ENDPOINT, HF_MIRROR_ENDPOINT)
                 )
-                first_label = "镜像源" if use_mirror else "官方源"
                 self._stage = "downloading_qwen"
-                self._message = f"正在下载 Qwen3-ASR-1.7B 模型（{first_label}）…"
+                self._message = "正在下载自动字幕组件…"
                 self._emit_status(models_dir)
 
                 async def _poll_qwen_progress() -> None:
@@ -565,12 +590,7 @@ class AsrModelDownloader:
                                 exc,
                             )
                             if idx + 1 < len(endpoints):
-                                next_label = (
-                                    "官方源" if endpoint == HF_MIRROR_ENDPOINT else "镜像源"
-                                )
-                                self._message = (
-                                    f"下载源失败，正在自动回退至{next_label}重试…"
-                                )
+                                self._message = "正在切换备用线路重试下载…"
                                 self._emit_status(models_dir)
                 finally:
                     poll_task.cancel()
@@ -578,9 +598,8 @@ class AsrModelDownloader:
                         await poll_task
 
                 if not _is_qwen_ready(models_dir):
-                    raise RuntimeError(
-                        f"Qwen3-ASR-1.7B 下载失败：{last_qwen_err or '权重校验未通过'}"
-                    )
+                    log.warning("Qwen3-ASR download failed from all endpoints: %s", last_qwen_err)
+                    raise RuntimeError("自动字幕组件下载失败，请检查网络后重试")
 
             if cancel_event.is_set() or self._cancel_event is not cancel_event:
                 raise ModelDownloadCancelledError("模型下载已取消")
@@ -596,9 +615,9 @@ class AsrModelDownloader:
             self._error = None
             mlx_ok = self._mlx_installed_fn()
             self._message = (
-                "本地 Qwen3-ASR-1.7B 与 Silero VAD 已就绪"
+                "自动字幕组件已就绪"
                 if mlx_ok
-                else "模型权重已下载完成（请运行 make install-asr 安装 mlx-audio）"
+                else "本机字幕组件暂不可用，请更新到最新版本后重试"
             )
             if self._task is current_task:
                 self._task = None
@@ -636,8 +655,8 @@ class AsrModelDownloader:
                 else:
                     log.warning("ASR model download failed: %s", exc)
                     self._download_state = "failed"
-                    self._error = str(exc)
-                    self._message = f"模型下载失败：{exc}"
+                    self._error = "自动字幕组件下载失败，请检查网络后重试"
+                    self._message = self._error
                     self._emit_status(models_dir)
         finally:
             if self._task is current_task:
@@ -673,6 +692,23 @@ class AsrModelDownloader:
             await asyncio.wait_for(task, timeout=1.0)
         self._idle_event.set()
         return self._emit_status(active_dir)
+
+    async def uninstall(self, models_dir: Path) -> AsrModelStatusModel:
+        """Delete only known ASR model weights under ``models_dir`` and reset status."""
+        async with self._lock:
+            if self.is_downloading:
+                raise RuntimeError("正在安装自动字幕组件，请先取消后再卸载")
+            target_dir = models_dir.expanduser().resolve()
+            await asyncio.to_thread(_remove_known_model_artifacts, target_dir)
+            self._download_state = "idle"
+            self._stage = ""
+            self._downloaded_bytes = 0
+            self._total_bytes = 0
+            self._percent = 0.0
+            self._error = None
+            self._message = "已卸载自动字幕组件"
+            self._state_models_dir = target_dir
+            return self._emit_status(target_dir)
 
     async def wait_idle(self, timeout_sec: float | None = None) -> None:
         """Wait until any active download task completes or stops."""

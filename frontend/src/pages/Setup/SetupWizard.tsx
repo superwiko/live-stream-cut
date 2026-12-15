@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -7,7 +6,6 @@ import {
   CheckCircle2,
   Clapperboard,
   Download,
-  Film,
   FolderOpen,
   FolderSearch,
   Globe,
@@ -33,7 +31,6 @@ interface SetupWizardProps {
 export function SetupWizard({ initialStatus, manualOpen = false, onDone }: SetupWizardProps) {
   const queryClient = useQueryClient();
   const setDiskWarnGb = useRecorderStore((s) => s.setDiskWarnGb);
-  const [useMirror, setUseMirror] = useState(true);
 
   const setupQuery = useQuery({
     queryKey: ["setup-status"],
@@ -83,12 +80,14 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
         void queryClient.invalidateQueries({ queryKey: ["self-check"] });
         void queryClient.invalidateQueries({ queryKey: ["setup-status"] });
         toast.success(
-          next.browser_name ? `${next.browser_name} 已就绪` : "内置 Chromium 安装完成"
+          next.browser_name
+            ? `已就绪，将使用 ${next.browser_name} 读取直播间`
+            : "直播间读取组件已就绪"
         );
       }
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "启动内置 Chromium 安装失败");
+      toast.error(err instanceof ApiError ? err.detail : "启动安装失败，请稍后重试");
     },
   });
 
@@ -96,24 +95,24 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
     mutationFn: () => api.setup.cancelBrowserInstall(),
     onSuccess: (next) => {
       syncBrowserStatus(next);
-      toast.info("已取消内置 Chromium 安装");
+      toast.info("已取消安装");
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "取消内置 Chromium 安装失败");
+      toast.error(err instanceof ApiError ? err.detail : "取消安装失败");
     },
   });
 
   const startAsrDownloadMutation = useMutation({
-    mutationFn: () => api.settings.downloadAsrModels({ use_mirror: useMirror }),
+    mutationFn: () => api.settings.downloadAsrModels({ use_mirror: true }),
     onSuccess: (next) => {
       syncAsrStatus(next);
       if (next.download_state === "ready") {
         void queryClient.invalidateQueries({ queryKey: ["self-check"] });
-        toast.success("本地语音识别模型已就绪");
+        toast.success("自动字幕组件已就绪");
       }
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "启动语音模型下载失败");
+      toast.error(err instanceof ApiError ? err.detail : "启动自动字幕下载失败");
     },
   });
 
@@ -121,10 +120,10 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
     mutationFn: () => api.settings.cancelAsrModelsDownload(),
     onSuccess: (next) => {
       syncAsrStatus(next);
-      toast.info("已取消模型下载，已下载分片已保留以便断点续传");
+      toast.info("已取消下载，下次可继续断点续传");
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "取消语音模型下载失败");
+      toast.error(err instanceof ApiError ? err.detail : "取消下载失败");
     },
   });
 
@@ -194,10 +193,10 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
 
   const canEnterWorkspace = status.required_ready;
   const primaryCtaLabel = !canEnterWorkspace
-    ? "请先完成上方必需项"
+    ? "请先完成上面的必需项"
     : isAsrDownloading
-      ? "后台继续下载，先进入工作台"
-      : "进入录制工作台";
+      ? "开始使用（字幕组件将在后台继续下载）"
+      : "开始使用";
 
   const handleEnterWorkspace = () => {
     if (!canEnterWorkspace) return;
@@ -225,7 +224,7 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
             <div>
               <div className="flex items-center gap-2">
                 <h1 className="text-[16px] font-semibold tracking-tight text-ink">
-                  首次启动 · 环境就绪检查
+                  {manualOpen ? "环境检查" : "欢迎使用 LiveCut"}
                 </h1>
                 {status.mode === "sim" ? (
                   <span className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-amber-800">
@@ -234,7 +233,7 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
                 ) : null}
               </div>
               <p className="mt-0.5 text-[12.5px] text-ink-muted">
-                确认必需依赖就绪即可进入原画录制工作台
+                只需确认下面几项，就可以开始录制
               </p>
             </div>
           </div>
@@ -254,73 +253,52 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
 
         {/* Checklist Items */}
         <div className="space-y-3.5 px-6 py-5">
-          {/* 1. Audio/Video Core (FFmpeg / ffprobe) */}
-          <div
-            data-testid="setup-item-av-core"
-            className="rounded-xl border border-line bg-surface-elevated/50 p-4"
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex min-w-0 items-start gap-3">
-                <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-white text-ink-secondary">
-                  <Film className="h-4 w-4" />
-                </div>
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-[13.5px] font-semibold text-ink">
-                      音视频核心（FFmpeg / ffprobe）
-                    </h2>
-                    <span className="rounded-full bg-zinc-900 px-2 py-0.5 text-[10.5px] font-medium text-white">
-                      必需
-                    </span>
-                  </div>
-
-                  {avCoreReady ? (
-                    <p className="mt-1 text-[12px] text-ink-secondary">
-                      FFmpeg{" "}
-                      <span className="font-mono text-ink">
-                        {status.ffmpeg.version || "≥ 6.1"}
-                      </span>{" "}
-                      与 ffprobe 均已就绪
-                    </p>
-                  ) : (
-                    <div className="mt-1.5 space-y-1 text-[12px] text-red-700">
-                      {!status.ffmpeg.ok ? (
-                        <p>{status.ffmpeg.message || "未检测到 FFmpeg（需 ≥ 6.1）"}</p>
-                      ) : null}
-                      {!status.ffprobe.ok ? (
-                        <p>{status.ffprobe.message || "未检测到 ffprobe"}</p>
-                      ) : null}
-                      <p className="text-[11.5px] text-ink-muted">
-                        请安装 FFmpeg ≥ 6.1（如 <code className="font-mono">brew install ffmpeg</code>
-                        ）后点击下方重新检测
-                      </p>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <span
-                className={cn(
-                  "inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium",
-                  avCoreReady ? "bg-emerald-100 text-emerald-800" : "bg-red-100 text-red-700"
-                )}
-              >
-                {avCoreReady ? (
-                  <>
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                    <span>已就绪</span>
-                  </>
-                ) : (
-                  <>
-                    <XCircle className="h-3.5 w-3.5" />
-                    <span>未就绪</span>
-                  </>
-                )}
-              </span>
+          {/* 1. Built-in Video Processing Component */}
+          {avCoreReady ? (
+            <div
+              data-testid="setup-item-av-core"
+              title={
+                status.ffmpeg.version
+                  ? `FFmpeg ${status.ffmpeg.version} / ffprobe 已内置`
+                  : "FFmpeg / ffprobe 已内置"
+              }
+              className="flex items-center gap-2 rounded-lg border border-line/70 bg-surface-elevated/40 px-3.5 py-2 text-[12.5px] text-ink-secondary"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+              <span>视频处理组件已内置</span>
             </div>
-          </div>
+          ) : (
+            <div
+              data-testid="setup-item-av-core"
+              className="rounded-xl border border-red-200 bg-red-50/70 p-4"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex min-w-0 items-start gap-3">
+                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-red-200 bg-white text-red-600">
+                    <AlertTriangle className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-[13.5px] font-semibold text-red-900">视频处理组件</h2>
+                      <span className="rounded-full bg-red-600 px-2 py-0.5 text-[10.5px] font-medium text-white">
+                        必需
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[12px] leading-relaxed text-red-700">
+                      视频处理组件缺失，安装包可能已损坏，请重新下载安装 LiveCut
+                    </p>
+                  </div>
+                </div>
 
-          {/* 2. Live Recon Browser */}
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-red-100 px-2.5 py-1 text-[11.5px] font-medium text-red-700">
+                  <XCircle className="h-3.5 w-3.5" />
+                  <span>未就绪</span>
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* 2. Live Stream Reader Component */}
           <div
             data-testid="setup-item-browser"
             className="rounded-xl border border-line bg-surface-elevated/50 p-4"
@@ -332,21 +310,20 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
                 </div>
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-[13.5px] font-semibold text-ink">
-                      直播侦察浏览器（Chrome / Edge / 内置 Chromium）
-                    </h2>
+                    <h2 className="text-[13.5px] font-semibold text-ink">直播间读取组件</h2>
                     <span className="rounded-full bg-zinc-900 px-2 py-0.5 text-[10.5px] font-medium text-white">
                       必需
                     </span>
                   </div>
 
+                  <p className="mt-1 text-[12px] leading-relaxed text-ink-muted">
+                    LiveCut 借助 Chrome 或 Edge 打开直播间、读取画面地址，不会改动你的浏览器和账号。已安装会自动使用，没有的话可一键安装（约{" "}
+                    {browser.estimated_size_mb || 160} MB）。
+                  </p>
+
                   {browser.ready ? (
-                    <p className="mt-1 text-[12px] text-emerald-800">
-                      已就绪 · {browser.browser_name || "可用浏览器"}
-                    </p>
-                  ) : !isBrowserInstalling ? (
-                    <p className="mt-1 text-[12px] text-ink-muted">
-                      若已安装 Google Chrome 或 Edge 点下方重新检测即可
+                    <p className="mt-1.5 text-[12px] font-medium text-emerald-800">
+                      ✓ 将使用 {browser.browser_name || "可用浏览器"}
                     </p>
                   ) : null}
                 </div>
@@ -358,7 +335,7 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
                   className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-1 text-[11.5px] font-medium text-emerald-800"
                 >
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span>已就绪 · {browser.browser_name || "浏览器"}</span>
+                  <span>已就绪</span>
                 </span>
               ) : isBrowserInstalling ? (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-100 px-2.5 py-1 text-[11.5px] font-medium text-sky-800">
@@ -373,7 +350,7 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
               ) : (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-red-100 px-2.5 py-1 text-[11.5px] font-medium text-red-700">
                   <XCircle className="h-3.5 w-3.5" />
-                  <span>未就绪</span>
+                  <span>待安装</span>
                 </span>
               )}
             </div>
@@ -388,7 +365,7 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate text-[12px] font-medium text-sky-950">
-                        {browser.message || "正在安装内置 Chromium…"}
+                        {browser.message || "正在安装直播间读取组件…"}
                       </span>
                       <div className="flex shrink-0 items-center gap-2">
                         <span
@@ -430,7 +407,7 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
                       >
                         <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
                         <span className="break-words">
-                          {browser.error || browser.message || "内置 Chromium 安装失败，请重试"}
+                          {browser.error || browser.message || "安装失败，请重试"}
                         </span>
                       </div>
                     ) : isBrowserCancelled ? (
@@ -439,7 +416,7 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
                         className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800"
                       >
                         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
-                        <span>{browser.message || "已取消内置 Chromium 安装"}</span>
+                        <span>{browser.message || "已取消安装"}</span>
                       </div>
                     ) : null}
 
@@ -458,7 +435,7 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
                       <span>
                         {isBrowserFailed || isBrowserCancelled
                           ? "重新安装"
-                          : `一键安装内置 Chromium（~${browser.estimated_size_mb || 160} MB）`}
+                          : `一键安装（约 ${browser.estimated_size_mb || 160} MB）`}
                       </span>
                     </button>
                   </div>
@@ -467,7 +444,7 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
             ) : null}
           </div>
 
-          {/* 3. Optional Offline ASR Model */}
+          {/* 3. Optional Auto Subtitles */}
           <div
             data-testid="setup-item-asr"
             className="rounded-xl border border-line bg-surface-elevated/50 p-4"
@@ -479,15 +456,18 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
                 </div>
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-[13.5px] font-semibold text-ink">
-                      离线高精度字幕模型（Qwen3-ASR-1.7B + Silero VAD）
+                    <h2
+                      className="text-[13.5px] font-semibold text-ink"
+                      title={asr.model_name ? `${asr.model_name} + Silero VAD` : undefined}
+                    >
+                      自动字幕
                     </h2>
                     <span className="rounded-full border border-line-strong bg-white px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary">
                       可选
                     </span>
                   </div>
                   <p className="mt-1 text-[12px] leading-relaxed text-ink-muted">
-                    不安装完全不影响原画录制与实时切片；可现在一键下载，也可稍后在设置里下载（后续也支持接入在线语音 API）
+                    在本机识别视频里的说话内容并生成字幕，不上传任何音视频。也可以以后在设置里再安装。
                   </p>
                 </div>
               </div>
@@ -495,7 +475,7 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
               {isAsrWeightsReady ? (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-1 text-[11.5px] font-medium text-emerald-800">
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span>{asr.mlx_installed ? "已就绪" : "权重已就绪"}</span>
+                  <span>已就绪</span>
                 </span>
               ) : isAsrDownloading ? (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-100 px-2.5 py-1 text-[11.5px] font-medium text-sky-800">
@@ -504,16 +484,18 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
                 </span>
               ) : (
                 <span className="inline-flex shrink-0 items-center rounded-full bg-surface-muted px-2.5 py-1 text-[11.5px] font-medium text-ink-secondary">
-                  可选跳过
+                  可稍后安装
                 </span>
               )}
             </div>
 
             <div className="mt-3 pl-11">
               {isAsrWeightsReady ? (
-                <p className="text-[12px] text-emerald-800">
-                  本地模型已就绪（{asr.model_name} + Silero VAD）
-                  {!asr.mlx_installed ? "；请确认已安装 mlx-audio 运行时" : ""}
+                <p
+                  className="text-[12px] font-medium text-emerald-800"
+                  title={asr.model_name ? `${asr.model_name} + Silero VAD` : undefined}
+                >
+                  ✓ 自动字幕组件已就绪
                 </p>
               ) : isAsrDownloading ? (
                 <div
@@ -522,7 +504,7 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="truncate text-[12px] font-medium text-sky-950">
-                      {asr.message || "正在下载本地语音模型…"}
+                      {asr.message || "正在下载自动字幕组件…"}
                     </span>
                     <div className="flex shrink-0 items-center gap-2">
                       <span
@@ -572,43 +554,30 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
                   ) : isAsrCancelled ? (
                     <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800">
                       <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
-                      <span>已取消下载（已下载分片已保留，可继续断点续传）</span>
+                      <span>已取消下载，下次可继续断点续传</span>
                     </div>
                   ) : null}
 
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] text-ink-secondary">
-                      <input
-                        type="checkbox"
-                        data-testid="checkbox-setup-asr-mirror"
-                        checked={useMirror}
-                        onChange={(e) => setUseMirror(e.target.checked)}
-                        className="h-3.5 w-3.5 accent-zinc-900"
-                      />
-                      <span>优先使用国内加速镜像（hf-mirror）</span>
-                    </label>
-
-                    <button
-                      type="button"
-                      data-testid="btn-setup-download-asr"
-                      disabled={startAsrDownloadMutation.isPending}
-                      onClick={() => startAsrDownloadMutation.mutate()}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line-strong bg-white px-3 text-[12px] font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
-                    >
-                      {startAsrDownloadMutation.isPending ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Download className="h-3.5 w-3.5" />
-                      )}
-                      <span>
-                        {isAsrFailed || isAsrCancelled
-                          ? "继续下载（断点续传）"
-                          : isOnlyMissingVad
-                            ? "一键补齐 Silero VAD（~2 MB）"
-                            : `一键下载模型（~${asr.estimated_size_gb.toFixed(1)} GB）`}
-                      </span>
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    data-testid="btn-setup-download-asr"
+                    disabled={startAsrDownloadMutation.isPending}
+                    onClick={() => startAsrDownloadMutation.mutate()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line-strong bg-white px-3 text-[12px] font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
+                  >
+                    {startAsrDownloadMutation.isPending ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5" />
+                    )}
+                    <span>
+                      {isAsrFailed || isAsrCancelled
+                        ? "继续下载"
+                        : isOnlyMissingVad
+                          ? "一键补齐字幕组件（约 2 MB）"
+                          : `一键安装（约 ${asr.estimated_size_gb.toFixed(1)} GB）`}
+                    </span>
+                  </button>
                 </div>
               )}
             </div>
@@ -626,17 +595,18 @@ export function SetupWizard({ initialStatus, manualOpen = false, onDone }: Setup
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-[13.5px] font-semibold text-ink">录像保存目录</h2>
+                    <h2 className="text-[13.5px] font-semibold text-ink">录像保存位置</h2>
                     <span className="inline-flex items-center gap-1 rounded-full bg-surface-muted px-2 py-0.5 font-mono text-[11px] tabular-nums text-ink-secondary">
                       <HardDrive className="h-3 w-3" />
                       <span>剩余 {status.disk_free_gb.toFixed(1)} GB</span>
                     </span>
                   </div>
                   <p
-                    className="mt-1 truncate font-mono text-[12px] text-ink-secondary"
+                    className="mt-1 truncate text-[12px] text-ink-secondary"
                     title={status.recordings_dir}
                   >
-                    {status.recordings_dir}
+                    <span>将保存到：</span>
+                    <span className="font-mono">{status.recordings_dir}</span>
                   </p>
                 </div>
               </div>

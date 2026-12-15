@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import platform
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -24,6 +25,7 @@ from app.services.recorder.runtime import (
     ResourceNotFoundError,
 )
 
+log = logging.getLogger("routes_clips")
 router = APIRouter(prefix="/api/clips", tags=["clips"])
 
 
@@ -110,7 +112,8 @@ async def reveal_clip(clip_id: str, request: Request) -> OkResponse:
     _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=5.0)
     if proc.returncode != 0:
         err = stderr_bytes.decode("utf-8", errors="replace").strip()
-        raise HTTPException(status_code=500, detail=f"Finder 定位失败：{err or proc.returncode}")
+        log.warning("Failed to reveal clip %s (rc=%s): %s", mp4_path, proc.returncode, err)
+        raise HTTPException(status_code=500, detail="无法在访达中定位切片文件")
     return OkResponse(ok=True)
 
 

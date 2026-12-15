@@ -330,7 +330,8 @@ class IngestPipe:
     def _resolve_ffmpeg(self) -> Path:
         ffmpeg_bin = self._ffmpeg_override or detect_ffmpeg()
         if ffmpeg_bin is None:
-            raise FFmpegNotFoundError("未检测到 FFmpeg 可执行文件，请安装 FFmpeg (>= 6.1) 后重试")
+            log.warning("ffmpeg binary not found (dev: brew install ffmpeg)")
+            raise FFmpegNotFoundError("视频处理组件缺失或版本过低，请重新安装 LiveCut")
         return ffmpeg_bin
 
     async def start_url(

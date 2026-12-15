@@ -8,6 +8,7 @@ import {
   Film,
   FolderSearch,
   Loader2,
+  MoreHorizontal,
   Pencil,
   Play,
   RotateCcw,
@@ -61,14 +62,36 @@ export function ClipCard({
   const [draftTitle, setDraftTitle] = useState(clip.title);
   const [savingTitle, setSavingTitle] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<
     "retry" | "reveal" | "delete" | "transcribe" | null
   >(null);
   const [thumbError, setThumbError] = useState(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const cancelEditRef = useRef(false);
   const isSubmittingRef = useRef(false);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [menuOpen]);
 
   // Reset thumbnail error state if clip updates (e.g. after retry succeeds)
   useEffect(() => {
@@ -216,7 +239,7 @@ export function ClipCard({
               type="button"
               data-testid={`btn-play-clip-${clip.seq_no}`}
               onClick={() => onPlay(clip)}
-              title="点击回放切片"
+              title="点击播放"
               className="group/thumb relative flex h-full w-full items-center justify-center overflow-hidden bg-black focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
             >
               {clip.thumb_name && !thumbError ? (
@@ -323,11 +346,11 @@ export function ClipCard({
             {clip.mode === "smart_cut" ? (
               <span className="inline-flex items-center gap-0.5 rounded bg-indigo-50 px-1.5 py-0.5 font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200">
                 <Sparkles className="h-2.5 w-2.5" />
-                <span>帧级精准</span>
+                <span>精准</span>
               </span>
             ) : (
               <span className="rounded bg-surface-elevated px-1.5 py-0.5 text-ink-secondary ring-1 ring-inset ring-line">
-                极速无损
+                快速
               </span>
             )}
             {clip.has_gap ? (
@@ -353,11 +376,11 @@ export function ClipCard({
             <p
               data-testid={`clip-subtitle-error-${clip.seq_no}`}
               className="mt-1.5 line-clamp-1 flex items-center gap-1 rounded bg-red-50 px-2 py-0.5 text-[10.5px] text-red-700"
-              title={clip.subtitle_error || "字幕识别失败，请点击识别字幕重试"}
+              title={clip.subtitle_error || "字幕生成失败，请点击重试"}
             >
               <AlertCircle className="h-3 w-3 shrink-0" />
               <span className="truncate">
-                字幕失败：{clip.subtitle_error || "请重试识别"}
+                字幕生成失败：{clip.subtitle_error || "请点击重试"}
               </span>
             </p>
           ) : null}
@@ -397,77 +420,42 @@ export function ClipCard({
           </div>
         ) : (
           <>
-            <div className="flex flex-wrap items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1.5">
               {isReady ? (
                 <>
-                  <button
-                    type="button"
-                    onClick={() => onPlay(clip)}
-                    className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-surface-elevated px-2 text-[11px] font-medium text-ink transition-colors hover:border-line-strong hover:bg-white"
-                  >
-                    <Play className="h-3 w-3 fill-current" />
-                    <span>回放</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid={`btn-reveal-clip-${clip.seq_no}`}
-                    disabled={busyAction === "reveal"}
-                    onClick={() => void handleReveal()}
-                    title="在 macOS Finder 中定位该切片文件"
-                    className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-surface-elevated px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink disabled:opacity-50"
-                  >
-                    {busyAction === "reveal" ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <FolderSearch className="h-3 w-3" />
-                    )}
-                    <span>定位</span>
-                  </button>
                   {onRecut && !rawPurged ? (
                     <button
                       type="button"
                       data-testid={`btn-recut-clip-${clip.seq_no}`}
                       onClick={() => onRecut(clip)}
-                      title="微调起止时间并重新切片（支持帧级精准模式）"
+                      title="调整切片的开始和结束时间"
                       className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-surface-elevated px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
                     >
                       <SlidersHorizontal className="h-3 w-3" />
-                      <span>微调重切</span>
+                      <span>调整</span>
                     </button>
                   ) : null}
 
-                  {/* Subtitle trigger / status / quick SRT download */}
+                  {/* Subtitle action */}
                   {isSubtitleBusy ? (
                     <span
                       data-testid={`badge-clip-subtitles-running-${clip.seq_no}`}
                       className="inline-flex h-6 items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2 text-[11px] font-medium text-sky-800"
                     >
                       <Loader2 className="h-3 w-3 animate-spin" />
-                      <span>字幕识别中…</span>
+                      <span>生成中…</span>
                     </span>
                   ) : isSubtitleReady ? (
-                    <>
-                      <button
-                        type="button"
-                        data-testid={`btn-open-subtitles-clip-${clip.seq_no}`}
-                        onClick={() => (onOpenSubtitles ? onOpenSubtitles(clip) : onPlay(clip))}
-                        title="打开回放弹窗并查看互动字幕"
-                        className="inline-flex h-6 items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-medium text-emerald-800 transition-colors hover:border-emerald-300 hover:bg-emerald-100"
-                      >
-                        <Captions className="h-3 w-3" />
-                        <span>字幕就绪</span>
-                      </button>
-                      <a
-                        href={api.clips.subtitleDownloadUrl(clip.id, "srt")}
-                        download={clip.subtitle_srt_name ?? undefined}
-                        data-testid={`btn-download-srt-clip-${clip.seq_no}`}
-                        title="下载该切片 .SRT 字幕文件"
-                        className="inline-flex h-6 items-center gap-0.5 rounded-md border border-line bg-surface-elevated px-1.5 font-mono text-[10.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink"
-                      >
-                        <Download className="h-2.5 w-2.5" />
-                        <span>.SRT</span>
-                      </a>
-                    </>
+                    <button
+                      type="button"
+                      data-testid={`btn-open-subtitles-clip-${clip.seq_no}`}
+                      onClick={() => (onOpenSubtitles ? onOpenSubtitles(clip) : onPlay(clip))}
+                      title="查看字幕"
+                      className="inline-flex h-6 items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-medium text-emerald-800 transition-colors hover:border-emerald-300 hover:bg-emerald-100"
+                    >
+                      <Captions className="h-3 w-3" />
+                      <span>字幕</span>
+                    </button>
                   ) : onTranscribe ? (
                     <button
                       type="button"
@@ -476,8 +464,8 @@ export function ClipCard({
                       onClick={() => void handleTranscribe()}
                       title={
                         isSubtitleFailed
-                          ? `上次字幕识别失败：${clip.subtitle_error || "未知错误"}（点击重试）`
-                          : "使用本机 Qwen3-ASR 离线生成高精度字幕"
+                          ? `上次生成失败：${clip.subtitle_error || "未知错误"}（点击重试）`
+                          : "在本机识别说话内容并生成字幕"
                       }
                       className={cn(
                         "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors disabled:opacity-50",
@@ -491,7 +479,7 @@ export function ClipCard({
                       ) : (
                         <Captions className="h-3 w-3" />
                       )}
-                      <span>识别字幕</span>
+                      <span>生成字幕</span>
                     </button>
                   ) : null}
                 </>
@@ -501,7 +489,7 @@ export function ClipCard({
                     type="button"
                     data-testid={`btn-retry-clip-${clip.seq_no}`}
                     disabled={busyAction === "retry" || rawPurged}
-                    title={rawPurged ? "本场母带已清理，无法重试导出" : "重新导出该切片"}
+                    title={rawPurged ? "原始录制文件已释放，无法重试导出" : "重新导出该切片"}
                     onClick={() => void handleRetry()}
                     className="inline-flex h-6 items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 text-[11px] font-medium text-amber-900 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
                   >
@@ -517,42 +505,101 @@ export function ClipCard({
                       type="button"
                       data-testid={`btn-recut-clip-${clip.seq_no}`}
                       onClick={() => onRecut(clip)}
-                      title="微调起止时间并重新切片"
+                      title="调整切片的开始和结束时间"
                       className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-surface-elevated px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
                     >
                       <SlidersHorizontal className="h-3 w-3" />
-                      <span>微调重切</span>
+                      <span>调整</span>
                     </button>
                   ) : null}
                 </>
               ) : (
                 <span className="inline-flex items-center gap-1 text-[11px] text-ink-muted">
                   <Loader2 className="h-3 w-3 animate-spin text-sky-600" />
-                  <span>正在后台异步生成 MP4 与缩略图…</span>
+                  <span>正在生成…</span>
                 </span>
               )}
             </div>
 
-            <div className="flex items-center gap-1">
-              {!editing ? (
-                <button
-                  type="button"
-                  onClick={startEditing}
-                  title="重命名切片"
-                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-surface-muted hover:text-ink"
-                >
-                  <Pencil className="h-3 w-3" />
-                </button>
-              ) : null}
+            <div ref={menuRef} className="relative">
               <button
                 type="button"
-                data-testid={`btn-delete-clip-${clip.seq_no}`}
-                onClick={() => setConfirmDelete(true)}
-                title="删除切片"
-                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-red-50 hover:text-red-600"
+                data-testid={`btn-clip-more-${clip.seq_no}`}
+                aria-label="更多操作"
+                aria-expanded={menuOpen}
+                onClick={() => setMenuOpen((v) => !v)}
+                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-surface-muted hover:text-ink"
               >
-                <Trash2 className="h-3 w-3" />
+                <MoreHorizontal className="h-3.5 w-3.5" />
               </button>
+
+              {menuOpen ? (
+                <div
+                  role="menu"
+                  className="absolute bottom-full right-0 z-30 mb-1 w-44 rounded-xl border border-line bg-white p-1 text-[12px] shadow-lg"
+                >
+                  {isReady ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid={`btn-reveal-clip-${clip.seq_no}`}
+                      disabled={busyAction === "reveal"}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        void handleReveal();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
+                    >
+                      <FolderSearch className="h-3.5 w-3.5 text-ink-secondary" />
+                      <span>在 Finder 中显示</span>
+                    </button>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid={`btn-rename-clip-${clip.seq_no}`}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      startEditing();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated"
+                  >
+                    <Pencil className="h-3.5 w-3.5 text-ink-secondary" />
+                    <span>重命名</span>
+                  </button>
+
+                  {isReady && isSubtitleReady ? (
+                    <a
+                      href={api.clips.subtitleDownloadUrl(clip.id, "srt")}
+                      download={clip.subtitle_srt_name ?? undefined}
+                      role="menuitem"
+                      data-testid={`btn-download-srt-clip-${clip.seq_no}`}
+                      onClick={() => setMenuOpen(false)}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated"
+                    >
+                      <Download className="h-3.5 w-3.5 text-ink-secondary" />
+                      <span>下载字幕 (.srt)</span>
+                    </a>
+                  ) : null}
+
+                  <div className="my-1 border-t border-line" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid={`btn-delete-clip-${clip.seq_no}`}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setConfirmDelete(true);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-red-600 transition-colors hover:bg-red-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>删除切片</span>
+                  </button>
+                </div>
+              ) : null}
             </div>
           </>
         )}

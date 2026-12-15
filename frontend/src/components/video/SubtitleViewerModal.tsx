@@ -16,7 +16,7 @@ export function SubtitleViewerModal({
   open,
   title,
   subtitle,
-  badge = "整场离线字幕",
+  badge = "整场字幕",
   target,
   onClose,
 }: SubtitleViewerModalProps) {

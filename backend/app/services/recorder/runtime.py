@@ -803,9 +803,12 @@ class RecordRuntime:
             stderr = pipe.last_stderr
             rc = pipe.returncode
             await pipe.stop()
-            raise StreamDiscoveryError(
-                f"拉流启动超时或立即退出 (rc={rc})" + (f": {stderr}" if stderr else "")
+            log.warning(
+                "Ingest pipe failed to start or timed out before first frame (rc=%s): %s",
+                rc,
+                stderr,
             )
+            raise StreamDiscoveryError("直播画面加载超时，请检查网络后重新连接")
         return pipe
 
     async def _pump_flv(self, pipe: IngestPipe) -> None:
@@ -848,8 +851,8 @@ class RecordRuntime:
                 alert_id="disk_space",
                 kind="disk_space_exhausted",
                 message=(
-                    f"磁盘剩余空间不足（{free_gb:.2f} GB < {self._disk_stop_gb:g} GB），"
-                    "已自动停止录制并保留已完成切片"
+                    f"磁盘空间不足（剩余 {free_gb:.2f} GB），"
+                    "已自动停止录制，已录内容和切片都已保存"
                 ),
                 level="error",
                 active=True,
@@ -860,7 +863,7 @@ class RecordRuntime:
                 self._publish_alert(
                     alert_id="disk_space",
                     kind="disk_space_low",
-                    message=f"磁盘剩余空间偏低（仅剩 {free_gb:.2f} GB），请及时清理空间",
+                    message=f"磁盘空间偏低（剩余 {free_gb:.2f} GB），建议及时清理空间",
                     level="warning",
                     active=True,
                 )
@@ -884,7 +887,7 @@ class RecordRuntime:
                 if self._record_state == "recording":
                     write_err = self.master_writer.error
                     if write_err is not None:
-                        err_msg = f"磁盘写入异常，已自动停止录制: {write_err}"
+                        err_msg = "写入录像文件失败，已自动停止录制，请检查磁盘空间或保存路径权限"
                         log.error("Master writer error during recording: %s", write_err)
                         self._last_error = err_msg
                         try:
@@ -1091,7 +1094,7 @@ class RecordRuntime:
             self._publish_alert(
                 alert_id="stream_reconnect",
                 kind="stream_reconnecting",
-                message="直播流中断，正在自动重连…",
+                message="信号中断，正在第 1 次重连…",
                 level="warning",
                 active=True,
             )
@@ -1131,11 +1134,9 @@ class RecordRuntime:
             if attempts > 0 and remaining <= 0:
                 async with self._op_lock:
                     if self._connection_state == "reconnecting" and self._adapter is adapter:
-                        self._last_error = (
-                            f"断流重连超时（已重试 {attempts} 次，耗时 {elapsed:.0f}s）"
-                        )
+                        self._last_error = f"重连超时（已重试 {attempts} 次），请检查网络后重新连接"
                         await self._handle_live_ended_unlocked(
-                            "直播已结束或断流重连超时，已自动保存全部片段"
+                            "直播可能已结束或网络中断，已自动保存已录内容和切片"
                         )
                 return
 
@@ -1175,27 +1176,21 @@ class RecordRuntime:
                             self._last_error = (
                                 None
                                 if ended_after_fail
-                                else (
-                                    f"断流重连超时（已重试 {attempts} 次，"
-                                    f"耗时 {elapsed:.0f}s）：{exc}"
-                                )
+                                else f"重连超时（已重试 {attempts} 次），请检查网络后重新连接"
                             )
                             msg = (
-                                "直播已结束，已自动保存全部片段"
+                                "直播已结束，已自动保存全部内容"
                                 if ended_after_fail
-                                else "直播已结束或断流重连超时，已自动保存全部片段"
+                                else "直播可能已结束或网络中断，已自动保存已录内容和切片"
                             )
                             await self._handle_live_ended_unlocked(msg)
                     return
 
                 delay = min(max_backoff, delay * 2.0)
-                next_wait = min(delay, max(0.05, budget_sec - elapsed))
                 self._publish_alert(
                     alert_id="stream_reconnect",
                     kind="stream_reconnecting",
-                    message=(
-                        f"断流重连失败（第 {attempts} 次），{next_wait:g} 秒后重试…"
-                    ),
+                    message=f"信号中断，正在第 {attempts + 1} 次重连…",
                     level="warning",
                     active=True,
                 )
@@ -1221,7 +1216,11 @@ class RecordRuntime:
                 self._publish_alert(
                     alert_id="stream_reconnect",
                     kind="stream_reconnecting",
-                    message="断流重连成功，已自动续录",
+                    message=(
+                        "信号已恢复，录制继续"
+                        if self._record_state == "recording"
+                        else "信号已恢复"
+                    ),
                     level="info",
                     active=False,
                 )
@@ -1444,7 +1443,7 @@ class RecordRuntime:
         """Discover highest-quality live stream, start single-process FLV relay, and save room."""
         cleaned_ref = room_ref.strip()
         if not cleaned_ref:
-            raise StreamDiscoveryError("room_ref 不能为空")
+            raise StreamDiscoveryError("请输入抖音直播间链接或房间号")
 
         async with self._op_lock:
             await self.refresh_settings_cache()
@@ -1527,8 +1526,8 @@ class RecordRuntime:
             free_gb = self._disk_free_fn(self._recordings_root)
             if free_gb < self._disk_stop_gb:
                 raise InsufficientDiskSpaceError(
-                    f"磁盘剩余空间仅 {free_gb:.2f} GB，低于硬停阈值 "
-                    f"{self._disk_stop_gb:g} GB，无法开始录制"
+                    f"磁盘空间不足（剩余 {free_gb:.2f} GB），"
+                    f"至少需要 {self._disk_stop_gb:g} GB 才能开始录制"
                 )
 
             session_id = new_id("ses")
@@ -1695,7 +1694,7 @@ class RecordRuntime:
         if session is None:
             raise ResourceNotFoundError(f"未找到所属场次 {clip['session_id']}")
         if session["raw_purged"]:
-            raise RecorderStateError("该场次母带已清理，无法重试切片")
+            raise RecorderStateError("该场次原始录制文件已清理，无法重试切片")
 
         await self.refresh_settings_cache()
         session_dir = self._resolve_session_dir(session)
@@ -1772,14 +1771,14 @@ class RecordRuntime:
         if session is None:
             raise ResourceNotFoundError(f"未找到所属场次 {session_id}")
         if session["raw_purged"]:
-            raise RecorderStateError("该场次母带已清理，无法微调重切")
+            raise RecorderStateError("该场次原始录制文件已清理，无法调整切片")
 
         await self.refresh_settings_cache()
         min_clip_ms = int(round(self._min_clip_sec * 1000))
         if end_ms <= start_ms or end_ms - start_ms < min_clip_ms:
             span_sec = (end_ms - start_ms) / 1000.0
             raise ClipTooShortError(
-                f"重切区间不能小于 {self._min_clip_sec:g} 秒（当前 {span_sec:.2f} 秒）"
+                f"切片时长不能小于 {self._min_clip_sec:g} 秒（当前 {span_sec:.2f} 秒）"
             )
 
         session_dir = self._resolve_session_dir(session)
@@ -1829,7 +1828,7 @@ class RecordRuntime:
             unique_stem = self._pick_unique_clip_stem(clips_dir, base_stem)
             file_name = f"{unique_stem}.mp4"
             orig_title = str(clip["title"] or "").strip()
-            new_title = f"{orig_title} (微调)" if orig_title else ""
+            new_title = f"{orig_title} (调整)" if orig_title else ""
             created = await clips_repo.create_clip(
                 self.conn,
                 session_id=session_id,
@@ -2030,9 +2029,7 @@ class RecordRuntime:
             return
         model_dir = self._asr_models_dir / self._asr_model_name
         if not is_valid_qwen_model_dir(model_dir):
-            raise RecorderStateError(
-                "尚未检测到本地 Qwen3-ASR-1.7B 模型，请前往「设置」一键下载后再识别字幕"
-            )
+            raise RecorderStateError("自动字幕组件尚未下载，可在「设置 → 自动字幕」一键下载")
 
     async def transcribe_clip(self, clip_id: str) -> ClipModel:
         """Queue offline ASR subtitle transcription for a ready clip."""
@@ -2129,7 +2126,9 @@ class RecordRuntime:
 
         if not media_paths:
             if session["raw_purged"]:
-                raise RecorderStateError("该场次未导出整场母带且原始母带已清理，无法识别整场字幕")
+                raise RecorderStateError(
+                    "该场次尚未导出整场录像，且原始录制文件已清理，无法识别整场字幕"
+                )
             parts = await self._build_slice_parts(session_id, session_dir)
             valid_parts = tuple(
                 p.file_path
@@ -2137,7 +2136,7 @@ class RecordRuntime:
                 if p.file_path.is_file() and p.file_path.stat().st_size > 0
             )
             if not valid_parts:
-                raise RecorderStateError("未找到可用于字幕识别的整场母带或原始分段文件")
+                raise RecorderStateError("未找到可用于字幕识别的整场录像或原始录制文件")
             media_paths = valid_parts
             output_stem = "master_subtitles"
 
@@ -2323,14 +2322,14 @@ class RecordRuntime:
     async def purge_session_raw(self, session_id: str) -> PurgeRawResponse:
         """Delete ``raw/*.flv`` files for ``session_id`` while keeping clips and master MP4."""
         if self._record_state == "recording" and self._session_id == session_id:
-            raise RecorderStateError("当前场次正在录制中，无法清理母带")
+            raise RecorderStateError("当前场次正在录制中，无法清理原始录制文件")
         export_task = self._master_export_tasks.get(session_id)
         if session_id in self._master_exporting_sessions or (
             export_task is not None and not export_task.done()
         ):
-            raise RecorderStateError("当前场次正在导出整场母带 MP4，请稍后再清理原始母带")
+            raise RecorderStateError("当前场次正在导出整场录像，请稍后再清理原始录制文件")
         if self.subtitle_worker.is_busy("session", session_id):
-            raise RecorderStateError("当前场次正在识别整场字幕，请稍后再清理原始母带")
+            raise RecorderStateError("当前场次正在识别整场字幕，请稍后再清理原始录制文件")
 
         session = await sessions_repo.get_session(self.conn, session_id)
         if session is None:
@@ -2371,7 +2370,7 @@ class RecordRuntime:
     async def export_session_master(self, session_id: str) -> SessionSummaryModel:
         """Start background lossless remux/concat of ``raw/part_*.flv`` into ``master_*.mp4``."""
         if self._record_state == "recording" and self._session_id == session_id:
-            raise RecorderStateError("当前场次正在录制中，请先停止录制后再导出整场母带")
+            raise RecorderStateError("当前场次正在录制中，请先停止录制后再导出整场录像")
 
         # Atomically check-and-reserve the in-flight slot BEFORE the first ``await``
         # so double-clicking export cannot race and spawn two concurrent FFmpeg jobs.
@@ -2391,7 +2390,7 @@ class RecordRuntime:
             if session is None:
                 raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
             if session["raw_purged"]:
-                raise RecorderStateError("该场次母带已清理，无法导出整场母带 MP4")
+                raise RecorderStateError("该场次原始录制文件已清理，无法导出整场录像")
 
             await self.refresh_settings_cache()
             session_dir = self._resolve_session_dir(session)
@@ -2403,7 +2402,7 @@ class RecordRuntime:
                 p for p in parts if p.file_path.is_file() and p.file_path.stat().st_size > 0
             )
             if not valid_parts:
-                raise RecorderStateError("未找到可用的原始母带分段文件")
+                raise RecorderStateError("未找到可用的原始录制文件")
 
             safe_title = sanitize_filename_component(
                 str(session["room_title"]),
@@ -2499,12 +2498,12 @@ class RecordRuntime:
             raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
         mp4_name = session.get("master_mp4_name")
         if not mp4_name or session.get("master_export_status") != "ready":
-            raise ResourceNotFoundError("整场母带 MP4 尚未导出就绪")
+            raise ResourceNotFoundError("整场录像尚未导出就绪")
         await self.refresh_settings_cache()
         session_dir = self._resolve_session_dir(session)
         target = resolve_safe_subpath(session_dir, str(mp4_name))
         if not target.is_file():
-            raise ResourceNotFoundError(f"整场母带 MP4 文件不存在：{target.name}")
+            raise ResourceNotFoundError(f"整场录像文件不存在：{target.name}")
         return session, target
 
     async def delete_session(self, session_id: str) -> None:
@@ -2515,7 +2514,7 @@ class RecordRuntime:
         if session_id in self._master_exporting_sessions or (
             export_task is not None and not export_task.done()
         ):
-            raise RecorderStateError("当前场次正在导出整场母带，请稍后再删除")
+            raise RecorderStateError("当前场次正在导出整场录像，请稍后再删除")
         if self.subtitle_worker.is_busy("session", session_id):
             raise RecorderStateError("当前场次正在识别整场字幕，请稍后再删除")
 

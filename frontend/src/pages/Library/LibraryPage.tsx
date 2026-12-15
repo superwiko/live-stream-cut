@@ -4,7 +4,7 @@ import {
   AlertCircle,
   AlertTriangle,
   Captions,
-  Check,
+  ChevronDown,
   Clock,
   Download,
   Film,
@@ -12,11 +12,10 @@ import {
   FolderOpen,
   FolderSearch,
   HardDrive,
-  Layers,
   Loader2,
   Monitor,
+  MoreHorizontal,
   Play,
-  RefreshCw,
   RotateCcw,
   Search,
   Smartphone,
@@ -40,12 +39,34 @@ import { useRecorderStore } from "@/store/useRecorderStore";
 import { toast } from "@/store/useToastStore";
 import type { Clip, Orientation, SessionStatus } from "@/types/api";
 
-const SESSION_STATUS_META: Record<SessionStatus, { label: string; className: string }> = {
+const SESSION_STATUS_META: Record<
+  SessionStatus,
+  { label: string; className: string; tooltip?: string }
+> = {
   recording: { label: "录制中", className: "bg-red-100 text-red-700" },
   stopped: { label: "已停录", className: "bg-zinc-100 text-zinc-700" },
   ended: { label: "已下播", className: "bg-emerald-100 text-emerald-800" },
-  crash_recovered: { label: "异常恢复", className: "bg-amber-100 text-amber-800" },
+  crash_recovered: {
+    label: "已自动恢复",
+    className: "bg-amber-100 text-amber-800",
+    tooltip: "LiveCut 上次意外退出，已恢复本场已录内容",
+  },
 };
+
+const QUALITY_LABELS: Record<string, string> = {
+  ORIGIN: "原画",
+  FULL_HD1: "蓝光",
+  HD1: "超清",
+  SD1: "高清",
+  SD2: "标清",
+  SNIFFED: "高清",
+};
+
+function formatQualityLabel(raw?: string | null): string | null {
+  if (!raw) return null;
+  const key = raw.trim().toUpperCase();
+  return QUALITY_LABELS[key] ?? raw;
+}
 
 export function LibraryPage() {
   const queryClient = useQueryClient();
@@ -61,10 +82,13 @@ export function LibraryPage() {
   const [recuttingClipId, setRecuttingClipId] = useState<string | null>(null);
   const [confirmPurge, setConfirmPurge] = useState(false);
   const [confirmDeleteSession, setConfirmDeleteSession] = useState(false);
+  const [openMenu, setOpenMenu] = useState<"subtitle" | "more" | null>(null);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
 
   const sessionsQuery = useQuery({
     queryKey: ["sessions"],
     queryFn: () => api.sessions.list({ limit: 100 }),
+    refetchOnWindowFocus: true,
   });
 
   const filteredSessions = useMemo(() => {
@@ -101,12 +125,37 @@ export function LibraryPage() {
     setPlayingMaster(false);
     setViewingMasterSubtitles(false);
     setRecuttingClipId(null);
+    setOpenMenu(null);
   }, [selectedSessionId]);
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (
+        menuContainerRef.current &&
+        !menuContainerRef.current.contains(e.target as Node)
+      ) {
+        setOpenMenu(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpenMenu(null);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [openMenu]);
 
   const detailQuery = useQuery({
     queryKey: ["session-detail", selectedSessionId],
     queryFn: () => api.sessions.detail(selectedSessionId!),
     enabled: Boolean(selectedSessionId),
+    refetchOnWindowFocus: true,
     refetchInterval: (query) => {
       const data = query.state.data;
       const clips = data?.clips ?? [];
@@ -130,10 +179,10 @@ export function LibraryPage() {
   const openDirMutation = useMutation({
     mutationFn: (sessionId: string) => api.sessions.openDir(sessionId),
     onSuccess: () => {
-      toast.success("已在 Finder 中打开场次文件夹");
+      toast.success("已在 Finder 中打开文件夹");
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "打开场次文件夹失败");
+      toast.error(err instanceof ApiError ? err.detail : "打开文件夹失败");
     },
   });
 
@@ -145,12 +194,10 @@ export function LibraryPage() {
         queryClient.invalidateQueries({ queryKey: ["sessions"] }),
         queryClient.invalidateQueries({ queryKey: ["session-detail", res.session_id] }),
       ]);
-      toast.success(
-        `已释放 ${formatBytes(res.freed_bytes)} 母带空间（清理 ${res.removed_files} 个分段），全部切片已保留`
-      );
+      toast.success(`已释放 ${formatBytes(res.freed_bytes)} 空间，切片和整场录像均已保留`);
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "清理母带失败");
+      toast.error(err instanceof ApiError ? err.detail : "释放空间失败");
     },
   });
 
@@ -162,23 +209,23 @@ export function LibraryPage() {
         queryClient.invalidateQueries({ queryKey: ["session-detail", updated.id] }),
       ]);
       if (updated.master_export_status === "exporting") {
-        toast.info("已启动整场母带 MP4 导出，后台合成中…");
+        toast.info("正在后台导出整场录像…");
       } else if (updated.master_export_status === "ready") {
         setMasterExportRevision((rev) => rev + 1);
       }
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "启动母带 MP4 导出失败");
+      toast.error(err instanceof ApiError ? err.detail : "导出整场录像失败");
     },
   });
 
   const revealMasterMutation = useMutation({
     mutationFn: (sessionId: string) => api.sessions.revealMaster(sessionId),
     onSuccess: () => {
-      toast.success("已在 Finder 中定位整场母带 MP4");
+      toast.success("已在 Finder 中显示整场录像");
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "Finder 定位母带失败");
+      toast.error(err instanceof ApiError ? err.detail : "在 Finder 中显示整场录像失败");
     },
   });
 
@@ -190,10 +237,10 @@ export function LibraryPage() {
         queryClient.invalidateQueries({ queryKey: ["session-detail", updated.id] }),
         queryClient.invalidateQueries({ queryKey: ["subtitles", "session", updated.id] }),
       ]);
-      toast.info("已加入整场字幕识别队列，后台离线识别中…");
+      toast.info("正在生成整场字幕，完成后会自动更新");
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "触发整场字幕识别失败");
+      toast.error(err instanceof ApiError ? err.detail : "生成整场字幕失败");
     },
   });
 
@@ -211,7 +258,7 @@ export function LibraryPage() {
       }
       queryClient.removeQueries({ queryKey: ["session-detail", deletedSessionId] });
       await queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      toast.success("已彻底删除该录制场次及其全部文件");
+      toast.success("已删除该场直播及其全部文件");
     },
     onError: (err) => {
       toast.error(err instanceof ApiError ? err.detail : "删除整场失败");
@@ -262,9 +309,9 @@ export function LibraryPage() {
   const handleRevealClip = async (clip: Clip) => {
     try {
       await api.clips.reveal(clip.id);
-      toast.success("已在 Finder 中定位该切片文件");
+      toast.success("已在 Finder 中显示切片");
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.detail : "Finder 定位失败");
+      toast.error(err instanceof ApiError ? err.detail : "在 Finder 中显示失败");
     }
   };
 
@@ -276,9 +323,9 @@ export function LibraryPage() {
         queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] }),
         queryClient.invalidateQueries({ queryKey: ["subtitles", "clip", clip.id] }),
       ]);
-      toast.info(`已加入字幕识别队列 #${String(clip.seq_no).padStart(3, "0")}`);
+      toast.info(`正在为切片 #${String(clip.seq_no).padStart(3, "0")} 生成字幕…`);
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.detail : "触发切片字幕识别失败");
+      toast.error(err instanceof ApiError ? err.detail : "生成切片字幕失败");
     }
   };
 
@@ -341,10 +388,14 @@ export function LibraryPage() {
     detail && !detail.raw_purged && detail.status !== "recording" && !isMasterExporting
   );
   const detailResolution = detail ? `${detail.width}×${detail.height}` : undefined;
+  const detailQualityLabel = formatQualityLabel(detail?.quality_label);
   const fullSessionDirPath =
     detail && detail.base_dir
       ? `${detail.base_dir.replace(/\/+$/, "")}/${detail.dir_rel_path}`
       : detail?.dir_rel_path ?? "";
+  const totalOccupiedBytes = detail
+    ? (detail.raw_purged ? 0 : detail.raw_size_bytes) + detail.clips_size_bytes
+    : 0;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface-app">
@@ -352,26 +403,11 @@ export function LibraryPage() {
       <header className="flex h-[52px] shrink-0 items-center justify-between border-b border-line bg-surface-panel px-5">
         <div className="flex items-center gap-2.5">
           <FolderKanban className="h-4 w-4 text-ink-secondary" />
-          <h1 className="text-[14.5px] font-semibold text-ink">素材与场次库</h1>
+          <h1 className="text-[14.5px] font-semibold text-ink">素材库</h1>
           <span className="rounded-md bg-surface-muted px-2 py-0.5 font-mono text-[11.5px] tabular-nums text-ink-secondary">
             {sessionsQuery.data?.length ?? 0} 场
           </span>
         </div>
-
-        <button
-          type="button"
-          onClick={() => {
-            void sessionsQuery.refetch();
-            if (selectedSessionId) void detailQuery.refetch();
-          }}
-          disabled={sessionsQuery.isFetching}
-          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-surface-elevated px-3 text-[12px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink disabled:opacity-50"
-        >
-          <RefreshCw
-            className={cn("h-3.5 w-3.5", sessionsQuery.isFetching && "animate-spin")}
-          />
-          <span>刷新列表</span>
-        </button>
       </header>
 
       {/* Split Content */}
@@ -385,7 +421,7 @@ export function LibraryPage() {
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="搜索主播名、房间号或目录…"
+                placeholder="搜索主播名或房间号…"
                 className="h-8 w-full rounded-lg border border-line bg-surface-elevated pl-8 pr-2.5 text-[12.5px] text-ink placeholder:text-ink-muted outline-none focus:border-accent focus:bg-white"
               />
             </div>
@@ -458,6 +494,7 @@ export function LibraryPage() {
                         {session.room_title || session.room_id}
                       </span>
                       <span
+                        title={statusInfo.tooltip}
                         className={cn(
                           "shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-medium",
                           selected ? "bg-white/15 text-zinc-100" : statusInfo.className
@@ -501,18 +538,18 @@ export function LibraryPage() {
                             selected ? "bg-sky-400/20 text-sky-200" : "bg-sky-100 text-sky-800"
                           )}
                         >
-                          母带导出中
+                          导出中
                         </span>
                       ) : session.master_export_status === "ready" && session.master_mp4_name ? (
                         <span
+                          title="已导出整场录像"
+                          aria-label="已导出整场录像"
                           className={cn(
-                            "rounded px-1.5 py-0.5 font-sans text-[10px] font-medium",
-                            selected
-                              ? "bg-emerald-400/20 text-emerald-200"
-                              : "bg-emerald-100 text-emerald-800"
+                            "inline-flex items-center",
+                            selected ? "text-emerald-300" : "text-emerald-600"
                           )}
                         >
-                          含母带MP4
+                          <Film className="h-3.5 w-3.5" />
                         </span>
                       ) : null}
                       {session.master_subtitle_status === "queued" ||
@@ -523,18 +560,18 @@ export function LibraryPage() {
                             selected ? "bg-sky-400/20 text-sky-200" : "bg-sky-100 text-sky-800"
                           )}
                         >
-                          整场字幕识别中
+                          生成字幕中
                         </span>
                       ) : session.master_subtitle_status === "ready" ? (
                         <span
+                          title="已有整场字幕"
+                          aria-label="已有整场字幕"
                           className={cn(
-                            "rounded px-1.5 py-0.5 font-sans text-[10px] font-medium",
-                            selected
-                              ? "bg-emerald-400/20 text-emerald-200"
-                              : "bg-emerald-100 text-emerald-800"
+                            "inline-flex items-center",
+                            selected ? "text-emerald-300" : "text-emerald-600"
                           )}
                         >
-                          含整场字幕
+                          <Captions className="h-3.5 w-3.5" />
                         </span>
                       ) : null}
                     </div>
@@ -550,9 +587,8 @@ export function LibraryPage() {
           {!selectedSessionId ? (
             <div className="flex h-full flex-col items-center justify-center rounded-xl border border-dashed border-line bg-surface-panel/60 p-8 text-center">
               <FolderKanban className="mb-3 h-8 w-8 text-ink-muted" />
-              <p className="text-[14px] font-medium text-ink">选择一场录制记录查看详情</p>
-              <p className="mt-1 max-w-sm text-[12.5px] text-ink-muted">
-                这里将展示该场次的原生画幅参数、物理母带分段信息以及所有已导出的独立切片。
+              <p className="text-[14px] font-medium text-ink">
+                选择左侧的一场直播，查看录像和切片
               </p>
             </div>
           ) : detailQuery.isLoading ? (
@@ -575,6 +611,7 @@ export function LibraryPage() {
                         {detail.room_title || detail.room_id}
                       </h2>
                       <span
+                        title={SESSION_STATUS_META[detail.status].tooltip}
                         className={cn(
                           "rounded-md px-2 py-0.5 text-[11px] font-medium",
                           SESSION_STATUS_META[detail.status].className
@@ -584,27 +621,27 @@ export function LibraryPage() {
                       </span>
                       {detail.raw_purged ? (
                         <span className="rounded-md bg-zinc-100 px-2 py-0.5 text-[11px] font-medium text-zinc-600">
-                          母带已清理
+                          已释放空间
                         </span>
                       ) : null}
                       {isMasterReady ? (
                         <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
-                          母带 MP4 就绪
+                          整场录像就绪
                         </span>
                       ) : isMasterExporting ? (
                         <span className="inline-flex items-center gap-1 rounded-md bg-sky-100 px-2 py-0.5 text-[11px] font-medium text-sky-800">
                           <Loader2 className="h-3 w-3 animate-spin" />
-                          <span>母带导出中</span>
+                          <span>导出中</span>
                         </span>
                       ) : null}
                       {isMasterSubtitleReady ? (
                         <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
-                          整场字幕就绪
+                          字幕就绪
                         </span>
                       ) : isMasterSubtitleBusy ? (
                         <span className="inline-flex items-center gap-1 rounded-md bg-sky-100 px-2 py-0.5 text-[11px] font-medium text-sky-800">
                           <Loader2 className="h-3 w-3 animate-spin" />
-                          <span>整场字幕识别中</span>
+                          <span>生成字幕中</span>
                         </span>
                       ) : null}
                     </div>
@@ -614,35 +651,11 @@ export function LibraryPage() {
                         ? ` — ${formatShanghaiTime(detail.ended_at, { withSeconds: true })}`
                         : ""}
                     </p>
-                    {detail.base_dir ? (
-                      <p
-                        className="mt-0.5 max-w-xl truncate font-mono text-[11px] text-ink-muted"
-                        title={fullSessionDirPath}
-                        data-testid="session-base-dir"
-                      >
-                        位置：{fullSessionDirPath}
-                      </p>
-                    ) : null}
                   </div>
 
-                  {/* Session top action bar */}
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      data-testid="btn-library-open-dir"
-                      disabled={openDirMutation.isPending}
-                      onClick={() => openDirMutation.mutate(detail.id)}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line-strong bg-white px-3 text-[12px] font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
-                    >
-                      {openDirMutation.isPending ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <FolderOpen className="h-3.5 w-3.5" />
-                      )}
-                      <span>打开文件夹</span>
-                    </button>
-
-                    {/* Full-session Master MP4 controls */}
+                  {/* Session top action bar: 3 clean groups */}
+                  <div ref={menuContainerRef} className="flex flex-wrap items-center gap-2">
+                    {/* 1. Primary action: Play full recording / Export full recording / Exporting */}
                     {isMasterExporting ? (
                       <button
                         type="button"
@@ -651,196 +664,288 @@ export function LibraryPage() {
                         className="inline-flex h-8 cursor-not-allowed items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 text-[12px] font-medium text-sky-800"
                       >
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        <span>母带导出中…</span>
+                        <span>正在导出整场…</span>
                       </button>
                     ) : isMasterReady ? (
-                      <>
-                        <button
-                          type="button"
-                          data-testid="btn-play-master"
-                          onClick={() => {
-                            setPlayingClipId(null);
-                            setPlayingMaster(true);
-                          }}
-                          className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-[12px] font-medium text-white transition-colors hover:bg-zinc-800"
-                        >
-                          <Play className="h-3.5 w-3.5 fill-current" />
-                          <span>播放母带 MP4</span>
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="btn-reveal-master"
-                          disabled={revealMasterMutation.isPending}
-                          onClick={() => revealMasterMutation.mutate(detail.id)}
-                          title="在 macOS Finder 中定位整场母带 MP4"
-                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line-strong bg-white px-3 text-[12px] font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
-                        >
-                          {revealMasterMutation.isPending ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <FolderSearch className="h-3.5 w-3.5" />
-                          )}
-                          <span>定位母带</span>
-                        </button>
-                        {!detail.raw_purged && detail.status !== "recording" ? (
-                          <button
-                            type="button"
-                            data-testid="btn-reexport-master"
-                            disabled={exportMasterMutation.isPending}
-                            onClick={() => exportMasterMutation.mutate(detail.id)}
-                            title="重新从 raw/*.flv 合成整场母带 MP4"
-                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-line bg-surface-elevated px-2.5 text-[12px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink disabled:opacity-50"
-                          >
-                            <RotateCcw className="h-3.5 w-3.5" />
-                            <span>重新导出</span>
-                          </button>
-                        ) : null}
-                      </>
+                      <button
+                        type="button"
+                        data-testid="btn-play-master"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          setPlayingClipId(null);
+                          setPlayingMaster(true);
+                        }}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-[12px] font-medium text-white transition-colors hover:bg-zinc-800"
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                        <span>播放整场</span>
+                      </button>
                     ) : !detail.raw_purged ? (
                       <button
                         type="button"
                         data-testid="btn-export-master"
                         disabled={!canExportMaster || exportMasterMutation.isPending}
-                        onClick={() => exportMasterMutation.mutate(detail.id)}
+                        onClick={() => {
+                          setOpenMenu(null);
+                          exportMasterMutation.mutate(detail.id);
+                        }}
                         title={
                           detail.status === "recording"
-                            ? "当前场次正在录制中，停录后方可导出整场母带 MP4"
-                            : "将本场 raw/*.flv 无损封装为完整可播放的 MP4 母带文件"
+                            ? "当前正在录制中，停止录制后可导出整场录像"
+                            : "导出完整可播放的整场录像"
                         }
-                        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-sky-300 bg-sky-50 px-3 text-[12px] font-medium text-sky-900 transition-colors hover:bg-sky-100 disabled:cursor-not-allowed disabled:border-line disabled:bg-surface-elevated disabled:text-ink-muted disabled:opacity-60"
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-[12px] font-medium text-white transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:bg-surface-elevated disabled:text-ink-muted disabled:opacity-60"
                       >
                         {exportMasterMutation.isPending ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         ) : (
                           <Download className="h-3.5 w-3.5" />
                         )}
-                        <span>
-                          {detail.master_export_status === "failed"
-                            ? "重试导出母带 MP4"
-                            : "导出母带 MP4"}
-                        </span>
+                        <span>导出整场录像</span>
                       </button>
                     ) : null}
 
-                    {/* Full-session Master Subtitle controls */}
-                    {isMasterSubtitleBusy ? (
-                      <button
-                        type="button"
-                        data-testid="btn-session-subtitles-running"
-                        disabled
-                        className="inline-flex h-8 cursor-not-allowed items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 text-[12px] font-medium text-sky-800"
-                      >
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        <span>整场字幕识别中…</span>
-                      </button>
-                    ) : isMasterSubtitleReady ? (
-                      <>
+                    {/* 2. Subtitles dropdown */}
+                    {hasMasterSubtitleSource || isMasterSubtitleReady || isMasterSubtitleBusy ? (
+                      <div className="relative">
                         <button
                           type="button"
-                          data-testid="btn-view-session-subtitles"
-                          onClick={() => {
-                            setPlayingClipId(null);
-                            if (isMasterReady) {
-                              setViewingMasterSubtitles(false);
-                              setPlayingMaster(true);
-                            } else {
-                              setPlayingMaster(false);
-                              setViewingMasterSubtitles(true);
-                            }
-                          }}
-                          title={
-                            isMasterReady
-                              ? "打开整场母带 MP4 回放并联动查看整场字幕"
-                              : "查看整场离线字幕全文并导出 .SRT / .TXT"
+                          data-testid="btn-session-subtitles-menu"
+                          aria-expanded={openMenu === "subtitle"}
+                          onClick={() =>
+                            setOpenMenu((prev) => (prev === "subtitle" ? null : "subtitle"))
                           }
-                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 text-[12px] font-medium text-emerald-900 transition-colors hover:bg-emerald-100"
+                          className={cn(
+                            "inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium transition-colors",
+                            isMasterSubtitleBusy
+                              ? "border-sky-200 bg-sky-50 text-sky-800 hover:bg-sky-100"
+                              : isMasterSubtitleReady
+                                ? "border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"
+                                : "border-line-strong bg-white text-ink hover:bg-surface-elevated"
+                          )}
                         >
-                          <Captions className="h-3.5 w-3.5" />
-                          <span>查看整场字幕</span>
+                          {isMasterSubtitleBusy || transcribeSessionMutation.isPending ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Captions className="h-3.5 w-3.5" />
+                          )}
+                          <span>{isMasterSubtitleBusy ? "生成字幕中" : "字幕"}</span>
+                          <ChevronDown className="h-3.5 w-3.5 opacity-70" />
                         </button>
-                        <a
-                          href={api.sessions.subtitleDownloadUrl(detail.id, "srt")}
-                          download={detail.master_subtitle_srt_name ?? undefined}
-                          data-testid="btn-download-session-srt"
-                          title="下载整场 .SRT 字幕文件"
-                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-line-strong bg-white px-2.5 text-[12px] font-medium text-ink transition-colors hover:bg-surface-elevated"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          <span>下载整场 .SRT</span>
-                        </a>
-                      </>
-                    ) : hasMasterSubtitleSource ? (
-                      <button
-                        type="button"
-                        data-testid="btn-transcribe-session"
-                        disabled={!canTranscribeMaster || transcribeSessionMutation.isPending}
-                        onClick={() => transcribeSessionMutation.mutate(detail.id)}
-                        title={
-                          detail.status === "recording"
-                            ? "当前场次正在录制中，请先停止录制后再识别整场字幕"
-                            : "使用本机 Qwen3-ASR 离线生成整场高精度字幕（支持直接基于母带 MP4 或 raw/*.flv 识别）"
-                        }
-                        className={cn(
-                          "inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium transition-colors disabled:cursor-not-allowed disabled:border-line disabled:bg-surface-elevated disabled:text-ink-muted disabled:opacity-60",
-                          masterSubtitleStatus === "failed"
-                            ? "border-red-300 bg-red-50 text-red-800 hover:bg-red-100"
-                            : "border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"
-                        )}
-                      >
-                        {transcribeSessionMutation.isPending ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Captions className="h-3.5 w-3.5" />
-                        )}
-                        <span>
-                          {masterSubtitleStatus === "failed" ? "重试识别整场字幕" : "识别整场字幕"}
-                        </span>
-                      </button>
+
+                        {openMenu === "subtitle" ? (
+                          <div
+                            role="menu"
+                            className="absolute right-0 top-full z-30 mt-1 w-48 rounded-xl border border-line bg-white p-1 text-[12px] shadow-lg"
+                          >
+                            {isMasterSubtitleBusy ? (
+                              <div
+                                data-testid="btn-session-subtitles-running"
+                                className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-sky-700"
+                              >
+                                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                                <span>正在生成整场字幕…</span>
+                              </div>
+                            ) : hasMasterSubtitleSource ? (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                data-testid="btn-transcribe-session"
+                                disabled={!canTranscribeMaster || transcribeSessionMutation.isPending}
+                                title={
+                                  detail.status === "recording"
+                                    ? "当前正在录制中，停止录制后可生成字幕"
+                                    : "在本机识别说话内容并生成整场字幕"
+                                }
+                                onClick={() => {
+                                  setOpenMenu(null);
+                                  transcribeSessionMutation.mutate(detail.id);
+                                }}
+                                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated disabled:cursor-not-allowed disabled:text-ink-muted disabled:opacity-50"
+                              >
+                                {isMasterSubtitleReady ? (
+                                  <RotateCcw className="h-3.5 w-3.5 text-ink-secondary" />
+                                ) : (
+                                  <Captions className="h-3.5 w-3.5 text-ink-secondary" />
+                                )}
+                                <span>
+                                  {isMasterSubtitleReady ? "重新生成字幕" : "生成整场字幕"}
+                                </span>
+                              </button>
+                            ) : null}
+
+                            {isMasterSubtitleReady ? (
+                              <>
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  data-testid="btn-view-session-subtitles"
+                                  onClick={() => {
+                                    setOpenMenu(null);
+                                    setPlayingClipId(null);
+                                    if (isMasterReady) {
+                                      setViewingMasterSubtitles(false);
+                                      setPlayingMaster(true);
+                                    } else {
+                                      setPlayingMaster(false);
+                                      setViewingMasterSubtitles(true);
+                                    }
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated"
+                                >
+                                  <Captions className="h-3.5 w-3.5 text-emerald-600" />
+                                  <span>查看整场字幕</span>
+                                </button>
+                                <div className="my-1 border-t border-line" />
+                                <a
+                                  href={api.sessions.subtitleDownloadUrl(detail.id, "srt")}
+                                  download={detail.master_subtitle_srt_name ?? undefined}
+                                  role="menuitem"
+                                  data-testid="btn-download-session-srt"
+                                  onClick={() => setOpenMenu(null)}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated"
+                                >
+                                  <Download className="h-3.5 w-3.5 text-ink-secondary" />
+                                  <span>下载 .SRT</span>
+                                </a>
+                                <a
+                                  href={api.sessions.subtitleDownloadUrl(detail.id, "txt")}
+                                  download={detail.master_subtitle_txt_name ?? undefined}
+                                  role="menuitem"
+                                  data-testid="btn-download-session-txt"
+                                  onClick={() => setOpenMenu(null)}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated"
+                                >
+                                  <Download className="h-3.5 w-3.5 text-ink-secondary" />
+                                  <span>下载 .TXT</span>
+                                </a>
+                              </>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </div>
                     ) : null}
 
-                    <button
-                      type="button"
-                      data-testid="btn-library-purge-raw"
-                      disabled={!canPurgeRaw || purgeRawMutation.isPending}
-                      onClick={() => {
-                        setConfirmDeleteSession(false);
-                        setConfirmPurge(true);
-                      }}
-                      title={
-                        detail.raw_purged
-                          ? "该场次母带已清理"
-                          : detail.status === "recording"
-                            ? "当前场次正在录制中，停录后方可清理母带"
-                            : isMasterExporting
-                              ? "母带导出进行中，请等待完成后再操作"
-                              : "删除 raw/*.flv 母带以释放磁盘空间，保留所有已导出切片与母带 MP4"
-                      }
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-[12px] font-medium text-amber-900 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:border-line disabled:bg-surface-elevated disabled:text-ink-muted disabled:opacity-60"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      <span>{detail.raw_purged ? "母带已清理" : "清理母带"}</span>
-                    </button>
+                    {/* 3. Overflow menu */}
+                    <div className="relative">
+                      <button
+                        type="button"
+                        data-testid="btn-session-more-menu"
+                        aria-label="更多操作"
+                        aria-expanded={openMenu === "more"}
+                        onClick={() => setOpenMenu((prev) => (prev === "more" ? null : "more"))}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line-strong bg-white text-ink-secondary transition-colors hover:bg-surface-elevated hover:text-ink"
+                      >
+                        <MoreHorizontal className="h-4 w-4" />
+                      </button>
 
-                    <button
-                      type="button"
-                      data-testid="btn-library-delete-session"
-                      disabled={!canDeleteSession || deleteSessionMutation.isPending}
-                      onClick={() => {
-                        setConfirmPurge(false);
-                        setConfirmDeleteSession(true);
-                      }}
-                      title={
-                        detail.status === "recording"
-                          ? "正在录制中的场次不可删除"
-                          : isMasterExporting
-                            ? "母带导出中，请等待完成后再删除"
-                            : "彻底删除本场录制记录、母带与全部切片文件"
-                      }
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 text-[12px] font-medium text-red-700 transition-colors hover:border-red-300 hover:bg-red-50 disabled:cursor-not-allowed disabled:border-line disabled:bg-surface-elevated disabled:text-ink-muted disabled:opacity-60"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      <span>删除整场</span>
-                    </button>
+                      {openMenu === "more" ? (
+                        <div
+                          role="menu"
+                          className="absolute right-0 top-full z-30 mt-1 w-52 rounded-xl border border-line bg-white p-1 text-[12px] shadow-lg"
+                        >
+                          <button
+                            type="button"
+                            role="menuitem"
+                            data-testid="btn-library-open-dir"
+                            disabled={openDirMutation.isPending}
+                            title={fullSessionDirPath || undefined}
+                            onClick={() => {
+                              setOpenMenu(null);
+                              openDirMutation.mutate(detail.id);
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
+                          >
+                            <FolderOpen className="h-3.5 w-3.5 text-ink-secondary" />
+                            <span>打开文件夹</span>
+                          </button>
+
+                          {isMasterReady ? (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              data-testid="btn-reveal-master"
+                              disabled={revealMasterMutation.isPending}
+                              onClick={() => {
+                                setOpenMenu(null);
+                                revealMasterMutation.mutate(detail.id);
+                              }}
+                              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
+                            >
+                              <FolderSearch className="h-3.5 w-3.5 text-ink-secondary" />
+                              <span>在 Finder 中显示整场录像</span>
+                            </button>
+                          ) : null}
+
+                          {isMasterReady && !detail.raw_purged && detail.status !== "recording" ? (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              data-testid="btn-reexport-master"
+                              disabled={exportMasterMutation.isPending}
+                              onClick={() => {
+                                setOpenMenu(null);
+                                exportMasterMutation.mutate(detail.id);
+                              }}
+                              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5 text-ink-secondary" />
+                              <span>重新导出整场录像</span>
+                            </button>
+                          ) : null}
+
+                          <div className="my-1 border-t border-line" />
+
+                          {!detail.raw_purged ? (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              data-testid="btn-library-purge-raw"
+                              disabled={!canPurgeRaw || purgeRawMutation.isPending}
+                              title={
+                                detail.status === "recording"
+                                  ? "当前正在录制中，停止后可释放空间"
+                                  : isMasterExporting
+                                    ? "正在导出整场录像，请稍候"
+                                    : undefined
+                              }
+                              onClick={() => {
+                                setOpenMenu(null);
+                                setConfirmDeleteSession(false);
+                                setConfirmPurge(true);
+                              }}
+                              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-amber-700 transition-colors hover:bg-amber-50 disabled:cursor-not-allowed disabled:text-ink-muted disabled:opacity-50"
+                            >
+                              <HardDrive className="h-3.5 w-3.5" />
+                              <span>释放空间</span>
+                            </button>
+                          ) : null}
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            data-testid="btn-library-delete-session"
+                            disabled={!canDeleteSession || deleteSessionMutation.isPending}
+                            title={
+                              detail.status === "recording"
+                                ? "正在录制中的直播不可删除"
+                                : isMasterExporting
+                                  ? "正在导出整场录像，请稍候"
+                                  : undefined
+                            }
+                            onClick={() => {
+                              setOpenMenu(null);
+                              setConfirmPurge(false);
+                              setConfirmDeleteSession(true);
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-red-600 transition-colors hover:bg-red-50 disabled:cursor-not-allowed disabled:text-ink-muted disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>删除整场</span>
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
                   </div>
                 </div>
 
@@ -852,7 +957,7 @@ export function LibraryPage() {
                   >
                     <div className="flex items-start gap-2">
                       <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                      <span>整场母带 MP4 导出失败：{detail.master_export_error}</span>
+                      <span>整场录像导出失败：{detail.master_export_error}</span>
                     </div>
                     {canExportMaster ? (
                       <button
@@ -876,7 +981,7 @@ export function LibraryPage() {
                   >
                     <div className="flex items-start gap-2">
                       <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                      <span>整场字幕识别失败：{detail.master_subtitle_error}</span>
+                      <span>整场字幕生成失败：{detail.master_subtitle_error}</span>
                     </div>
                     {canTranscribeMaster ? (
                       <button
@@ -886,7 +991,7 @@ export function LibraryPage() {
                         className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-red-600 px-2.5 text-[11.5px] font-medium text-white hover:bg-red-700 disabled:opacity-50"
                       >
                         <RotateCcw className="h-3 w-3" />
-                        <span>重试识别</span>
+                        <span>重新生成</span>
                       </button>
                     ) : null}
                   </div>
@@ -901,14 +1006,22 @@ export function LibraryPage() {
                     <div className="flex items-start gap-2">
                       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
                       <div>
-                        <p className="font-semibold">确认彻底删除整场录制记录？此操作不可撤销</p>
+                        <p className="font-semibold">确认删除整场直播？此操作无法撤销</p>
                         <p className="mt-0.5 text-[11.5px] text-red-800">
-                          将永久删除本场的数据库记录、原始母带、已导出的母带 MP4 以及全部{" "}
-                          {detail.clips.length} 段切片文件。
+                          将永久删除本场的全部文件，包括整场录像和 {detail.clips.length} 个切片。
                         </p>
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={deleteSessionMutation.isPending}
+                        onClick={() => setConfirmDeleteSession(false)}
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-red-300 bg-white px-2.5 text-[12px] font-medium text-red-900 hover:bg-red-50"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        <span>取消</span>
+                      </button>
                       <button
                         type="button"
                         data-testid="btn-confirm-delete-session"
@@ -923,20 +1036,11 @@ export function LibraryPage() {
                         )}
                         <span>确认删除整场</span>
                       </button>
-                      <button
-                        type="button"
-                        disabled={deleteSessionMutation.isPending}
-                        onClick={() => setConfirmDeleteSession(false)}
-                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-red-300 bg-white px-2.5 text-[12px] font-medium text-red-900 hover:bg-red-50"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                        <span>取消</span>
-                      </button>
                     </div>
                   </div>
                 ) : null}
 
-                {/* Inline secondary confirmation banner for purging raw files */}
+                {/* Inline secondary confirmation banner for freeing space */}
                 {confirmPurge && canPurgeRaw ? (
                   <div
                     data-testid="purge-raw-confirm"
@@ -944,18 +1048,23 @@ export function LibraryPage() {
                   >
                     <div className="flex items-start gap-2">
                       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                      <div>
-                        <p className="font-semibold">
-                          确认清理本场母带？预计释放{" "}
-                          <span className="font-mono">{formatBytes(detail.raw_size_bytes)}</span>{" "}
-                          磁盘空间
-                        </p>
-                        <p className="mt-0.5 text-[11.5px] text-amber-800">
-                          仅删除 raw/*.flv 原始母带，所有已导出的 {detail.clips.length} 段 MP4 切片将完整保留（清理后无法对失败切片重试或微调重切）。
-                        </p>
-                      </div>
+                      <p className="leading-relaxed text-amber-900">
+                        删除本场的原始录制文件，可释放{" "}
+                        <span className="font-mono font-semibold">
+                          {formatBytes(detail.raw_size_bytes)}
+                        </span>
+                        。已导出的 {detail.clips.length} 个切片和整场录像都会保留。删除后，本场切片将不能再调整或重试导出。
+                      </p>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={purgeRawMutation.isPending}
+                        onClick={() => setConfirmPurge(false)}
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 text-[12px] font-medium text-amber-900 hover:bg-amber-50"
+                      >
+                        <span>取消</span>
+                      </button>
                       <button
                         type="button"
                         data-testid="btn-confirm-purge-raw"
@@ -965,19 +1074,8 @@ export function LibraryPage() {
                       >
                         {purgeRawMutation.isPending ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Check className="h-3.5 w-3.5" />
-                        )}
-                        <span>确认释放空间</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={purgeRawMutation.isPending}
-                        onClick={() => setConfirmPurge(false)}
-                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 text-[12px] font-medium text-amber-900 hover:bg-amber-50"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                        <span>取消</span>
+                        ) : null}
+                        <span>释放空间</span>
                       </button>
                     </div>
                   </div>
@@ -989,18 +1087,25 @@ export function LibraryPage() {
                     {detail.orientation === "portrait" ? "竖屏" : "横屏"} {detail.width}×
                     {detail.height}
                   </span>
-                  <span className="rounded-md border border-line bg-surface-elevated px-2.5 py-1">
-                    {formatFps(detail.fps)} · {(detail.video_codec || "—").toUpperCase()}
-                    {detail.quality_label ? ` · ${detail.quality_label.toUpperCase()}` : ""}
+                  <span
+                    title={
+                      detail.video_codec
+                        ? `视频编码：${detail.video_codec.toUpperCase()}`
+                        : undefined
+                    }
+                    className="rounded-md border border-line bg-surface-elevated px-2.5 py-1"
+                  >
+                    {formatFps(detail.fps)}
+                    {detailQualityLabel ? ` · ${detailQualityLabel}` : ""}
                   </span>
                 </div>
 
-                {/* Metrics grid */}
-                <div className="mt-3.5 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                {/* Metrics grid (3 crisp summary stats) */}
+                <div className="mt-3.5 grid grid-cols-3 gap-3">
                   <div className="rounded-lg border border-line bg-surface-elevated p-2.5">
                     <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
                       <Clock className="h-3.5 w-3.5" />
-                      <span>录制总时长</span>
+                      <span>录制时长</span>
                     </div>
                     <div className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-ink">
                       {formatDurationMs(detail.duration_ms)}
@@ -1012,25 +1117,26 @@ export function LibraryPage() {
                       <span>切片数量</span>
                     </div>
                     <div className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-ink">
-                      {detail.clips.length} 段 ({formatBytes(detail.clips_size_bytes)})
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-line bg-surface-elevated p-2.5">
-                    <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
-                      <Layers className="h-3.5 w-3.5" />
-                      <span>母带分段</span>
-                    </div>
-                    <div className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-ink">
-                      {detail.raw_parts.length} 段
+                      {detail.clips.length} 个
+                      {detail.clips_size_bytes > 0
+                        ? ` (${formatBytes(detail.clips_size_bytes)})`
+                        : ""}
                     </div>
                   </div>
                   <div className="rounded-lg border border-line bg-surface-elevated p-2.5">
                     <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
                       <HardDrive className="h-3.5 w-3.5" />
-                      <span>母带占用</span>
+                      <span>空间占用</span>
                     </div>
-                    <div className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-ink">
-                      {detail.raw_purged ? "已释放" : formatBytes(detail.raw_size_bytes)}
+                    <div
+                      title={
+                        detail.raw_purged
+                          ? "原始录制文件已释放"
+                          : `切片 ${formatBytes(detail.clips_size_bytes)}，原始录制文件 ${formatBytes(detail.raw_size_bytes)}`
+                      }
+                      className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-ink"
+                    >
+                      {formatBytes(totalOccupiedBytes)}
                     </div>
                   </div>
                 </div>
@@ -1042,14 +1148,11 @@ export function LibraryPage() {
                   <h3 className="text-[13.5px] font-semibold text-ink">
                     本场切片（{detail.clips.length}）
                   </h3>
-                  <span className="font-mono text-[11.5px] text-ink-muted">
-                    目录：{detail.dir_rel_path}
-                  </span>
                 </div>
 
                 {detail.clips.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-line bg-surface-panel p-8 text-center text-[12.5px] text-ink-muted">
-                    该场次暂未导出切片文件
+                    这场直播还没有切片
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
@@ -1085,44 +1188,6 @@ export function LibraryPage() {
                   </div>
                 )}
               </section>
-
-              {/* Raw Parts Table (when present) */}
-              {detail.raw_parts.length > 0 ? (
-                <section className="space-y-2.5">
-                  <h3 className="text-[13.5px] font-semibold text-ink">
-                    物理母带分段（{detail.raw_parts.length}）
-                  </h3>
-                  <div className="overflow-hidden rounded-xl border border-line bg-surface-panel shadow-sm">
-                    <table className="w-full text-left text-[12px]">
-                      <thead className="border-b border-line bg-surface-elevated text-[11px] text-ink-muted">
-                        <tr>
-                          <th className="px-3.5 py-2 font-medium">分段</th>
-                          <th className="px-3.5 py-2 font-medium">文件名</th>
-                          <th className="px-3.5 py-2 font-medium">逻辑区间</th>
-                          <th className="px-3.5 py-2 font-medium">时长</th>
-                          <th className="px-3.5 py-2 font-medium">体积</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-line font-mono tabular-nums text-ink-secondary">
-                        {detail.raw_parts.map((part) => (
-                          <tr key={part.id}>
-                            <td className="px-3.5 py-2">#{part.part_index}</td>
-                            <td className="px-3.5 py-2 text-ink">{part.file_name}</td>
-                            <td className="px-3.5 py-2">
-                              {formatDurationMs(part.logical_start_ms)} →{" "}
-                              {formatDurationMs(part.logical_end_ms)}
-                            </td>
-                            <td className="px-3.5 py-2">{formatDurationMs(part.duration_ms)}</td>
-                            <td className="px-3.5 py-2">
-                              {detail.raw_purged ? "已清理" : formatBytes(part.size_bytes)}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-              ) : null}
             </div>
           )}
         </main>
@@ -1148,7 +1213,7 @@ export function LibraryPage() {
         onReveal={handleRevealClip}
       />
 
-      {/* Built-in Range video playback modal (full-session master MP4 mode) */}
+      {/* Built-in Range video playback modal (full-session recording mode) */}
       <ClipPlayerModal
         mediaUrl={
           playingMaster && detail && isMasterReady
@@ -1160,13 +1225,9 @@ export function LibraryPage() {
             ? `${detail.id}-${masterMediaFingerprint}`
             : undefined
         }
-        title={detail ? `${detail.room_title || detail.room_id} · 整场母带` : "整场母带"}
-        subtitle={
-          detail
-            ? `${detail.master_mp4_name ?? "master.mp4"} · 时长 ${formatDurationMs(detail.duration_ms)}`
-            : undefined
-        }
-        badge="整场母带 MP4"
+        title={detail ? `${detail.room_title || detail.room_id} · 整场录像` : "整场录像"}
+        subtitle={detail ? `时长 ${formatDurationMs(detail.duration_ms)}` : undefined}
+        badge="整场录像"
         orientation={detail?.orientation ?? "landscape"}
         resolution={detailResolution}
         subtitleTarget={
@@ -1200,15 +1261,12 @@ export function LibraryPage() {
         }
       />
 
-      {/* Pure Subtitle Viewer Modal (when session subtitles exist without master MP4) */}
+      {/* Pure Subtitle Viewer Modal (when session subtitles exist without full recording) */}
       <SubtitleViewerModal
         open={viewingMasterSubtitles && Boolean(detail)}
         title={detail ? `${detail.room_title || detail.room_id} · 整场字幕` : "整场字幕"}
-        subtitle={
-          detail
-            ? `尚未导出母带 MP4，基于原始母带分段识别 · 时长 ${formatDurationMs(detail.duration_ms)}`
-            : undefined
-        }
+        subtitle={detail ? `时长 ${formatDurationMs(detail.duration_ms)}` : undefined}
+        badge="整场字幕"
         target={
           detail
             ? {

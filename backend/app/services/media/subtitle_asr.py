@@ -186,12 +186,14 @@ async def extract_audio_16k_pcm(
     for p in media_paths:
         resolved = p.resolve()
         if not resolved.is_file() or resolved.stat().st_size <= 0:
-            raise SubtitleAsrError(f"音频源文件不存在或为空：{p.name}")
+            log.warning("Missing or empty media file for subtitle extraction: %s", p)
+            raise SubtitleAsrError("找不到对应的视频文件，无法识别字幕")
         valid_paths.append(resolved)
 
     ffmpeg_bin = ffmpeg_path or detect_ffmpeg()
     if ffmpeg_bin is None:
-        raise SubtitleAsrError("未检测到 FFmpeg，无法抽取音频进行字幕识别")
+        log.warning("ffmpeg binary not found for subtitle extraction (dev: brew install ffmpeg)")
+        raise SubtitleAsrError("视频处理组件缺失，请重新安装 LiveCut")
 
     with tempfile.TemporaryDirectory(prefix="lsc_asr_audio_") as tmp_dir:
         if len(valid_paths) == 1:
@@ -255,16 +257,20 @@ async def extract_audio_16k_pcm(
             )
         except TimeoutError as exc:
             await _reap_process(proc)
-            raise SubtitleAsrError(f"FFmpeg 抽取音频超时（>{timeout_sec:g}s）") from exc
+            log.warning("FFmpeg audio extraction timed out after %gs", timeout_sec)
+            raise SubtitleAsrError("音频提取超时，请稍后重试") from exc
         except BaseException:
             await _reap_process(proc)
             raise
 
     if proc.returncode != 0:
         err_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-        raise SubtitleAsrError(
-            f"FFmpeg 抽取音频失败 (rc={proc.returncode}): {err_text or 'unknown error'}"
+        log.warning(
+            "FFmpeg audio extraction failed (rc=%s): %s",
+            proc.returncode,
+            err_text or "unknown error",
         )
+        raise SubtitleAsrError("音频提取失败，请检查视频文件后重试")
 
     return stdout_bytes
 
@@ -606,12 +612,16 @@ def check_asr_environment(models_dir: Path, model_name: str) -> ToolCheckModel:
             for name, ok in (("mlx-audio", has_mlx_audio), ("numpy", has_numpy))
             if not ok
         ]
+        log.debug(
+            "Optional local ASR dependencies missing (%s); dev install: make install-asr",
+            ", ".join(missing),
+        )
         return ToolCheckModel(
             ok=False,
             path=str(models_dir),
             version=model_name,
             meets_minimum=False,
-            message=f"未安装可选本地字幕依赖（缺少 {', '.join(missing)}），请运行 make install-asr",
+            message="本机字幕组件暂不可用，请更新到最新版本后重试",
         )
 
     if not models_dir.is_dir():
@@ -620,7 +630,7 @@ def check_asr_environment(models_dir: Path, model_name: str) -> ToolCheckModel:
             path=str(models_dir),
             version=model_name,
             meets_minimum=False,
-            message=f"本地字幕模型目录不存在：{models_dir}",
+            message="自动字幕组件尚未下载，可在「设置 → 自动字幕」一键下载",
         )
 
     if not is_valid_qwen_model_dir(model_dir):
@@ -629,15 +639,10 @@ def check_asr_environment(models_dir: Path, model_name: str) -> ToolCheckModel:
             path=str(model_dir),
             version=model_name,
             meets_minimum=False,
-            message=f"未检测到 {model_name} 模型权重（请检查目录：{models_dir}）",
+            message="自动字幕组件尚未下载，可在「设置 → 自动字幕」一键下载",
         )
 
-    if has_ort and has_vad_file:
-        msg = f"就绪：{model_name}（MLX）+ Silero VAD"
-    elif not has_ort:
-        msg = f"就绪：{model_name}（MLX；缺少 onnxruntime，将使用能量切句兜底）"
-    else:
-        msg = f"就绪：{model_name}（MLX；未找到 {SILERO_VAD_FILENAME}，将使用能量切句兜底）"
+    msg = "自动字幕已就绪" if has_ort and has_vad_file else "自动字幕已就绪（基础断句模式）"
 
     return ToolCheckModel(
         ok=True,
@@ -696,13 +701,12 @@ class MlxQwenTranscriber:
         if self._model is not None:
             return
         if not is_valid_qwen_model_dir(self.model_dir):
-            raise SubtitleAsrError(f"未找到本地 ASR 模型权重：{self.model_dir}")
+            raise SubtitleAsrError("自动字幕组件尚未下载，可在「设置 → 自动字幕」一键下载")
         try:
             stt_mod = importlib.import_module("mlx_audio.stt")
         except Exception as exc:  # noqa: BLE001
-            raise SubtitleAsrError(
-                f"mlx-audio 不可用（请运行 make install-asr）：{exc}"
-            ) from exc
+            log.warning("Failed to import mlx_audio.stt (dev: make install-asr): %s", exc)
+            raise SubtitleAsrError("本机字幕组件暂不可用，请更新到最新版本后重试") from exc
         log.info("Loading local MLX Qwen3-ASR model from %s", self.model_dir)
         self._model = stt_mod.load(str(self.model_dir))
 
@@ -1049,6 +1053,21 @@ class SubtitleWorker:
         key = (target_kind, target_id)
         return key in self._pending_keys or key == self._active_key
 
+    @property
+    def has_active_jobs(self) -> bool:
+        return (
+            self._active_key is not None
+            or bool(self._pending_keys)
+            or not self._idle_event.is_set()
+        )
+
+    async def unload_if_idle(self) -> bool:
+        """Unload resident MLX weights immediately when no subtitle jobs are active."""
+        if self.has_active_jobs:
+            return False
+        await asyncio.to_thread(self._unload_model_sync)
+        return True
+
     def _ensure_started(self) -> None:
         if self._worker_task is None or self._worker_task.done():
             loop = asyncio.get_running_loop()
@@ -1187,7 +1206,12 @@ class SubtitleWorker:
                 job.target_id,
                 exc,
             )
-            await self._emit(SubtitleJobResult(job=job, status="failed", error=str(exc)))
+            user_err = (
+                str(exc)
+                if isinstance(exc, SubtitleAsrError)
+                else "字幕识别失败，请点击重试"
+            )
+            await self._emit(SubtitleJobResult(job=job, status="failed", error=user_err))
             return
 
         await self._emit(

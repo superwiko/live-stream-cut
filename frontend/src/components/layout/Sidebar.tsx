@@ -1,4 +1,5 @@
 import {
+  ArrowUpCircle,
   Clapperboard,
   FolderKanban,
   PanelLeftClose,
@@ -6,7 +7,7 @@ import {
   Settings,
 } from "lucide-react";
 
-import { cn } from "@/lib/format";
+import { cn, formatDurationMs } from "@/lib/format";
 import { useRecorderStore } from "@/store/useRecorderStore";
 
 export type NavTab = "studio" | "library" | "settings";
@@ -22,15 +23,17 @@ interface SidebarProps {
   collapsed: boolean;
   onToggleCollapse: () => void;
   updateBadge?: SidebarUpdateBadge | null;
+  onOpenUpdateModal?: () => void;
 }
 
 const PRIMARY_ITEMS: ReadonlyArray<{
   id: NavTab;
   label: string;
+  shortcut: string;
   icon: typeof Clapperboard;
 }> = [
-  { id: "studio", label: "录制工作台", icon: Clapperboard },
-  { id: "library", label: "素材与场次库", icon: FolderKanban },
+  { id: "studio", label: "录制", shortcut: "⌘1", icon: Clapperboard },
+  { id: "library", label: "素材库", shortcut: "⌘2", icon: FolderKanban },
 ];
 
 export function Sidebar({
@@ -39,9 +42,13 @@ export function Sidebar({
   collapsed,
   onToggleCollapse,
   updateBadge,
+  onOpenUpdateModal,
 }: SidebarProps) {
   const mode = useRecorderStore((s) => s.mode);
   const connectionState = useRecorderStore((s) => s.connection_state);
+  const recordState = useRecorderStore((s) => s.record_state);
+  const elapsedMs = useRecorderStore((s) => s.elapsed_ms);
+  const isRecording = recordState === "recording";
 
   return (
     <aside
@@ -59,22 +66,19 @@ export function Sidebar({
         )}
       >
         {!collapsed ? (
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 items-center gap-2.5">
             <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-zinc-900 text-white shadow-sm">
               <Clapperboard className="h-4 w-4" />
             </div>
-            <div className="min-w-0 leading-tight">
-              <div className="flex items-center gap-1.5">
-                <span className="truncate text-[13.5px] font-semibold tracking-tight text-ink">
-                  LiveCut
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate text-[14px] font-semibold tracking-tight text-ink">
+                LiveCut
+              </span>
+              {mode === "sim" ? (
+                <span className="rounded bg-amber-100 px-1 py-0.5 font-mono text-[9.5px] font-semibold uppercase text-amber-800">
+                  SIM
                 </span>
-                {mode === "sim" ? (
-                  <span className="rounded bg-amber-100 px-1 py-0.5 font-mono text-[9.5px] font-semibold uppercase text-amber-800">
-                    SIM
-                  </span>
-                ) : null}
-              </div>
-              <div className="truncate text-[10.5px] text-ink-muted">原画录制 · 切片</div>
+              ) : null}
             </div>
           </div>
         ) : null}
@@ -82,7 +86,7 @@ export function Sidebar({
           type="button"
           onClick={onToggleCollapse}
           data-testid="btn-sidebar-toggle"
-          title={collapsed ? "展开侧栏" : "收起侧栏"}
+          title={collapsed ? "展开侧栏 (⌘B)" : "收起侧栏 (⌘B)"}
           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink"
         >
           {collapsed ? (
@@ -98,7 +102,12 @@ export function Sidebar({
         {PRIMARY_ITEMS.map((item) => {
           const Icon = item.icon;
           const active = activeTab === item.id;
-          const showLiveDot = item.id === "studio" && connectionState === "previewing";
+          const showRecordingStatus = item.id === "studio" && isRecording;
+          const showLiveDot =
+            item.id === "studio" && !isRecording && connectionState === "previewing";
+          const itemTitle = showRecordingStatus
+            ? `${item.label}中 ${formatDurationMs(elapsedMs)} (${item.shortcut})`
+            : `${item.label} (${item.shortcut})`;
 
           return (
             <button
@@ -106,7 +115,7 @@ export function Sidebar({
               type="button"
               data-testid={`nav-${item.id}`}
               onClick={() => onSelectTab(item.id)}
-              title={collapsed ? item.label : undefined}
+              title={itemTitle}
               className={cn(
                 "relative flex w-full items-center rounded-lg text-[13px] font-medium transition-colors",
                 collapsed ? "h-9 justify-center px-0" : "h-9 gap-2.5 px-2.5",
@@ -117,7 +126,25 @@ export function Sidebar({
             >
               <Icon className="h-[16px] w-[16px] shrink-0" />
               {!collapsed ? <span className="truncate">{item.label}</span> : null}
-              {showLiveDot ? (
+              {showRecordingStatus ? (
+                collapsed ? (
+                  <span
+                    data-testid="sidebar-recording-indicator"
+                    className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-red-500 animate-pulse"
+                  />
+                ) : (
+                  <span
+                    data-testid="sidebar-recording-indicator"
+                    className={cn(
+                      "ml-auto inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] font-semibold tabular-nums",
+                      active ? "text-red-400" : "text-red-600"
+                    )}
+                  >
+                    <span className="h-2 w-2 shrink-0 rounded-full bg-red-500 animate-pulse" />
+                    <span>{formatDurationMs(elapsedMs)}</span>
+                  </span>
+                )
+              ) : showLiveDot ? (
                 <span
                   className={cn(
                     "h-2 w-2 shrink-0 rounded-full bg-emerald-400",
@@ -130,19 +157,71 @@ export function Sidebar({
         })}
       </nav>
 
-      {/* Bottom fixed Settings */}
-      <div className="border-t border-line p-2">
+      {/* Bottom fixed Update CTA + Settings */}
+      <div className="space-y-1 border-t border-line p-2">
+        {updateBadge ? (
+          <button
+            type="button"
+            data-testid="sidebar-update-badge"
+            onClick={() => onOpenUpdateModal?.()}
+            title={updateBadge.title}
+            className={cn(
+              "relative flex w-full items-center rounded-lg border text-[12.5px] font-medium transition-colors",
+              collapsed ? "h-9 justify-center px-0" : "h-9 gap-2 px-2.5",
+              updateBadge.kind === "ready"
+                ? "border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                : updateBadge.kind === "downloading"
+                  ? "border-sky-200 bg-sky-50 text-sky-800 hover:bg-sky-100"
+                  : "border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100"
+            )}
+          >
+            <ArrowUpCircle className="h-[16px] w-[16px] shrink-0" />
+            {!collapsed ? (
+              <>
+                <span className="truncate">立即更新</span>
+                <span
+                  className={cn(
+                    "ml-auto inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+                    updateBadge.kind === "downloading"
+                      ? "bg-sky-100 text-sky-700"
+                      : "bg-emerald-100 text-emerald-700"
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "h-1.5 w-1.5 rounded-full",
+                      updateBadge.kind === "downloading"
+                        ? "animate-pulse bg-sky-500"
+                        : "bg-emerald-500"
+                    )}
+                  />
+                  <span>
+                    {updateBadge.kind === "ready"
+                      ? "待重启"
+                      : updateBadge.kind === "downloading"
+                        ? "下载中"
+                        : "新版本"}
+                  </span>
+                </span>
+              </>
+            ) : (
+              <span
+                className={cn(
+                  "absolute right-1.5 top-1.5 h-2 w-2 rounded-full",
+                  updateBadge.kind === "downloading"
+                    ? "animate-pulse bg-sky-500"
+                    : "bg-emerald-500"
+                )}
+              />
+            )}
+          </button>
+        ) : null}
+
         <button
           type="button"
           data-testid="nav-settings"
           onClick={() => onSelectTab("settings")}
-          title={
-            collapsed
-              ? updateBadge
-                ? `设置 · ${updateBadge.title}`
-                : "设置"
-              : updateBadge?.title
-          }
+          title="设置 (⌘3)"
           className={cn(
             "relative flex w-full items-center rounded-lg text-[13px] font-medium transition-colors",
             collapsed ? "h-9 justify-center px-0" : "h-9 gap-2.5 px-2.5",
@@ -153,37 +232,6 @@ export function Sidebar({
         >
           <Settings className="h-[16px] w-[16px] shrink-0" />
           {!collapsed ? <span className="truncate">设置</span> : null}
-          {updateBadge ? (
-            !collapsed && updateBadge.kind === "ready" ? (
-              <span
-                data-testid="sidebar-update-badge"
-                title={updateBadge.title}
-                className={cn(
-                  "ml-auto inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium",
-                  activeTab === "settings"
-                    ? "bg-emerald-500/20 text-emerald-300"
-                    : "bg-emerald-100 text-emerald-800"
-                )}
-              >
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                <span>待重启</span>
-              </span>
-            ) : (
-              <span
-                data-testid="sidebar-update-badge"
-                title={updateBadge.title}
-                className={cn(
-                  "h-2 w-2 shrink-0 rounded-full",
-                  collapsed ? "absolute right-1.5 top-1.5" : "ml-auto",
-                  updateBadge.kind === "ready"
-                    ? "bg-emerald-500"
-                    : updateBadge.kind === "downloading"
-                      ? "animate-pulse bg-sky-500"
-                      : "bg-amber-500"
-                )}
-              />
-            )
-          ) : null}
         </button>
       </div>
     </aside>

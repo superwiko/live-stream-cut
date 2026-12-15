@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  ChevronDown,
   Circle,
   Film,
   Flag,
@@ -23,15 +24,38 @@ import { ClipCard } from "@/components/clips/ClipCard";
 import { AdaptiveLivePlayer } from "@/components/video/AdaptiveLivePlayer";
 import { ClipPlayerModal } from "@/components/video/ClipPlayerModal";
 import { api, ApiError } from "@/lib/api";
-import {
-  cn,
-  formatBitrate,
-  formatDurationMs,
-  formatFps,
-} from "@/lib/format";
+import { cn, formatBitrate, formatDurationMs } from "@/lib/format";
 import { useRecorderStore } from "@/store/useRecorderStore";
 import { toast } from "@/store/useToastStore";
 import type { Clip, SavedRoom } from "@/types/api";
+
+const QUALITY_LABEL_MAP: Record<string, string> = {
+  ORIGIN: "原画",
+  FULL_HD1: "蓝光",
+  HD1: "超清",
+  SD1: "高清",
+  SD2: "标清",
+  SNIFFED: "高清",
+};
+
+function formatQualityLabel(label: string | null | undefined): string | null {
+  if (!label) return null;
+  const key = label.trim().toUpperCase();
+  if (!key) return null;
+  return QUALITY_LABEL_MAP[key] ?? label.trim();
+}
+
+function formatResolutionTier(width: number, height: number): string | null {
+  const shortEdge = Math.min(width, height);
+  if (!Number.isFinite(shortEdge) || shortEdge <= 0) return null;
+  return `${shortEdge}p`;
+}
+
+function formatFpsCn(fps: number): string | null {
+  if (!Number.isFinite(fps) || fps <= 0) return null;
+  const rounded = Math.round(fps);
+  return Math.abs(fps - rounded) < 0.05 ? `${rounded} 帧` : `${fps.toFixed(1)} 帧`;
+}
 
 function isEditableElement(node: EventTarget | null): boolean {
   if (!(node instanceof HTMLElement)) return false;
@@ -80,10 +104,12 @@ export function StudioPage() {
   const removeClip = useRecorderStore((s) => s.removeClip);
 
   const [roomInput, setRoomInput] = useState("");
-  const [selectedRoomId, setSelectedRoomId] = useState("");
+  const [moreRoomsOpen, setMoreRoomsOpen] = useState(false);
+  const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [playingClipId, setPlayingClipId] = useState<string | null>(null);
 
+  const moreRoomsRef = useRef<HTMLDivElement | null>(null);
   const lastCutAtRef = useRef<number>(0);
   const cutInFlightRef = useRef<boolean>(false);
   const resetInFlightRef = useRef<boolean>(false);
@@ -91,6 +117,41 @@ export function StudioPage() {
   const isConnected = connectionState === "previewing" || connectionState === "reconnecting";
   const isConnecting = connectionState === "connecting";
   const isRecording = recordState === "recording";
+
+  useEffect(() => {
+    if (!isRecording && confirmDisconnectOpen) {
+      setConfirmDisconnectOpen(false);
+    }
+  }, [isRecording, confirmDisconnectOpen]);
+
+  useEffect(() => {
+    if (!moreRoomsOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (moreRoomsRef.current && !moreRoomsRef.current.contains(e.target as Node)) {
+        setMoreRoomsOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMoreRoomsOpen(false);
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [moreRoomsOpen]);
+
+  useEffect(() => {
+    if (!confirmDisconnectOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setConfirmDisconnectOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [confirmDisconnectOpen]);
 
   const playingClip = playingClipId ? clips.find((c) => c.id === playingClipId) ?? null : null;
 
@@ -109,7 +170,7 @@ export function StudioPage() {
       await queryClient.invalidateQueries({ queryKey: ["rooms"] });
       const snap = await api.session.snapshot().catch(() => null);
       if (snap) applySnapshot(snap);
-      toast.success("直播间已连接，已锁定最高画质流");
+      toast.success("已连接直播间");
     },
     onError: (err) => {
       setActionError(err instanceof ApiError ? err.detail : "连接直播间失败，请稍后重试");
@@ -120,6 +181,7 @@ export function StudioPage() {
     mutationFn: () => api.session.disconnect(),
     onMutate: () => {
       setActionError(null);
+      setConfirmDisconnectOpen(false);
     },
     onSuccess: (snapshot) => {
       setPlayingClipId(null);
@@ -141,7 +203,7 @@ export function StudioPage() {
       setPlayingClipId(null);
       applySnapshot(res.snapshot);
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      toast.success("已开始无损录制，可按 C / Space 随时切片");
+      toast.success("已开始录制，按 C 或空格随时切片");
     },
     onError: (err) => {
       const msg = err instanceof ApiError ? err.detail : "开始录制失败";
@@ -160,10 +222,10 @@ export function StudioPage() {
       if (res.tail_clip) {
         upsertClipLocal(res.tail_clip);
         toast.success(
-          `已停止录制，已自动导出尾段 #${String(res.tail_clip.seq_no).padStart(3, "0")}`
+          `已停止录制，最后一段已自动保存为切片 #${String(res.tail_clip.seq_no).padStart(3, "0")}`
         );
       } else {
-        toast.info("已停止录制，本场切片已保留在右侧抽屉");
+        toast.info("已停止录制，本场切片在右侧列表");
       }
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       void queryClient.invalidateQueries({ queryKey: ["session-detail", res.session_id] });
@@ -175,13 +237,17 @@ export function StudioPage() {
     },
   });
 
+  const openStorageSettingsMutation = useMutation({
+    mutationFn: () => api.settings.openStorageSettings(),
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "无法打开系统储存空间设置");
+    },
+  });
+
   const cutMutation = useMutation({
     mutationFn: () => api.session.cut(),
     onSuccess: (clip) => {
       upsertClipLocal(clip);
-      toast.success(
-        `已切出 #${String(clip.seq_no).padStart(3, "0")}（${formatDurationMs(clip.duration_ms)}），后台导出中…`
-      );
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
     },
     onError: (err) => {
@@ -200,7 +266,7 @@ export function StudioPage() {
     mutationFn: () => api.session.resetCursor(),
     onSuccess: (res) => {
       applyMarkAdded({ mark: res.mark, cursor_ms: res.cursor_ms });
-      toast.info(`已跳过当前段，起点推进至 ${formatDurationMs(res.cursor_ms)}`);
+      toast.info(`已重置起点，下一个切片从 ${formatDurationMs(res.cursor_ms)} 开始`);
     },
     onError: (err) => {
       toast.error(err instanceof ApiError ? err.detail : "重置起点失败");
@@ -253,9 +319,9 @@ export function StudioPage() {
   }, [resetCursorMutation]);
 
   // Global keyboard shortcuts (SPEC 6 #2):
-  // Active ONLY when recording and ClipPlayerModal is NOT open.
+  // Active ONLY when recording and modals are NOT open.
   useEffect(() => {
-    if (!isRecording || playingClipId !== null) return;
+    if (!isRecording || playingClipId !== null || confirmDisconnectOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || e.isComposing || e.keyCode === 229) {
@@ -295,7 +361,7 @@ export function StudioPage() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isRecording, playingClipId, triggerCut, triggerResetCursor]);
+  }, [isRecording, playingClipId, confirmDisconnectOpen, triggerCut, triggerResetCursor]);
 
   const handleConnectSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -307,23 +373,23 @@ export function StudioPage() {
   const handleQuickSimConnect = (ref: "sim:portrait" | "sim:landscape") => {
     if (connectMutation.isPending || isConnecting) return;
     setRoomInput(ref);
-    setSelectedRoomId("");
     connectMutation.mutate(ref);
-  };
-
-  const handleSavedRoomChange = (value: string) => {
-    setSelectedRoomId(value);
-    const found = roomsQuery.data?.find((r) => r.room_id === value);
-    if (found) {
-      setRoomInput(found.room_ref);
-    }
   };
 
   const handleQuickSavedRoomConnect = (room: SavedRoom) => {
     if (connectMutation.isPending || isConnecting) return;
+    setMoreRoomsOpen(false);
     setRoomInput(room.room_ref);
-    setSelectedRoomId(room.room_id);
     connectMutation.mutate(room.room_ref);
+  };
+
+  const handleDisconnectClick = () => {
+    if (disconnectMutation.isPending) return;
+    if (isRecording) {
+      setConfirmDisconnectOpen(true);
+      return;
+    }
+    disconnectMutation.mutate();
   };
 
   const handleToggleRecord = () => {
@@ -407,7 +473,30 @@ export function StudioPage() {
 
   const streamResolution = stream ? `${stream.display_width}×${stream.display_height}` : undefined;
   const streamOrientation = stream?.orientation ?? "landscape";
-  const quickRooms = (roomsQuery.data ?? []).slice(0, 6);
+  const allRooms = roomsQuery.data ?? [];
+  const quickRooms = allRooms.slice(0, 6);
+  const extraRooms = allRooms.slice(6);
+
+  const liveBitrate = bitrateBps > 0 ? bitrateBps : stream?.bitrate_bps ?? 0;
+  const qualitySummary = stream
+    ? [
+        stream.orientation === "portrait" ? "竖屏" : "横屏",
+        formatResolutionTier(stream.display_width, stream.display_height),
+        formatFpsCn(stream.fps),
+        formatQualityLabel(stream.quality_label),
+      ]
+        .filter((part): part is string => Boolean(part))
+        .join(" · ")
+    : "";
+  const qualityTooltip = stream
+    ? [
+        `分辨率 ${stream.display_width}×${stream.display_height}`,
+        `编码 ${(stream.video_codec || "未知").toUpperCase()}`,
+        liveBitrate > 0 ? `码率 ${formatBitrate(liveBitrate)}` : null,
+      ]
+        .filter((part): part is string => Boolean(part))
+        .join(" · ")
+    : undefined;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface-app">
@@ -420,25 +509,6 @@ export function StudioPage() {
               className="flex flex-wrap items-center gap-2"
               data-testid="connect-bar"
             >
-            {/* Saved rooms quick-select */}
-            <div className="relative shrink-0">
-              <select
-                aria-label="常用直播间快选"
-                data-testid="select-saved-room"
-                value={selectedRoomId}
-                onChange={(e) => handleSavedRoomChange(e.target.value)}
-                disabled={busyConnecting}
-                className="h-9 max-w-[180px] rounded-lg border border-line bg-surface-elevated pl-2.5 pr-7 text-[12.5px] font-medium text-ink outline-none transition-colors hover:border-line-strong focus:border-accent disabled:opacity-60"
-              >
-                <option value="">常用直播间…</option>
-                {(roomsQuery.data ?? []).map((room) => (
-                  <option key={room.room_id} value={room.room_id}>
-                    {room.name || room.room_id}
-                  </option>
-                ))}
-              </select>
-            </div>
-
             {/* Room URL / ID input */}
             <div className="relative min-w-[240px] flex-1">
               <Link2 className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
@@ -446,10 +516,7 @@ export function StudioPage() {
                 type="text"
                 data-testid="input-room-ref"
                 value={roomInput}
-                onChange={(e) => {
-                  setRoomInput(e.target.value);
-                  if (selectedRoomId) setSelectedRoomId("");
-                }}
+                onChange={(e) => setRoomInput(e.target.value)}
                 disabled={busyConnecting}
                 placeholder={
                   mode === "sim"
@@ -470,7 +537,7 @@ export function StudioPage() {
               {busyConnecting ? (
                 <>
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  <span>侦察连接中…</span>
+                  <span>正在连接…</span>
                 </>
               ) : (
                 <>
@@ -510,16 +577,34 @@ export function StudioPage() {
 
             {/* Disk indicator even when idle (if hydrated) */}
             {diskFreeGb > 0 ? (
-              <div
-                className={cn(
-                  "ml-auto hidden items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium tabular-nums lg:inline-flex",
-                  diskWarning
-                    ? "border-amber-300 bg-amber-50 text-amber-800"
-                    : "border-line bg-surface-elevated text-ink-secondary"
-                )}
-              >
-                <HardDrive className="h-3.5 w-3.5 shrink-0" />
-                <span>可用 {diskFreeGb.toFixed(1)} GB</span>
+              <div className="ml-auto hidden items-center gap-1.5 lg:inline-flex">
+                <div
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium tabular-nums",
+                    diskWarning
+                      ? "border-amber-300 bg-amber-50 text-amber-800"
+                      : "border-line bg-surface-elevated text-ink-secondary"
+                  )}
+                  title={diskWarning ? "磁盘剩余空间较低，请及时清理" : "录像保存位置剩余空间"}
+                >
+                  {diskWarning ? (
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                  ) : (
+                    <HardDrive className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                  )}
+                  <span>剩余 {diskFreeGb.toFixed(1)} GB</span>
+                </div>
+                {diskWarning ? (
+                  <button
+                    type="button"
+                    data-testid="btn-studio-open-storage"
+                    disabled={openStorageSettingsMutation.isPending}
+                    onClick={() => openStorageSettingsMutation.mutate()}
+                    className="inline-flex h-7 items-center rounded-lg border border-amber-300 bg-white px-2.5 text-[11.5px] font-medium text-amber-900 transition-colors hover:bg-amber-50 disabled:opacity-50"
+                  >
+                    清理空间
+                  </button>
+                ) : null}
               </div>
             ) : null}
             </form>
@@ -530,7 +615,7 @@ export function StudioPage() {
                 data-testid="quick-rooms-bar"
                 className="flex flex-wrap items-center gap-1.5"
               >
-                <span className="text-[11.5px] font-medium text-ink-muted">常用一键直连：</span>
+                <span className="text-[11.5px] font-medium text-ink-muted">最近：</span>
                 {quickRooms.map((room) => (
                   <button
                     key={room.room_id}
@@ -538,13 +623,46 @@ export function StudioPage() {
                     data-testid={`btn-quick-room-${room.room_id}`}
                     disabled={busyConnecting}
                     onClick={() => handleQuickSavedRoomConnect(room)}
-                    title={`一键直连 ${room.name || room.room_id}（${room.room_ref}）`}
+                    title={`连接 ${room.name || room.room_id}`}
                     className="inline-flex h-6 max-w-[180px] items-center gap-1 rounded-full border border-line bg-surface-elevated px-2.5 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-zinc-400 hover:bg-white hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <PlugZap className="h-3 w-3 shrink-0 text-ink-muted" />
                     <span className="truncate">{room.name || room.room_id}</span>
                   </button>
                 ))}
+                {extraRooms.length > 0 ? (
+                  <div ref={moreRoomsRef} className="relative">
+                    <button
+                      type="button"
+                      data-testid="btn-more-rooms"
+                      disabled={busyConnecting}
+                      onClick={() => setMoreRoomsOpen((v) => !v)}
+                      className="inline-flex h-6 items-center gap-1 rounded-full border border-line bg-surface-elevated px-2.5 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-zinc-400 hover:bg-white hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <span>更多…</span>
+                      <ChevronDown className="h-3 w-3 shrink-0 text-ink-muted" />
+                    </button>
+                    {moreRoomsOpen ? (
+                      <div
+                        data-testid="more-rooms-popover"
+                        className="absolute left-0 top-full z-30 mt-1.5 w-60 max-h-64 overflow-y-auto rounded-xl border border-line bg-surface-panel p-1.5 shadow-lg"
+                      >
+                        {extraRooms.map((room) => (
+                          <button
+                            key={room.room_id}
+                            type="button"
+                            disabled={busyConnecting}
+                            onClick={() => handleQuickSavedRoomConnect(room)}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink"
+                          >
+                            <PlugZap className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                            <span className="truncate">{room.name || room.room_id}</span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -574,18 +692,14 @@ export function StudioPage() {
                 ) : null}
               </div>
 
-              {stream ? (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-elevated px-2 py-0.5 font-mono text-[11.5px] font-medium tabular-nums text-ink-secondary">
-                    {stream.orientation === "portrait" ? "竖屏" : "横屏"} ·{" "}
-                    {stream.display_width}×{stream.display_height} · {formatFps(stream.fps)} ·{" "}
-                    {(stream.video_codec || "—").toUpperCase()}
-                    {stream.quality_label ? ` · ${stream.quality_label.toUpperCase()}` : ""}
-                  </span>
-                  <span className="hidden rounded-md border border-line bg-surface-elevated px-2 py-0.5 font-mono text-[11.5px] tabular-nums text-ink-secondary xl:inline-flex">
-                    {formatBitrate(bitrateBps > 0 ? bitrateBps : stream.bitrate_bps)}
-                  </span>
-                </div>
+              {stream && qualitySummary ? (
+                <span
+                  data-testid="stream-quality-summary"
+                  title={qualityTooltip}
+                  className="inline-flex items-center rounded-md border border-line bg-surface-elevated px-2 py-0.5 text-[11.5px] font-medium tabular-nums text-ink-secondary"
+                >
+                  {qualitySummary}
+                </span>
               ) : null}
             </div>
 
@@ -599,7 +713,7 @@ export function StudioPage() {
                     ? "border-amber-300 bg-amber-50 text-amber-800"
                     : "border-line bg-surface-elevated text-ink-secondary"
                 )}
-                title={diskWarning ? "磁盘可用空间低于告警阈值，请及时清理" : "录制目录可用磁盘空间"}
+                title={diskWarning ? "磁盘剩余空间较低，请及时清理" : "录像保存位置剩余空间"}
               >
                 {diskWarning ? (
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
@@ -608,6 +722,17 @@ export function StudioPage() {
                 )}
                 <span>剩余 {diskFreeGb.toFixed(1)} GB</span>
               </div>
+              {diskWarning ? (
+                <button
+                  type="button"
+                  data-testid="btn-studio-open-storage"
+                  disabled={openStorageSettingsMutation.isPending}
+                  onClick={() => openStorageSettingsMutation.mutate()}
+                  className="inline-flex h-8 items-center rounded-lg border border-amber-300 bg-white px-2.5 text-[12px] font-medium text-amber-900 transition-colors hover:bg-amber-50 disabled:opacity-50"
+                >
+                  清理空间
+                </button>
+              ) : null}
 
               {mode === "sim" ? (
                 <button
@@ -626,15 +751,20 @@ export function StudioPage() {
                 type="button"
                 data-testid="btn-disconnect"
                 disabled={disconnectMutation.isPending}
-                onClick={() => disconnectMutation.mutate()}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line-strong bg-white px-3 text-[12px] font-medium text-ink transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:opacity-50"
+                onClick={handleDisconnectClick}
+                className={cn(
+                  "inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium transition-colors disabled:opacity-50",
+                  isRecording
+                    ? "border-red-200 bg-red-50 text-red-700 hover:border-red-300 hover:bg-red-100"
+                    : "border-line-strong bg-white text-ink hover:border-red-300 hover:bg-red-50 hover:text-red-700"
+                )}
               >
                 {disconnectMutation.isPending ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <Unplug className="h-3.5 w-3.5" />
                 )}
-                <span>断开连接</span>
+                <span>{isRecording ? "停止录制并断开" : "断开连接"}</span>
               </button>
             </div>
           </div>
@@ -760,9 +890,9 @@ export function StudioPage() {
                   onClick={handleToggleRecord}
                   title={
                     isRecording
-                      ? "停止当前录制（将按设置自动导出尾段切片）"
+                      ? "停止当前录制，已录内容和最后一段会自动保存"
                       : isConnected
-                        ? "开启无损母带录制（预览画面 0 中断）"
+                        ? "开始录制当前直播（画面不会中断）"
                         : "请先连接直播间后再开始录制"
                   }
                   className={cn(
@@ -795,7 +925,7 @@ export function StudioPage() {
                   data-testid="btn-cut-clip"
                   disabled={!isRecording}
                   onClick={triggerCut}
-                  title="立即切出 [当前起点, 此刻] 并推进起点（快捷键 C 或 Space）"
+                  title="把从上一个起点到现在的内容存成一个切片（C 或空格）"
                   className={cn(
                     "inline-flex h-9 items-center gap-1.5 rounded-lg px-4 text-[12.5px] font-semibold transition-all disabled:cursor-not-allowed disabled:opacity-45",
                     isRecording
@@ -811,13 +941,13 @@ export function StudioPage() {
                   <span>立即切片</span>
                   <kbd
                     className={cn(
-                      "rounded border px-1 py-0.5 font-mono text-[10px] leading-none",
+                      "rounded border px-1.5 py-0.5 font-mono text-[10px] leading-none",
                       isRecording
                         ? "border-white/30 bg-white/15 text-white"
                         : "border-line bg-white text-ink-muted"
                     )}
                   >
-                    C
+                    C / 空格
                   </kbd>
                 </button>
 
@@ -826,7 +956,7 @@ export function StudioPage() {
                   data-testid="btn-reset-cursor"
                   disabled={!isRecording || resetCursorMutation.isPending}
                   onClick={triggerResetCursor}
-                  title="跳过当前无关区间，直接推进待切起点（快捷键 R）"
+                  title="重置当前切片起点，下一个切片从此刻开始"
                   className={cn(
                     "inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-[12.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45",
                     isRecording
@@ -910,7 +1040,7 @@ export function StudioPage() {
                             title={
                               isCut
                                 ? `切点 ${formatDurationMs(m.ts_ms)}`
-                                : `跳过起点 ${formatDurationMs(m.ts_ms)}`
+                                : `重置起点 ${formatDurationMs(m.ts_ms)}`
                             }
                             className="group/mark absolute top-1/2 z-10 -translate-x-1/2 -translate-y-1/2 cursor-default"
                           >
@@ -953,7 +1083,7 @@ export function StudioPage() {
                   </span>
                   <span className="inline-flex items-center gap-1">
                     <span className="h-2 w-2 rounded-full bg-amber-500" />
-                    跳过 ({marks.filter((m) => m.kind === "skip").length})
+                    重置起点 ({marks.filter((m) => m.kind === "skip").length})
                   </span>
                   {gaps.length > 0 ? (
                     <span className="inline-flex items-center gap-1 text-red-600">
@@ -965,10 +1095,10 @@ export function StudioPage() {
 
                 <span>
                   {isRecording
-                    ? "快捷键已启用：C / Space 立即切片 · R 重置起点（输入时自动屏蔽）"
+                    ? "快捷键：C 或空格 立即切片 · R 重置起点"
                     : isConnected
-                      ? "预览中点击「开始录制」无缝写入母带，画面 0 中断"
-                      : "连接直播间后进入原生画幅预览与实时切片"}
+                      ? "点击「开始录制」即可开始录制，画面不会中断"
+                      : "连接直播间后即可预览画面并实时切片"}
                 </span>
               </div>
             </div>
@@ -1032,21 +1162,75 @@ export function StudioPage() {
                 <div className="mb-2.5 flex h-10 w-10 items-center justify-center rounded-xl bg-surface-muted text-ink-muted">
                   <Scissors className="h-5 w-5" />
                 </div>
-                <p className="text-[13px] font-medium text-ink">
-                  {isRecording ? "录制中，随时点击「立即切片」" : "实时切片抽屉已就绪"}
-                </p>
+                <p className="text-[13px] font-medium text-ink">还没有切片</p>
                 <p className="mt-1.5 text-[12px] leading-relaxed text-ink-muted">
                   {isRecording
-                    ? "按 C 或 Space 立即异步切出 [起点, 此刻] 的无损 MP4，支持边录边回放与原地重命名。"
-                    : isConnected
-                      ? "点击左下角「开始录制」开启流式母带写入，切片将以倒序卡片实时呈现在此处。"
-                      : "连接直播间并开启录制后，所有实时切片将在此处自动呈现。"}
+                    ? "录制中随时按 C 或空格切片，切好的片段会出现在这里。"
+                    : "点击画面下方的「开始录制」，录制中随时按 C 或空格切片，切好的片段会出现在这里。"}
                 </p>
               </div>
             )}
           </div>
         </aside>
       </div>
+
+      {/* Confirm disconnect while recording modal */}
+      {confirmDisconnectOpen ? (
+        <div
+          data-testid="confirm-disconnect-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-disconnect-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          onClick={() => setConfirmDisconnectOpen(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-line bg-surface-panel p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-red-50 text-red-600">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <h2
+                  id="confirm-disconnect-title"
+                  className="text-[14.5px] font-semibold text-ink"
+                >
+                  正在录制中，确定要断开吗？
+                </h2>
+                <p className="mt-1.5 text-[12.5px] leading-relaxed text-ink-secondary">
+                  断开会停止本场录制，已录内容和最后一段会自动保存。
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                data-testid="btn-cancel-disconnect"
+                autoFocus
+                onClick={() => setConfirmDisconnectOpen(false)}
+                className="inline-flex h-8 items-center rounded-lg border border-line-strong bg-white px-3.5 text-[12.5px] font-medium text-ink transition-colors hover:bg-surface-elevated"
+              >
+                继续录制
+              </button>
+              <button
+                type="button"
+                data-testid="btn-confirm-disconnect"
+                disabled={disconnectMutation.isPending}
+                onClick={() => disconnectMutation.mutate()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-red-600 px-3.5 text-[12.5px] font-medium text-white shadow-sm transition-colors hover:bg-red-700 disabled:opacity-50"
+              >
+                {disconnectMutation.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : null}
+                <span>停止并断开</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* Built-in Range video playback modal */}
       <ClipPlayerModal

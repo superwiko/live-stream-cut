@@ -645,11 +645,13 @@ async def _default_download_dmg(
         client.stream("GET", url, headers={"User-Agent": "live-stream-cut-updater"}) as resp,
     ):
         if resp.status_code not in (200, 206):
-            raise RuntimeError(f"下载升级包失败（HTTP {resp.status_code}）")
+            log.warning("Update download returned HTTP %d from %s", resp.status_code, url)
+            raise RuntimeError("更新包下载失败，请检查网络后重试")
 
         ctype = (resp.headers.get("Content-Type") or "").lower()
         if ctype.startswith("text/html"):
-            raise RuntimeError("下载线路返回了非法的 HTML 页面")
+            log.warning("Update download returned HTML payload from %s", url)
+            raise RuntimeError("更新包下载失败，请检查网络后重试")
 
         total_bytes = _safe_int_or_none(resp.headers.get("Content-Length")) or 0
         downloaded_bytes = 0
@@ -679,7 +681,8 @@ async def _default_verify_dmg(dmg_path: Path, cancel_event: asyncio.Event) -> No
     if cancel_event.is_set():
         raise UpdateCancelledError("已取消更新校验")
     if rc != 0:
-        raise RuntimeError(f"DMG 镜像完整性校验失败：{err or f'exit code {rc}'}")
+        log.warning("hdiutil verify failed for %s (rc=%d): %s", dmg_path, rc, err)
+        raise RuntimeError("更新包下载不完整，已自动删除，请重试")
 
     mount_dir = dmg_path.parent / f".verify-mount-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     mount_dir.mkdir(parents=True, exist_ok=True)
@@ -696,7 +699,8 @@ async def _default_verify_dmg(dmg_path: Path, cancel_event: asyncio.Event) -> No
             timeout_sec=120.0,
         )
         if rc != 0:
-            raise RuntimeError(f"挂载 DMG 校验失败：{err or f'exit code {rc}'}")
+            log.warning("hdiutil attach verify failed for %s (rc=%d): %s", dmg_path, rc, err)
+            raise RuntimeError("更新包校验未通过，请重新下载")
         attached = True
 
         if cancel_event.is_set():
@@ -705,7 +709,7 @@ async def _default_verify_dmg(dmg_path: Path, cancel_event: asyncio.Event) -> No
         app_in_dmg = mount_dir / "LiveCut.app"
         binary_in_dmg = app_in_dmg / "Contents" / "MacOS" / "LiveCut"
         if not binary_in_dmg.is_file():
-            raise RuntimeError("安装包内缺少有效的 LiveCut.app 可执行文件")
+            raise RuntimeError("更新包校验未通过，请重新下载")
 
         rc, _out, err = await _run_command(
             "codesign",
@@ -716,7 +720,8 @@ async def _default_verify_dmg(dmg_path: Path, cancel_event: asyncio.Event) -> No
             timeout_sec=120.0,
         )
         if rc != 0:
-            raise RuntimeError(f"安装包签名校验失败：{err or f'exit code {rc}'}")
+            log.warning("codesign verify failed for %s (rc=%d): %s", app_in_dmg, rc, err)
+            raise RuntimeError("更新包签名校验未通过，请重新下载")
     finally:
         if attached:
             with contextlib.suppress(Exception):
@@ -735,6 +740,29 @@ def _default_spawn_update_helper(script_path: Path) -> None:
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+
+
+def prune_obsolete_update_packages(
+    updates_dir: Path,
+    *,
+    keep_names: set[str] | None = None,
+) -> int:
+    """Delete older update packages (.dmg / .tar.gz / .part), keeping only ``keep_names``."""
+    if not updates_dir.is_dir():
+        return 0
+    keeps = keep_names or set()
+    removed = 0
+    for entry in list(updates_dir.iterdir()):
+        if not entry.is_file() and not entry.is_symlink():
+            continue
+        if entry.name in keeps:
+            continue
+        lower = entry.name.lower()
+        if lower.endswith(".dmg") or lower.endswith(".tar.gz") or lower.endswith(".part"):
+            with contextlib.suppress(OSError):
+                entry.unlink()
+                removed += 1
+    return removed
 
 
 class AppUpdater:
@@ -795,8 +823,39 @@ class AppUpdater:
         self._events = events
 
     def set_latest_check(self, check: UpdateCheckResponse | None) -> UpdateInstallStatusModel:
-        """Record the latest update check result and emit an updated status event."""
+        """Record the latest update check result and drop any superseded staged package."""
         self._latest_check = check
+        if check is not None and self._state == "ready_to_restart":
+            is_newer_latest = False
+            if check.latest_version and self._target_version:
+                try:
+                    is_newer_latest = parse_semver(check.latest_version) > parse_semver(
+                        self._target_version
+                    )
+                except ValueError:
+                    is_newer_latest = (
+                        check.latest_version.strip().lstrip("vV")
+                        != self._target_version.strip().lstrip("vV")
+                    )
+            if not check.has_update or is_newer_latest:
+                if self._verified_artifact_path is not None:
+                    with contextlib.suppress(OSError):
+                        self._verified_artifact_path.unlink()
+                self._state = "idle"
+                self._target_version = None
+                self._asset_name = None
+                self._update_kind = None
+                self._source_label = None
+                self._downloaded_bytes = 0
+                self._total_bytes = 0
+                self._percent = 0.0
+                self._speed_bps = 0.0
+                self._message = ""
+                self._error = None
+                self._verified_artifact_path = None
+                self._verified_data_root = None
+                self._verified_url = None
+                self._verified_update_kind = None
         return self._emit_status(force=True)
 
     @property
@@ -903,8 +962,7 @@ class AppUpdater:
             self._total_bytes = 0
             self._percent = 0.0
             self._speed_bps = 0.0
-            pkg_label = "增量热更新包" if resolved_kind == "patch" else "新版本安装包"
-            self._message = f"正在准备下载{pkg_label}…"
+            self._message = "正在下载更新…"
             self._error = None
             self._active_part_path = updates_dir / f"{safe_asset}.part"
             self._verified_artifact_path = None
@@ -943,7 +1001,15 @@ class AppUpdater:
         if expected_sha256 is not None:
             actual_sha = await asyncio.to_thread(compute_file_sha256, artifact_path)
             if actual_sha != expected_sha256:
-                raise RuntimeError("更新包 SHA-256 校验不匹配")
+                log.warning(
+                    "Staged artifact SHA-256 mismatch for %s (expected=%s, actual=%s)",
+                    artifact_path,
+                    expected_sha256,
+                    actual_sha,
+                )
+                with contextlib.suppress(OSError):
+                    artifact_path.unlink()
+                raise RuntimeError("更新包下载不完整，已自动删除，请重试")
 
         if update_kind == "patch":
             await asyncio.to_thread(verify_patch_archive, artifact_path)
@@ -1002,26 +1068,28 @@ class AppUpdater:
         updates_dir = data_root / "updates"
         part_path = updates_dir / f"{safe_asset}.part"
         artifact_path = updates_dir / safe_asset
-        pkg_label = "增量热更新包" if update_kind == "patch" else "新版本安装包"
-
         def _on_progress(downloaded: int, total: int, speed_bps: float) -> None:
             if cancel_event.is_set() or self._cancel_event is not cancel_event:
                 return
             self._downloaded_bytes = max(0, int(downloaded))
             self._total_bytes = max(0, int(total))
-            source_prefix = f"（{self._source_label}）" if self._source_label else ""
             if self._total_bytes > 0:
                 pct = round(self._downloaded_bytes * 100.0 / self._total_bytes, 1)
                 self._percent = min(100.0, pct)
-                self._message = f"正在下载{pkg_label}{source_prefix}（{self._percent:.1f}%）…"
+                self._message = f"正在下载更新（{self._percent:.0f}%）…"
             else:
                 self._percent = 0.0
-                self._message = f"正在下载{pkg_label}{source_prefix}…"
+                self._message = "正在下载更新…"
             self._speed_bps = max(0.0, float(speed_bps))
             self._emit_status(force=False)
 
         try:
             updates_dir.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(
+                prune_obsolete_update_packages,
+                updates_dir,
+                keep_names={safe_asset, part_path.name},
+            )
 
             # Fast path: reuse already-staged valid artifact for this target_version.
             reused = await self._try_reuse_staged_artifact(
@@ -1032,6 +1100,11 @@ class AppUpdater:
                 cancel_event=cancel_event,
             )
             if reused:
+                await asyncio.to_thread(
+                    prune_obsolete_update_packages,
+                    updates_dir,
+                    keep_names={safe_asset},
+                )
                 final_size = artifact_path.stat().st_size
                 self._active_part_path = None
                 self._source_label = "本地缓存"
@@ -1046,7 +1119,7 @@ class AppUpdater:
                 self._percent = 100.0
                 self._speed_bps = 0.0
                 self._error = None
-                self._message = "新版本已下载并校验完成，可立即重启生效，或稍后再重启"
+                self._message = "新版本已就绪"
                 if self._task is current_task:
                     self._task = None
                 self._emit_status(force=True)
@@ -1073,7 +1146,7 @@ class AppUpdater:
                 self._total_bytes = 0
                 self._percent = 0.0
                 self._speed_bps = 0.0
-                self._message = f"正在通过{source_label}下载{pkg_label}…"
+                self._message = "正在下载更新…"
                 self._emit_status(force=True)
 
                 with contextlib.suppress(OSError):
@@ -1085,15 +1158,18 @@ class AppUpdater:
                     if cancel_event.is_set() or self._cancel_event is not cancel_event:
                         raise UpdateCancelledError("已取消更新下载")
                     if not part_path.is_file() or part_path.stat().st_size == 0:
-                        raise RuntimeError("下载完成后未找到有效的安装包文件")
+                        raise RuntimeError("更新包下载不完整，已自动删除，请重试")
 
                     if expected_sha256 is not None:
                         actual_sha = await asyncio.to_thread(compute_file_sha256, part_path)
                         if actual_sha != expected_sha256:
-                            raise RuntimeError(
-                                f"{source_label} SHA-256 校验不匹配（期望 {expected_sha256[:12]}…，"
-                                f"实际 {actual_sha[:12]}…）"
+                            log.warning(
+                                "Update SHA-256 mismatch via %s (expected=%s, actual=%s)",
+                                source_label,
+                                expected_sha256,
+                                actual_sha,
                             )
+                            raise RuntimeError("更新包下载不完整，已自动删除，请重试")
 
                     downloaded_ok = True
                     break
@@ -1111,7 +1187,9 @@ class AppUpdater:
                     )
 
             if not downloaded_ok:
-                raise last_exc or RuntimeError("所有下载线路均失败")
+                if isinstance(last_exc, RuntimeError) and "更新包" in str(last_exc):
+                    raise last_exc
+                raise RuntimeError("更新包下载失败，请检查网络后重试")
 
             if cancel_event.is_set() or self._cancel_event is not cancel_event:
                 raise UpdateCancelledError("已取消更新下载")
@@ -1127,11 +1205,7 @@ class AppUpdater:
             self._state = "verifying"
             self._percent = 100.0
             self._speed_bps = 0.0
-            self._message = (
-                "正在校验增量热更新包结构与完整性…"
-                if update_kind == "patch"
-                else "正在校验安装包完整性与签名…"
-            )
+            self._message = "正在校验更新包…"
             self._emit_status(force=True)
 
             await self._verify_artifact(
@@ -1144,6 +1218,12 @@ class AppUpdater:
             if cancel_event.is_set() or self._cancel_event is not cancel_event:
                 raise UpdateCancelledError("已取消更新校验")
 
+            await asyncio.to_thread(
+                prune_obsolete_update_packages,
+                updates_dir,
+                keep_names={safe_asset},
+            )
+
             # Phase 1 complete: wait for explicit user confirmation before applying/restarting!
             self._verified_artifact_path = artifact_path
             self._verified_data_root = data_root
@@ -1154,7 +1234,7 @@ class AppUpdater:
             self._percent = 100.0
             self._speed_bps = 0.0
             self._error = None
-            self._message = "新版本已下载并校验完成，可立即重启生效，或稍后再重启"
+            self._message = "新版本已就绪"
             if self._task is current_task:
                 self._task = None
             self._emit_status(force=True)
@@ -1193,10 +1273,24 @@ class AppUpdater:
                         self._emit_status(force=True)
                 else:
                     log.warning("App self-update failed during download/verify: %s", exc)
+                    was_verifying = self._state == "verifying"
+                    if was_verifying:
+                        with contextlib.suppress(OSError):
+                            artifact_path.unlink()
                     self._state = "failed"
                     self._speed_bps = 0.0
-                    self._error = str(exc)
-                    self._message = f"更新失败：{exc}"
+                    raw_msg = str(exc)
+                    friendly_err = (
+                        raw_msg
+                        if isinstance(exc, RuntimeError) and raw_msg.startswith("更新包")
+                        else (
+                            "更新包下载不完整，已自动删除，请重试"
+                            if was_verifying
+                            else "更新失败，请检查网络后重试"
+                        )
+                    )
+                    self._error = friendly_err
+                    self._message = friendly_err
                     self._emit_status(force=True)
         finally:
             if self._task is current_task:
@@ -1235,11 +1329,7 @@ class AppUpdater:
             self._state = "installing"
             self._speed_bps = 0.0
             self._error = None
-            self._message = (
-                "正在部署增量热更新并准备重启…"
-                if update_kind == "patch"
-                else "正在准备替换应用包并重启…"
-            )
+            self._message = "正在安装更新，即将重启…"
             self._emit_status(force=True)
 
             try:
@@ -1303,13 +1393,13 @@ class AppUpdater:
             except Exception as exc:  # noqa: BLE001
                 log.exception("Failed to apply update / spawn helper: %s", exc)
                 self._state = "failed"
-                self._error = str(exc)
-                self._message = f"启动更新安装程序失败：{exc}"
+                self._error = "安装更新失败，请重试"
+                self._message = "安装更新失败，请重试"
                 self._emit_status(force=True)
-                raise RuntimeError(f"启动更新安装程序失败：{exc}") from exc
+                raise RuntimeError("安装更新失败，请重试") from exc
 
             self._state = "restarting"
-            self._message = "更新已就绪，正在重启 LiveCut..."
+            self._message = "新版本已就绪，正在重启 LiveCut…"
             self._error = None
             status = self._emit_status(force=True)
 
@@ -1494,8 +1584,8 @@ async def check_github_release(
             repo=cleaned_repo,
             current_version=current_version,
             has_update=False,
-            message=f"检查更新失败：{exc}",
-            error=str(exc),
+            message="检查更新失败，请检查网络后重试",
+            error="network_error",
             can_self_update=can_self_update,
             self_update_reason=self_update_reason,
         )
@@ -1517,7 +1607,7 @@ async def check_github_release(
             repo=cleaned_repo,
             current_version=current_version,
             has_update=False,
-            message="GitHub API 访问受限（可能触发频率限制或仓库为私有）",
+            message="暂时无法检查更新，请稍后再试",
             error="forbidden_or_rate_limited",
             can_self_update=can_self_update,
             self_update_reason=self_update_reason,
@@ -1529,7 +1619,7 @@ async def check_github_release(
             repo=cleaned_repo,
             current_version=current_version,
             has_update=False,
-            message=f"检查更新失败（GitHub API 返回 HTTP {res.status_code}）",
+            message="检查更新失败，请稍后重试",
             error=f"http_{res.status_code}",
             can_self_update=can_self_update,
             self_update_reason=self_update_reason,

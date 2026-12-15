@@ -403,7 +403,7 @@ def test_m2_low_disk_refuses_start_and_path_traversal_blocked(tmp_path: Path) ->
         rt._disk_free_fn = lambda _p: 0.42
         start_resp = client.post("/api/session/record/start")
         assert start_resp.status_code == 507
-        assert "低于硬停阈值" in start_resp.json()["detail"]
+        assert "磁盘空间不足" in start_resp.json()["detail"]
 
         client.post("/api/session/disconnect")
 

@@ -93,9 +93,32 @@ def _cleanup_stale_overlay(overlay_root: Path, *, remove_dirs: bool = False) -> 
             state_path.unlink()
     if remove_dirs and overlay_root.is_dir():
         for entry in list(overlay_root.iterdir()):
-            if entry.is_dir() and (entry.name.startswith("v") or entry.name.endswith(".staging")):
+            if entry.is_dir() and (
+                entry.name.startswith("v")
+                or entry.name.endswith(".staging")
+                or ".old." in entry.name
+            ):
                 with contextlib.suppress(OSError):
                     shutil.rmtree(entry)
+
+
+def _prune_overlay_dirs(overlay_root: Path, *, keep_paths: set[Path]) -> None:
+    """Remove obsolete intermediate overlay directories, keeping only ``keep_paths``."""
+    if not overlay_root.is_dir():
+        return
+    resolved_keeps = {p.expanduser().resolve() for p in keep_paths}
+    for entry in list(overlay_root.iterdir()):
+        if not entry.is_dir():
+            continue
+        if not (
+            entry.name.startswith("v")
+            or entry.name.endswith(".staging")
+            or ".old." in entry.name
+        ):
+            continue
+        with contextlib.suppress(OSError):
+            if entry.resolve() not in resolved_keeps:
+                shutil.rmtree(entry)
 
 
 def _activate_overlay_env(active_path: Path, active_version: str) -> Path:
@@ -250,10 +273,20 @@ def mark_overlay_healthy(data_root: Path) -> None:
     updated_state = dict(state)
     updated_state["status"] = "healthy"
     updated_state["boot_attempts"] = 0
+    updated_state["previous_version"] = None
+    updated_state["previous_path"] = None
     try:
         _atomic_write_json(state_path, updated_state)
     except OSError as exc:
         log.warning("Failed to mark overlay healthy: %s", exc)
+        return
+
+    active_path_raw = str(updated_state.get("active_path") or "").strip()
+    if active_path_raw:
+        _prune_overlay_dirs(
+            _overlay_root(data_root),
+            keep_paths={Path(active_path_raw).expanduser().resolve()},
+        )
 
 
 def stage_overlay_activation(
@@ -310,4 +343,8 @@ def stage_overlay_activation(
         "boot_attempts": 0,
     }
     _atomic_write_json(state_path, new_state)
+    keep: set[Path] = {resolved_dir}
+    if previous_path:
+        keep.add(Path(previous_path).expanduser().resolve())
+    _prune_overlay_dirs(overlay_root, keep_paths=keep)
     return state_path

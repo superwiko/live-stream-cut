@@ -4,6 +4,7 @@ import { AlertTriangle, Clapperboard, Loader2, RefreshCw } from "lucide-react";
 
 import { Sidebar, type NavTab, type SidebarUpdateBadge } from "@/components/layout/Sidebar";
 import { ToastViewport } from "@/components/ui/ToastViewport";
+import { ACTIVE_UPDATE_STATES, UpdateModal } from "@/components/update/UpdateModal";
 import { api } from "@/lib/api";
 import { consoleWs } from "@/lib/ws";
 import { LibraryPage } from "@/pages/Library/LibraryPage";
@@ -14,11 +15,28 @@ import { useRecorderStore } from "@/store/useRecorderStore";
 import { toast } from "@/store/useToastStore";
 import type { SetupStatus } from "@/types/api";
 
+const SIDEBAR_COLLAPSED_KEY = "livecut.sidebarCollapsed";
+
 export function App() {
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<NavTab>("studio");
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
   const [manualWizardOpen, setManualWizardOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(sidebarCollapsed));
+    } catch {
+      // ignore storage errors
+    }
+  }, [sidebarCollapsed]);
 
   const setupQuery = useQuery({
     queryKey: ["setup-status"],
@@ -28,7 +46,48 @@ export function App() {
   const updateStatusQuery = useQuery({
     queryKey: ["app-update-status"],
     queryFn: () => api.app.updateStatus(),
+    refetchInterval: (query) => {
+      const state = query.state.data?.state;
+      return state && ACTIVE_UPDATE_STATES.has(state) ? 800 : false;
+    },
   });
+
+  const isUpdateRestarting = updateStatusQuery.data?.state === "restarting";
+  useEffect(() => {
+    if (!isUpdateRestarting) return;
+    let cancelled = false;
+    let pollTimer: number | null = null;
+
+    const probeHealth = async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch("/api/health", { cache: "no-store" });
+        if (!cancelled && res.ok) {
+          window.location.reload();
+          return;
+        }
+      } catch {
+        // Backend is restarting; wait for the relaunched process to come back up.
+      }
+      if (!cancelled) {
+        pollTimer = window.setTimeout(() => {
+          void probeHealth();
+        }, 1500);
+      }
+    };
+
+    const initialTimer = window.setTimeout(() => {
+      void probeHealth();
+    }, 4000);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+      }
+    };
+  }, [isUpdateRestarting]);
 
   useEffect(() => {
     let cancelled = false;
@@ -57,12 +116,12 @@ export function App() {
       void queryClient.invalidateQueries({ queryKey: ["session-detail", ev.session_id] });
 
       if (ev.master_export_status === "ready") {
-        toast.success("整场母带 MP4 导出完成，可前往素材库回放或定位");
+        toast.success("整场录像已导出，可在「素材库」播放");
       } else if (ev.master_export_status === "failed") {
         toast.error(
           ev.master_export_error
-            ? `整场母带 MP4 导出失败：${ev.master_export_error}`
-            : "整场母带 MP4 导出失败"
+            ? `整场录像导出失败：${ev.master_export_error}`
+            : "整场录像导出失败"
         );
       }
     });
@@ -76,16 +135,12 @@ export function App() {
 
       const targetLabel = ev.target_kind === "session" ? "整场字幕" : "切片字幕";
       if (ev.subtitle_status === "ready") {
-        toast.success(
-          ev.target_kind === "session"
-            ? "整场字幕识别完成，可查看全文或下载 .SRT / .TXT"
-            : "切片字幕识别完成，可在回放弹窗中查看或下载"
-        );
+        toast.success(ev.target_kind === "session" ? "整场字幕已生成" : "切片字幕已生成");
       } else if (ev.subtitle_status === "failed") {
         toast.error(
           ev.subtitle_error
-            ? `${targetLabel}识别失败：${ev.subtitle_error}`
-            : `${targetLabel}识别失败`
+            ? `${targetLabel}生成失败：${ev.subtitle_error}`
+            : `${targetLabel}生成失败`
         );
       }
     });
@@ -99,16 +154,12 @@ export function App() {
       if (ev.download_state === "ready") {
         void queryClient.invalidateQueries({ queryKey: ["self-check"] });
         void queryClient.invalidateQueries({ queryKey: ["setup-status"] });
-        toast.success(
-          ev.mlx_installed
-            ? "本地语音识别模型下载完成，Qwen3-ASR-1.7B + Silero VAD 已就绪"
-            : "本地语音识别模型权重下载完成，请运行 make install-asr 安装 mlx-audio 运行时"
-        );
+        toast.success("自动字幕组件已就绪");
       } else if (ev.download_state === "failed") {
         void queryClient.invalidateQueries({ queryKey: ["self-check"] });
         void queryClient.invalidateQueries({ queryKey: ["setup-status"] });
         toast.error(
-          ev.error ? `本地语音识别模型下载失败：${ev.error}` : "本地语音识别模型下载失败"
+          ev.error ? `自动字幕组件下载失败：${ev.error}` : "自动字幕组件下载失败"
         );
       }
     });
@@ -131,13 +182,15 @@ export function App() {
         void queryClient.invalidateQueries({ queryKey: ["setup-status"] });
         toast.success(
           ev.browser_name
-            ? `${ev.browser_name} 已就绪，可用于直播流侦察`
-            : "内置 Chromium 安装完成，已就绪"
+            ? `已就绪，将使用 ${ev.browser_name} 读取直播间`
+            : "直播间读取组件已就绪"
         );
       } else if (ev.install_state === "failed") {
         void queryClient.invalidateQueries({ queryKey: ["self-check"] });
         void queryClient.invalidateQueries({ queryKey: ["setup-status"] });
-        toast.error(ev.error ? `内置 Chromium 安装失败：${ev.error}` : "内置 Chromium 安装失败");
+        toast.error(
+          ev.error ? `直播间读取组件安装失败：${ev.error}` : "直播间读取组件安装失败"
+        );
       } else if (ev.install_state === "cancelled") {
         void queryClient.invalidateQueries({ queryKey: ["self-check"] });
       }
@@ -293,17 +346,17 @@ export function App() {
     updateStatus?.state === "ready_to_restart"
       ? {
           kind: "ready",
-          title: "新版本已就绪，前往设置点击立即重启生效",
+          title: "新版本已就绪，点击查看并重启生效",
         }
       : updateStatus?.state === "downloading" || updateStatus?.state === "verifying"
         ? {
             kind: "downloading",
-            title: "正在后台下载新版本更新...",
+            title: "正在后台下载新版本，点击查看进度",
           }
         : updateStatus?.latest_check?.has_update
           ? {
               kind: "available",
-              title: `发现新版本 ${updateStatus.latest_check.latest_version ?? ""}`,
+              title: `发现新版本 ${updateStatus.latest_check.latest_version ?? ""}，点击立即更新`,
             }
           : null;
 
@@ -315,6 +368,7 @@ export function App() {
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
         updateBadge={updateBadge}
+        onOpenUpdateModal={() => setUpdateModalOpen(true)}
       />
 
       <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
@@ -323,9 +377,15 @@ export function App() {
         ) : activeTab === "library" ? (
           <LibraryPage />
         ) : (
-          <SettingsPage onOpenSetupWizard={() => setManualWizardOpen(true)} />
+          <SettingsPage onOpenUpdateModal={() => setUpdateModalOpen(true)} />
         )}
       </div>
+
+      <UpdateModal
+        open={updateModalOpen}
+        updateStatus={updateStatus}
+        onClose={() => setUpdateModalOpen(false)}
+      />
 
       <ToastViewport />
     </div>

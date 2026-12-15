@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import platform
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from app.services.media.probe import check_ffmpeg_version
 from app.services.media.subtitle_asr import check_asr_environment
 from app.services.recorder.runtime import RecordRuntime
 
+log = logging.getLogger("routes_settings")
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 
@@ -129,9 +131,10 @@ async def pick_directory(
         lower_err = stderr_text.lower()
         if proc.returncode == 1 and ("-128" in stderr_text or "user canceled" in lower_err):
             return PickDirectoryResponse(path=None, cancelled=True)
+        log.warning("macOS folder picker failed (rc=%s): %s", proc.returncode, stderr_text)
         raise HTTPException(
             status_code=500,
-            detail=f"打开目录选择器失败：{stderr_text or proc.returncode}",
+            detail="无法打开文件夹选择器，请稍后重试",
         )
 
     picked = stdout_bytes.decode("utf-8", errors="replace").strip()
@@ -153,7 +156,10 @@ async def open_recordings_dir(request: Request) -> OkResponse:
     try:
         rec_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"无法创建录像根目录：{exc}") from exc
+        log.warning("Failed to create recordings dir %s: %s", rec_dir, exc)
+        raise HTTPException(
+            status_code=500, detail="无法创建录像文件夹，请检查保存路径权限"
+        ) from exc
 
     proc = await asyncio.create_subprocess_exec(
         "open",
@@ -165,7 +171,29 @@ async def open_recordings_dir(request: Request) -> OkResponse:
     _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=5.0)
     if proc.returncode != 0:
         err = stderr_bytes.decode("utf-8", errors="replace").strip()
-        raise HTTPException(status_code=500, detail=f"打开目录失败：{err or proc.returncode}")
+        log.warning("Failed to open recordings dir %s (rc=%s): %s", rec_dir, proc.returncode, err)
+        raise HTTPException(status_code=500, detail="无法在访达中打开录像文件夹")
+    return OkResponse(ok=True)
+
+
+@router.post("/open-storage-settings", response_model=OkResponse)
+async def open_storage_settings() -> OkResponse:
+    """Open macOS System Settings -> General -> Storage pane."""
+    if platform.system() != "Darwin":
+        raise HTTPException(status_code=501, detail="当前系统不支持打开 macOS 储存空间设置")
+
+    proc = await asyncio.create_subprocess_exec(
+        "open",
+        "x-apple.systempreferences:com.apple.settings.Storage",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+    if proc.returncode != 0:
+        err = stderr_bytes.decode("utf-8", errors="replace").strip()
+        log.warning("Failed to open macOS Storage settings (rc=%s): %s", proc.returncode, err)
+        raise HTTPException(status_code=500, detail="无法打开系统储存空间设置")
     return OkResponse(ok=True)
 
 
@@ -185,9 +213,9 @@ async def self_check(request: Request) -> SelfCheckResponse:
         path=str(detected_browser.path) if detected_browser is not None else None,
         meets_minimum=detected_browser is not None,
         message=(
-            f"{detected_browser.display_name} 就绪"
+            f"{detected_browser.display_name} 已就绪"
             if detected_browser is not None
-            else "未检测到可用浏览器（Google Chrome / Edge / 内置 Chromium）"
+            else "尚未检测到直播间读取组件"
         ),
     )
 
@@ -205,7 +233,11 @@ async def self_check(request: Request) -> SelfCheckResponse:
         ok=ffprobe_path is not None,
         path=str(ffprobe_path) if ffprobe_path is not None else None,
         meets_minimum=ffprobe_path is not None,
-        message="ffprobe 就绪" if ffprobe_path is not None else "未检测到 ffprobe",
+        message=(
+            "视频分析组件已就绪"
+            if ffprobe_path is not None
+            else "视频处理组件缺失或版本过低，请重新安装 LiveCut"
+        ),
     )
 
     asr_models_dir = params_repo.resolve_asr_models_dir(params, data_root=cfg.data_root)
@@ -265,3 +297,62 @@ async def cancel_asr_models_download(request: Request) -> AsrModelStatusModel:
     models_dir = await _resolve_current_models_dir(request)
     downloader: AsrModelDownloader = request.app.state.model_downloader
     return await downloader.cancel_download(models_dir)
+
+
+@router.post("/asr-models/uninstall", response_model=AsrModelStatusModel)
+async def uninstall_asr_models(request: Request) -> AsrModelStatusModel:
+    """Safely uninstall only LiveCut's known local ASR model artifacts."""
+    models_dir = await _resolve_current_models_dir(request)
+    downloader: AsrModelDownloader = request.app.state.model_downloader
+    runtime: RecordRuntime = request.app.state.runtime
+    if runtime.subtitle_worker.has_active_jobs:
+        raise HTTPException(status_code=409, detail="正在生成字幕，请完成后再卸载")
+
+    unloaded = await runtime.subtitle_worker.unload_if_idle()
+    if not unloaded:
+        raise HTTPException(status_code=409, detail="正在生成字幕，请完成后再卸载")
+
+    try:
+        status = await downloader.uninstall(models_dir)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except OSError as exc:
+        log.warning("Failed to uninstall ASR models under %s: %s", models_dir, exc)
+        raise HTTPException(status_code=500, detail="卸载字幕组件失败，请检查目录权限") from exc
+
+    conn = request.app.state.db.conn
+    await params_repo.set_params(conn, {"asr_auto_transcribe": False})
+    await runtime.refresh_settings_cache()
+    return status
+
+
+@router.post("/open-asr-models-dir", response_model=OkResponse)
+async def open_asr_models_dir(request: Request) -> OkResponse:
+    """Reveal the currently configured ASR models directory in macOS Finder."""
+    if platform.system() != "Darwin":
+        raise HTTPException(status_code=501, detail="当前系统不支持 Finder 打开目录")
+
+    models_dir = await _resolve_current_models_dir(request)
+    try:
+        models_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log.warning("Failed to create ASR models dir %s: %s", models_dir, exc)
+        raise HTTPException(
+            status_code=500, detail="无法创建字幕组件目录，请检查保存路径权限"
+        ) from exc
+
+    proc = await asyncio.create_subprocess_exec(
+        "open",
+        str(models_dir),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+    if proc.returncode != 0:
+        err = stderr_bytes.decode("utf-8", errors="replace").strip()
+        log.warning(
+            "Failed to open ASR models dir %s (rc=%s): %s", models_dir, proc.returncode, err
+        )
+        raise HTTPException(status_code=500, detail="无法在访达中打开字幕组件目录")
+    return OkResponse(ok=True)

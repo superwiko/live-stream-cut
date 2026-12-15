@@ -21,7 +21,7 @@ from typing import Any
 
 log = logging.getLogger("desktop_entry")
 
-BUNDLED_APP_VERSION = "0.1.4"
+BUNDLED_APP_VERSION = "0.1.5"
 
 # Prevent huggingface_hub Xet protocol from bypassing domestic mirrors (hf-mirror.com).
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
@@ -147,8 +147,12 @@ def wait_for_health(
     return check_health(base_url, timeout_sec=0.8)
 
 
-def detect_desktop_app_browser(*, system_name: str | None = None) -> Path | None:
-    """Locate local Google Chrome or Microsoft Edge for ``--app`` standalone window mode."""
+def detect_desktop_app_browser(
+    *,
+    data_root: Path | None = None,
+    system_name: str | None = None,
+) -> Path | None:
+    """Locate local Chrome, Edge, or bundled Chromium for ``--app`` standalone window mode."""
     sys_name = system_name or platform.system()
     candidates: list[Path] = []
 
@@ -188,6 +192,17 @@ def detect_desktop_app_browser(*, system_name: str | None = None) -> Path | None
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()
+
+    if data_root is not None:
+        try:
+            from app.services.media.browser_installer import detect_available_browser
+
+            detected = detect_available_browser(data_root, system_name=sys_name)
+            if detected is not None and detected.path.is_file():
+                return detected.path.resolve()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Bundled Chromium fallback probe failed: %s", exc)
+
     return None
 
 
@@ -265,8 +280,8 @@ def _install_macos_reopen_hook(on_reopen: Any) -> bool:
 
 
 def open_app_window(url: str, data_root: Path) -> bool:
-    """Open LiveCut UI in a standalone Chrome/Edge ``--app`` window, falling back to ``open``."""
-    browser = detect_desktop_app_browser()
+    """Open LiveCut UI in a standalone ``--app`` window, falling back to ``open``."""
+    browser = detect_desktop_app_browser(data_root=data_root)
     if browser is not None:
         profile_dir = ui_window_profile_dir(data_root)
         profile_dir.mkdir(parents=True, exist_ok=True)
@@ -458,6 +473,77 @@ def _run_headless(
     return 0
 
 
+def _format_menubar_duration(elapsed_ms: int) -> str:
+    """Format recording elapsed milliseconds as ``HH:MM:SS`` for the macOS menu bar."""
+    total_sec = max(0, int(elapsed_ms) // 1000)
+    hours, rem = divmod(total_sec, 3600)
+    minutes, seconds = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def _read_recording_status(fastapi_app: Any | None) -> tuple[bool, str, int, str]:
+    """Safely read ``(is_recording, record_state, elapsed_ms, room_name)`` from runtime."""
+    if fastapi_app is None:
+        return (False, "stopped", 0, "")
+    try:
+        runtime = getattr(fastapi_app.state, "runtime", None)
+        if runtime is None:
+            return (False, "stopped", 0, "")
+        record_state = str(getattr(runtime, "record_state", "stopped") or "stopped")
+        is_recording = record_state == "recording"
+        elapsed_ms = 0
+        room_name = ""
+        snap_fn = getattr(runtime, "snapshot", None)
+        if callable(snap_fn):
+            snap = snap_fn()
+            elapsed_ms = int(getattr(snap, "elapsed_ms", 0) or 0)
+            room_name = str(
+                getattr(snap, "room_title", "") or getattr(snap, "room_id", "") or ""
+            ).strip()
+        else:
+            elapsed_ms = int(getattr(runtime, "_elapsed_ms", 0) or 0)
+            room_name = str(
+                getattr(runtime, "_room_title", "") or getattr(runtime, "_room_id", "") or ""
+            ).strip()
+        return (is_recording, record_state, elapsed_ms, room_name)
+    except Exception:  # noqa: BLE001
+        return (False, "stopped", 0, "")
+
+
+def _sync_menubar_status(app: Any, status_item: Any, fastapi_app: Any | None) -> None:
+    """Update menu bar title and top status item to reflect current recording state."""
+    is_recording, _record_state, elapsed_ms, room_name = _read_recording_status(fastapi_app)
+    if is_recording:
+        new_title = f"LiveCut ● {_format_menubar_duration(elapsed_ms)}"
+        room_label = room_name or "直播间"
+        new_status = f"● 正在录制：{room_label}"
+    else:
+        new_title = "LiveCut"
+        new_status = "空闲 · 未在录制"
+
+    with contextlib.suppress(Exception):
+        if app.title != new_title:
+            app.title = new_title
+    with contextlib.suppress(Exception):
+        if status_item.title != new_status:
+            status_item.title = new_status
+
+
+def _confirm_quit_if_recording(fastapi_app: Any | None, alert_fn: Any) -> bool:
+    """Prompt the user before quitting if a recording is currently active."""
+    _is_recording, record_state, _elapsed_ms, room_name = _read_recording_status(fastapi_app)
+    if record_state not in ("recording", "stopping"):
+        return True
+    room_label = room_name or "当前直播间"
+    res = alert_fn(
+        title="正在录制中",
+        message=f"LiveCut 正在录制「{room_label}」，退出会停止本场录制。确定要退出吗？",
+        ok="停止录制并退出",
+        cancel="继续录制",
+    )
+    return bool(res == 1)
+
+
 def _run_menubar(
     *,
     server: Any,
@@ -483,10 +569,15 @@ def _run_menubar(
         _close_ui_windows(profile_dir, _get_ui_window_proc())
         _stop_uvicorn(server, thread)
 
-    def _graceful_quit(_sender: Any = None) -> None:
+    def _graceful_quit(_sender: Any = None, *, confirm_recording: bool = False) -> None:
+        if confirm_recording and not _confirm_quit_if_recording(fastapi_app, rumps.alert):
+            return
         _cleanup_resources()
         with contextlib.suppress(Exception):
             rumps.quit_application()
+
+    def _on_user_quit(_sender: Any = None) -> None:
+        _graceful_quit(_sender, confirm_recording=True)
 
     def _request_quit() -> None:
         log.info("LiveCut quit requested via backend hook (e.g. self-updater)")
@@ -523,35 +614,49 @@ def _run_menubar(
         if quit_requested.is_set() or not thread.is_alive():
             with contextlib.suppress(Exception):
                 timer.stop()
-            _graceful_quit()
+            _graceful_quit(confirm_recording=False)
 
     quit_timer = rumps.Timer(_poll_quit, 0.2)
     quit_timer.start()
 
-    @rumps.clicked("打开 LiveCut 工作台")  # type: ignore[untyped-decorator]
-    def _open_workspace(_sender: Any) -> None:
+    def _open_workspace(_sender: Any = None) -> None:
         open_app_window(base_url, data_root)
 
-    @rumps.clicked("打开录像目录")  # type: ignore[untyped-decorator]
-    def _open_recordings(_sender: Any) -> None:
+    def _open_recordings(_sender: Any = None) -> None:
         open_directory_in_finder(resolve_current_recordings_dir(base_url, data_root))
 
-    @rumps.clicked("打开日志目录")  # type: ignore[untyped-decorator]
-    def _open_logs(_sender: Any) -> None:
+    def _open_logs(_sender: Any = None) -> None:
         open_directory_in_finder(logs_dir(data_root))
 
+    status_item = rumps.MenuItem("空闲 · 未在录制", callback=None)
     app.menu = [
-        "打开 LiveCut 工作台",
-        "打开录像目录",
-        "打开日志目录",
+        status_item,
         None,
-        rumps.MenuItem("退出 LiveCut", callback=_graceful_quit),
+        rumps.MenuItem("显示 LiveCut 窗口", callback=_open_workspace),
+        rumps.MenuItem("打开录像文件夹", callback=_open_recordings),
+        None,
+        (
+            "帮助",
+            [
+                rumps.MenuItem("打开日志文件夹", callback=_open_logs),
+            ],
+        ),
+        None,
+        rumps.MenuItem("退出 LiveCut", callback=_on_user_quit),
     ]
+
+    def _poll_status(_timer: Any) -> None:
+        _sync_menubar_status(app, status_item, fastapi_app)
+
+    status_timer = rumps.Timer(_poll_status, 1.0)
+    status_timer.start()
 
     open_app_window(base_url, data_root)
     try:
         app.run()
     finally:
+        with contextlib.suppress(Exception):
+            status_timer.stop()
         with contextlib.suppress(Exception):
             quit_timer.stop()
         _close_ui_windows(profile_dir, _get_ui_window_proc())

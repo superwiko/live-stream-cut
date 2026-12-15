@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import platform
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
@@ -36,6 +37,7 @@ from app.services.recorder.runtime import (
     ResourceNotFoundError,
 )
 
+log = logging.getLogger("routes_session")
 router = APIRouter(prefix="/api", tags=["session"])
 
 
@@ -49,7 +51,8 @@ async def connect_session(body: ConnectRequest, request: Request) -> ConnectResp
     except StreamDiscoveryError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"连接直播间失败：{exc}") from exc
+        log.warning("Failed to connect live session (%s): %s", body.room_ref, exc)
+        raise HTTPException(status_code=500, detail="连接直播间失败，请稍后重试") from exc
 
 
 @router.post("/session/disconnect", response_model=SessionSnapshotModel)
@@ -163,7 +166,8 @@ async def open_session_dir(session_id: str, request: Request) -> OkResponse:
     _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=5.0)
     if proc.returncode != 0:
         err = stderr_bytes.decode("utf-8", errors="replace").strip()
-        raise HTTPException(status_code=500, detail=f"打开目录失败：{err or proc.returncode}")
+        log.warning("Failed to open session dir %s (rc=%s): %s", target_dir, proc.returncode, err)
+        raise HTTPException(status_code=500, detail="无法在访达中打开录像文件夹")
     return OkResponse(ok=True)
 
 
@@ -234,7 +238,8 @@ async def reveal_session_master(session_id: str, request: Request) -> OkResponse
     _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=5.0)
     if proc.returncode != 0:
         err = stderr_bytes.decode("utf-8", errors="replace").strip()
-        raise HTTPException(status_code=500, detail=f"Finder 定位失败：{err or proc.returncode}")
+        log.warning("Failed to reveal master file %s (rc=%s): %s", mp4_path, proc.returncode, err)
+        raise HTTPException(status_code=500, detail="无法在访达中定位整场录像文件")
     return OkResponse(ok=True)
 
 

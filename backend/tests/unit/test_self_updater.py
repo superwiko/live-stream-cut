@@ -516,7 +516,7 @@ def test_close_ui_windows_targets_only_dedicated_profile(
 
 
 def test_app_version_bumped_to_0_1_4() -> None:
-    assert AppConfig().app_version == "0.1.4"
+    assert AppConfig().app_version == "0.1.5"
 
 
 def test_macos_dock_reopen_hook_triggers_callback() -> None:
@@ -542,3 +542,210 @@ def test_close_app_window_endpoint_invokes_hook(tmp_path: Path) -> None:
         assert resp.status_code == 200
         assert resp.json() == {"ok": True}
     assert closed == [True]
+
+
+def test_detect_desktop_app_browser_falls_back_to_bundled_chromium(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LIVE_CUT_CHROME_PATH", raising=False)
+    monkeypatch.setattr("desktop_entry.shutil.which", lambda _name: None)
+
+    bundled_bin = tmp_path / "browsers" / "chromium-1200" / "chrome-linux" / "chrome"
+    bundled_bin.parent.mkdir(parents=True)
+    bundled_bin.write_bytes(b"#!/bin/sh\n")
+
+    # Without data_root -> None on Linux when no system Chrome/Edge found
+    assert desktop_entry.detect_desktop_app_browser(system_name="Linux") is None
+    # With data_root -> picks bundled Chromium before Safari/default browser fallback
+    found = desktop_entry.detect_desktop_app_browser(data_root=tmp_path, system_name="Linux")
+    assert found == bundled_bin.resolve()
+
+
+def test_menubar_status_sync_and_quit_confirmation_while_recording() -> None:
+    class FakeSnap:
+        def __init__(self, elapsed_ms: int, room_title: str) -> None:
+            self.elapsed_ms = elapsed_ms
+            self.room_title = room_title
+            self.room_id = "room_1"
+
+    class FakeRuntime:
+        def __init__(self, record_state: str, elapsed_ms: int, room_title: str) -> None:
+            self.record_state = record_state
+            self._snap = FakeSnap(elapsed_ms, room_title)
+
+        def snapshot(self) -> FakeSnap:
+            return self._snap
+
+    class FakeApp:
+        def __init__(self, runtime: FakeRuntime) -> None:
+            self.state = type("State", (), {"runtime": runtime})()
+
+    class FakeMenubarApp:
+        title = "LiveCut"
+
+    class FakeMenuItem:
+        title = "空闲 · 未在录制"
+
+    bar = FakeMenubarApp()
+    item = FakeMenuItem()
+
+    rec_app = FakeApp(FakeRuntime("recording", 3_723_000, "新品发布会"))
+    desktop_entry._sync_menubar_status(bar, item, rec_app)
+    assert bar.title == "LiveCut ● 01:02:03"
+    assert item.title == "● 正在录制：新品发布会"
+
+    idle_app = FakeApp(FakeRuntime("stopped", 0, ""))
+    desktop_entry._sync_menubar_status(bar, item, idle_app)
+    assert bar.title == "LiveCut"
+    assert item.title == "空闲 · 未在录制"
+
+    # Quit confirmation while recording: cancel (0) aborts, OK (1) proceeds
+    prompts: list[dict[str, Any]] = []
+
+    def fake_alert_cancel(**kwargs: Any) -> int:
+        prompts.append(kwargs)
+        return 0
+
+    def fake_alert_ok(**kwargs: Any) -> int:
+        prompts.append(kwargs)
+        return 1
+
+    assert desktop_entry._confirm_quit_if_recording(rec_app, fake_alert_cancel) is False
+    assert len(prompts) == 1
+    assert "新品发布会" in prompts[0]["message"]
+    assert desktop_entry._confirm_quit_if_recording(rec_app, fake_alert_ok) is True
+    # Idle -> proceeds immediately without prompting
+    assert desktop_entry._confirm_quit_if_recording(idle_app, fake_alert_cancel) is True
+    assert len(prompts) == 2
+
+
+async def test_updater_skips_intermediate_versions_and_prunes_obsolete_packages(
+    tmp_path: Path,
+) -> None:
+    import tarfile
+
+    from app.schemas.models import UpdateCheckResponse
+    from app.services.updater import AppUpdater, compute_file_sha256
+
+    fake_app = tmp_path / "LiveCut.app"
+    fake_app.mkdir()
+
+    def _build_patch(dest: Path) -> str:
+        with tarfile.open(dest, "w:gz") as tf:
+            for rel, content in (
+                ("backend/app/__init__.py", b"# patch\n"),
+                ("frontend_dist/index.html", b"<html>ok</html>"),
+            ):
+                src = tmp_path / f"_src_{dest.name}_{rel.replace('/', '_')}"
+                src.write_bytes(content)
+                tf.add(src, arcname=rel)
+        return compute_file_sha256(dest)
+
+    src_014 = tmp_path / "src_014.tar.gz"
+    sha_014 = _build_patch(src_014)
+    src_017 = tmp_path / "src_017.tar.gz"
+    sha_017 = _build_patch(src_017)
+
+    # Pre-seed an obsolete intermediate .dmg and leftover .part file in updates/
+    updates_dir = tmp_path / "updates"
+    updates_dir.mkdir(parents=True)
+    stale_dmg = updates_dir / "LiveCut-v0.1.5-arm64.dmg"
+    stale_dmg.write_bytes(b"old-dmg")
+    stale_part = updates_dir / "LiveCut-v0.1.6-patch.tar.gz.part"
+    stale_part.write_bytes(b"old-part")
+
+    async def fake_download(
+        url: str,
+        dest: Path,
+        on_progress: Any,
+        _cancel: asyncio.Event,
+    ) -> None:
+        src = src_017 if "0.1.7" in url else src_014
+        data = src.read_bytes()
+        dest.write_bytes(data)
+        on_progress(len(data), len(data), 1_000_000.0)
+
+    updater = AppUpdater(
+        detect_bundle_fn=lambda: (fake_app, True, None),
+        download_fn=fake_download,
+        probe_candidates_fn=lambda cands: asyncio.sleep(0, result=cands[:1]),
+    )
+
+    # 1. Download v0.1.4 first (user defers restart)
+    await updater.start_install(
+        tmp_path,
+        download_url="https://github.com/superwiko/live-stream-cut/releases/download/v0.1.4/LiveCut-v0.1.4-patch.tar.gz",
+        target_version="0.1.4",
+        asset_name="LiveCut-v0.1.4-patch.tar.gz",
+        update_kind="patch",
+        expected_sha256=sha_014,
+    )
+    await updater.wait_idle(timeout_sec=5.0)
+    assert updater.get_status().state == "ready_to_restart"
+    assert sorted(p.name for p in updates_dir.iterdir()) == ["LiveCut-v0.1.4-patch.tar.gz"]
+
+    # 2. User missed v0.1.5 & v0.1.6; newer check reports v0.1.7 -> supersedes staged v0.1.4
+    check_017 = UpdateCheckResponse(
+        configured=True,
+        repo="superwiko/live-stream-cut",
+        current_version="0.1.3",
+        latest_version="0.1.7",
+        has_update=True,
+        can_self_update=True,
+        update_kind="patch",
+        patch_url="https://github.com/superwiko/live-stream-cut/releases/download/v0.1.7/LiveCut-v0.1.7-patch.tar.gz",
+        patch_asset_name="LiveCut-v0.1.7-patch.tar.gz",
+        patch_sha256=sha_017,
+    )
+    superseded_status = updater.set_latest_check(check_017)
+    assert superseded_status.state == "idle"
+    assert not (updates_dir / "LiveCut-v0.1.4-patch.tar.gz").exists()
+
+    # 3. Downloading v0.1.7 leaves ONLY v0.1.7 in updates/
+    await updater.start_install(
+        tmp_path,
+        download_url=check_017.patch_url or "",
+        target_version="0.1.7",
+        asset_name="LiveCut-v0.1.7-patch.tar.gz",
+        update_kind="patch",
+        expected_sha256=sha_017,
+    )
+    await updater.wait_idle(timeout_sec=5.0)
+    assert updater.get_status().state == "ready_to_restart"
+    assert updater.get_status().target_version == "0.1.7"
+    assert sorted(p.name for p in updates_dir.iterdir()) == ["LiveCut-v0.1.7-patch.tar.gz"]
+
+
+def test_overlay_pruning_keeps_only_latest_after_healthy_boot(tmp_path: Path) -> None:
+    import overlay_bootstrap
+
+    overlay_root = tmp_path / "overlay"
+    for ver in ("0.1.4", "0.1.5", "0.1.6", "0.1.7"):
+        d = overlay_root / f"v{ver}"
+        (d / "backend" / "app").mkdir(parents=True)
+        (d / "backend" / "app" / "__init__.py").write_text("", encoding="utf-8")
+        (d / "frontend_dist").mkdir(parents=True)
+        (d / "frontend_dist" / "index.html").write_text("ok", encoding="utf-8")
+
+    # Stage 0.1.6 as healthy first, then stage 0.1.7 skipping 0.1.4 & 0.1.5
+    overlay_bootstrap.stage_overlay_activation(
+        tmp_path, version="0.1.6", overlay_dir=overlay_root / "v0.1.6"
+    )
+    overlay_bootstrap.mark_overlay_healthy(tmp_path)
+    # After 0.1.6 is healthy, obsolete 0.1.4 & 0.1.5 are pruned (only 0.1.6 & newly staged exist)
+    assert (overlay_root / "v0.1.6").is_dir()
+    assert not (overlay_root / "v0.1.4").exists()
+    assert not (overlay_root / "v0.1.5").exists()
+
+    # Recreate v0.1.7 and stage it -> keeps v0.1.7 + rollback v0.1.6 during canary boot
+    d7 = overlay_root / "v0.1.7"
+    (d7 / "backend" / "app").mkdir(parents=True, exist_ok=True)
+    (d7 / "backend" / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (d7 / "frontend_dist").mkdir(parents=True, exist_ok=True)
+    (d7 / "frontend_dist" / "index.html").write_text("ok", encoding="utf-8")
+    overlay_bootstrap.stage_overlay_activation(tmp_path, version="0.1.7", overlay_dir=d7)
+    assert sorted(p.name for p in overlay_root.iterdir() if p.is_dir()) == ["v0.1.6", "v0.1.7"]
+
+    # Once v0.1.7 boots healthy, rollback v0.1.6 is also pruned -> ONLY v0.1.7 remains
+    overlay_bootstrap.mark_overlay_healthy(tmp_path)
+    assert sorted(p.name for p in overlay_root.iterdir() if p.is_dir()) == ["v0.1.7"]

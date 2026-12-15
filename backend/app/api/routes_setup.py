@@ -238,6 +238,15 @@ async def cancel_app_update(request: Request) -> UpdateInstallStatusModel:
     return await updater.cancel_install()
 
 
+@router.post("/api/app/window/close", response_model=OkResponse)
+async def close_app_window(request: Request) -> OkResponse:
+    """Close LiveCut's standalone desktop UI window without stopping the backend."""
+    closer = getattr(request.app.state, "close_ui_window", None)
+    if callable(closer):
+        await asyncio.to_thread(closer)
+    return OkResponse(ok=True)
+
+
 @router.post("/api/app/open-external", response_model=OkResponse)
 async def open_external(body: OpenExternalRequest) -> OkResponse:
     try:

@@ -515,5 +515,30 @@ def test_close_ui_windows_targets_only_dedicated_profile(
     assert killed == [(55001, signal.SIGTERM)]
 
 
-def test_app_version_bumped_to_0_1_1() -> None:
-    assert AppConfig().app_version == "0.1.1"
+def test_app_version_bumped_to_0_1_2() -> None:
+    assert AppConfig().app_version == "0.1.2"
+
+
+def test_macos_dock_reopen_hook_triggers_callback() -> None:
+    import desktop_entry
+
+    called: list[str] = []
+    ok = desktop_entry._install_macos_reopen_hook(lambda: called.append("reopened"))
+    assert ok is True
+    import rumps.rumps as rumps_mod  # type: ignore[import-untyped]
+
+    delegate = rumps_mod.NSApp.alloc().init()
+    assert delegate.respondsToSelector_("applicationShouldHandleReopen:hasVisibleWindows:")
+    assert delegate.applicationShouldHandleReopen_hasVisibleWindows_(None, False) is True
+    assert called == ["reopened"]
+
+
+def test_close_app_window_endpoint_invokes_hook(tmp_path: Path) -> None:
+    closed: list[bool] = []
+    app = create_app(config=AppConfig(mode="sim", data_root=tmp_path))
+    app.state.close_ui_window = lambda: closed.append(True)
+    with TestClient(app) as client:
+        resp = client.post("/api/app/window/close")
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True}
+    assert closed == [True]

@@ -29,6 +29,8 @@ os.environ.setdefault("LIVE_CUT_UPDATE_REPO", "superwiko/live-stream-cut")
 _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _ui_proc_lock = threading.Lock()
 _ui_window_proc: subprocess.Popen[bytes] | None = None
+_reopen_callback: Any = None
+_nsapp_patched = False
 
 
 def ui_window_profile_dir(data_root: Path) -> Path:
@@ -187,6 +189,79 @@ def detect_desktop_app_browser(*, system_name: str | None = None) -> Path | None
     return None
 
 
+def _activate_ui_window_app(profile_dir: Path) -> None:
+    """Bring LiveCut's dedicated Chrome/Edge ``--app`` process to the foreground on macOS."""
+    if platform.system() != "Darwin":
+        return
+    resolved_dir = profile_dir.expanduser().resolve()
+    if resolved_dir.name != "ui-window" or resolved_dir.parent.name != "profiles":
+        return
+    flag_text = f"--user-data-dir={resolved_dir}"
+    pattern = re.escape(flag_text)
+    try:
+        res = subprocess.run(
+            ["pgrep", "-fl", pattern],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.SubprocessError, OSError):
+        return
+    if res.returncode != 0 or not res.stdout.strip():
+        return
+
+    try:
+        from AppKit import NSRunningApplication  # type: ignore[import-untyped]
+    except Exception:  # noqa: BLE001
+        return
+
+    for line in res.stdout.splitlines():
+        pid_str, _, cmdline = line.strip().partition(" ")
+        if not pid_str.isdigit() or "--type=" in cmdline:
+            continue
+        pid = int(pid_str)
+        running_app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if running_app is not None:
+            # NSApplicationActivateIgnoringOtherApps = 1 << 1 = 2
+            with contextlib.suppress(Exception):
+                running_app.activateWithOptions_(2)
+            return
+
+
+def _install_macos_reopen_hook(on_reopen: Any) -> bool:
+    """Patch ``rumps`` NSApplication delegate so clicking the Dock icon reopens the UI window."""
+    global _reopen_callback, _nsapp_patched
+    _reopen_callback = on_reopen
+    if _nsapp_patched:
+        return True
+    try:
+        import rumps.rumps as rumps_mod  # type: ignore[import-untyped]
+
+        base_cls = rumps_mod.NSApp
+
+        class LiveCutNSApp(base_cls):  # type: ignore[valid-type,misc]
+            def applicationShouldHandleReopen_hasVisibleWindows_(
+                self: Any,
+                _sender: Any,
+                _has_visible_windows: bool,
+            ) -> bool:
+                cb = _reopen_callback
+                if callable(cb):
+                    try:
+                        cb()
+                    except Exception:  # noqa: BLE001
+                        log.exception("Dock reopen callback failed")
+                return True
+
+        rumps_mod.NSApp = LiveCutNSApp
+        _nsapp_patched = True
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Failed to install macOS Dock reopen hook: %s", exc)
+        return False
+
+
 def open_app_window(url: str, data_root: Path) -> bool:
     """Open LiveCut UI in a standalone Chrome/Edge ``--app`` window, falling back to ``open``."""
     browser = detect_desktop_app_browser()
@@ -207,6 +282,9 @@ def open_app_window(url: str, data_root: Path) -> bool:
                 start_new_session=True,
             )
             _set_ui_window_proc(proc)
+            # Ensure Chrome/Edge comes to front even when triggered from a Dock icon click
+            # where LiveCut's AppKit process briefly became frontmost.
+            threading.Timer(0.25, _activate_ui_window_app, args=(profile_dir,)).start()
             return True
         except OSError as exc:
             log.warning("Failed to launch app window via %s: %s", browser, exc)
@@ -395,13 +473,16 @@ def _run_menubar(
     shutting_down = threading.Event()
     quit_requested = threading.Event()
 
-    def _graceful_quit(_sender: Any = None) -> None:
+    def _cleanup_resources() -> None:
         if shutting_down.is_set():
             return
         shutting_down.set()
         log.info("Shutting down LiveCut desktop server...")
         _close_ui_windows(profile_dir, _get_ui_window_proc())
         _stop_uvicorn(server, thread)
+
+    def _graceful_quit(_sender: Any = None) -> None:
+        _cleanup_resources()
         with contextlib.suppress(Exception):
             rumps.quit_application()
 
@@ -415,11 +496,24 @@ def _run_menubar(
         quit_requested.set()
         server.should_exit = True
 
+    def _reopen_workspace() -> None:
+        log.info("Dock reopen triggered; opening LiveCut workspace window")
+        open_app_window(base_url, data_root)
+
     if fastapi_app is not None:
         fastapi_app.state.request_app_quit = _request_quit
+        fastapi_app.state.close_ui_window = lambda: _close_ui_windows(
+            profile_dir, _get_ui_window_proc()
+        )
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
+
+    # Patch rumps NSApp delegate BEFORE creating rumps.App so clicking the Dock icon
+    # reopens/focuses the workspace window and Dock Quit / Cmd+Q cleans up cleanly.
+    _install_macos_reopen_hook(_reopen_workspace)
+    with contextlib.suppress(Exception):
+        rumps.events.before_quit.register(_cleanup_resources)
 
     app = rumps.App("LiveCut", quit_button=None)
 

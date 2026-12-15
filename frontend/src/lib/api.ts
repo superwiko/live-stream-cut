@@ -341,6 +341,11 @@ export const api = {
         body: JSON.stringify(body),
       });
     },
+    closeWindow(): Promise<OkResponse> {
+      return request<OkResponse>("/api/app/window/close", {
+        method: "POST",
+      });
+    },
   },
 
   sim: {

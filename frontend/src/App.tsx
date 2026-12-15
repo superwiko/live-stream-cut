@@ -149,6 +149,74 @@ export function App() {
     };
   }, [queryClient]);
 
+  // Standard macOS desktop shortcuts:
+  // Cmd+W close standalone window (keeps backend running in menu bar),
+  // Cmd+, open Settings, Cmd+1/2/3 switch main tabs, Cmd+B / Cmd+\ toggle sidebar.
+  useEffect(() => {
+    const isEditable = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+      return target.isContentEditable;
+    };
+
+    const handleDesktopShortcut = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (!e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+
+      const key = e.key.toLowerCase();
+
+      if (key === "w") {
+        e.preventDefault();
+        window.close();
+        // Fallback for Chrome --app windows where window.close() may be ignored:
+        // asks local LiveCut desktop launcher to close its dedicated UI window only.
+        window.setTimeout(() => {
+          if (!window.closed) {
+            void api.app.closeWindow().catch(() => undefined);
+          }
+        }, 120);
+        return;
+      }
+
+      if (key === ",") {
+        e.preventDefault();
+        setManualWizardOpen(false);
+        setActiveTab("settings");
+        return;
+      }
+
+      if (key === "1") {
+        e.preventDefault();
+        setManualWizardOpen(false);
+        setActiveTab("studio");
+        return;
+      }
+
+      if (key === "2") {
+        e.preventDefault();
+        setManualWizardOpen(false);
+        setActiveTab("library");
+        return;
+      }
+
+      if (key === "3") {
+        e.preventDefault();
+        setManualWizardOpen(false);
+        setActiveTab("settings");
+        return;
+      }
+
+      if ((key === "b" || key === "\\") && !isEditable(e.target)) {
+        e.preventDefault();
+        setSidebarCollapsed((prev) => !prev);
+      }
+    };
+
+    window.addEventListener("keydown", handleDesktopShortcut);
+    return () => window.removeEventListener("keydown", handleDesktopShortcut);
+  }, []);
+
   if (setupQuery.isLoading && !setupQuery.data) {
     return (
       <div

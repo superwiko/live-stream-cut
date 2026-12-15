@@ -55,7 +55,7 @@ const RETENTION_PRESETS = [
 
 const FIXED_ASR_MODEL_NAME = "Qwen3-ASR-1.7B-6bit";
 const MAX_ASR_HOTWORDS = 150;
-const FALLBACK_APP_VERSION = "0.1.1";
+const FALLBACK_APP_VERSION = "0.1.2";
 const ACTIVE_UPDATE_STATES = new Set<UpdateInstallState>([
   "downloading",
   "verifying",

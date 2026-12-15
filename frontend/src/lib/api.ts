@@ -28,6 +28,8 @@ import type {
   SubtitleDetail,
   SubtitleFormat,
   UpdateCheckResponse,
+  UpdateInstallRequest,
+  UpdateInstallStatusModel,
 } from "@/types/api";
 
 export class ApiError extends Error {
@@ -312,6 +314,25 @@ export const api = {
       const cleaned = repo?.trim();
       const suffix = cleaned ? `?repo=${encodeURIComponent(cleaned)}` : "";
       return request<UpdateCheckResponse>(`/api/app/check-update${suffix}`);
+    },
+    updateStatus(): Promise<UpdateInstallStatusModel> {
+      return request<UpdateInstallStatusModel>("/api/app/update/status");
+    },
+    installUpdate(body?: UpdateInstallRequest): Promise<UpdateInstallStatusModel> {
+      return request<UpdateInstallStatusModel>("/api/app/update/install", {
+        method: "POST",
+        body: JSON.stringify(body ?? {}),
+      });
+    },
+    applyUpdate(): Promise<UpdateInstallStatusModel> {
+      return request<UpdateInstallStatusModel>("/api/app/update/apply", {
+        method: "POST",
+      });
+    },
+    cancelUpdate(): Promise<UpdateInstallStatusModel> {
+      return request<UpdateInstallStatusModel>("/api/app/update/cancel", {
+        method: "POST",
+      });
     },
     openExternal(url: string): Promise<OkResponse> {
       const body: OpenExternalRequest = { url };

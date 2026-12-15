@@ -308,7 +308,7 @@ coll = COLLECT(
     name="LiveCut",
 )
 
-APP_VERSION = os.environ.get("LIVE_CUT_VERSION", "0.1.0").strip() or "0.1.0"
+APP_VERSION = os.environ.get("LIVE_CUT_VERSION", "0.1.1").strip() or "0.1.1"
 
 app = BUNDLE(
     coll,

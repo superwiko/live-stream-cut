@@ -32,7 +32,7 @@ class AppConfig:
     host: str = "127.0.0.1"
     port: int = 8790
     data_root: Path = Path(".")
-    app_version: str = "0.1.0"
+    app_version: str = "0.1.1"
 
     @property
     def is_sim(self) -> bool:

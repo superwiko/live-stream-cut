@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -26,6 +27,24 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 os.environ.setdefault("LIVE_CUT_UPDATE_REPO", "superwiko/live-stream-cut")
 
 _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_ui_proc_lock = threading.Lock()
+_ui_window_proc: subprocess.Popen[bytes] | None = None
+
+
+def ui_window_profile_dir(data_root: Path) -> Path:
+    """Return the dedicated browser profile directory used by LiveCut's standalone UI window."""
+    return (data_root / "profiles" / "ui-window").expanduser().resolve()
+
+
+def _get_ui_window_proc() -> subprocess.Popen[bytes] | None:
+    with _ui_proc_lock:
+        return _ui_window_proc
+
+
+def _set_ui_window_proc(proc: subprocess.Popen[bytes] | None) -> None:
+    global _ui_window_proc
+    with _ui_proc_lock:
+        _ui_window_proc = proc
 
 
 def _bundle_search_roots() -> list[Path]:
@@ -172,10 +191,10 @@ def open_app_window(url: str, data_root: Path) -> bool:
     """Open LiveCut UI in a standalone Chrome/Edge ``--app`` window, falling back to ``open``."""
     browser = detect_desktop_app_browser()
     if browser is not None:
-        profile_dir = (data_root / "profiles" / "ui-window").expanduser().resolve()
+        profile_dir = ui_window_profile_dir(data_root)
         profile_dir.mkdir(parents=True, exist_ok=True)
         try:
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 [
                     str(browser),
                     f"--app={url}",
@@ -187,6 +206,7 @@ def open_app_window(url: str, data_root: Path) -> bool:
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
+            _set_ui_window_proc(proc)
             return True
         except OSError as exc:
             log.warning("Failed to launch app window via %s: %s", browser, exc)
@@ -207,6 +227,57 @@ def open_app_window(url: str, data_root: Path) -> bool:
     except OSError as exc:
         log.warning("Failed to open default browser for %s: %s", url, exc)
         return False
+
+
+def _close_ui_windows(ui_profile_dir: Path, ui_proc: subprocess.Popen[bytes] | None) -> None:
+    """Gracefully close only LiveCut's dedicated ``--app`` Chrome/Edge UI window(s)."""
+    if ui_proc is not None and ui_proc.poll() is None:
+        with contextlib.suppress(OSError):
+            ui_proc.terminate()
+        try:
+            ui_proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                ui_proc.kill()
+        except OSError:
+            pass
+
+    resolved_dir = ui_profile_dir.expanduser().resolve()
+    # Guard against ever matching a user's regular Chrome/Edge profile directory.
+    if resolved_dir.name != "ui-window" or resolved_dir.parent.name != "profiles":
+        return
+
+    flag_text = f"--user-data-dir={resolved_dir}"
+    pattern = re.escape(flag_text)
+    exact_flag_re = re.compile(rf"(?:^|\s){pattern}(?:\s|$)")
+
+    try:
+        res = subprocess.run(
+            ["pgrep", "-fl", pattern],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.SubprocessError, OSError):
+        return
+
+    if res.returncode != 0 or not res.stdout.strip():
+        return
+
+    self_pid = os.getpid()
+    parent_pid = os.getppid()
+    for line in res.stdout.splitlines():
+        pid_str, _, cmdline = line.strip().partition(" ")
+        if not pid_str.isdigit():
+            continue
+        pid = int(pid_str)
+        if pid <= 0 or pid in (self_pid, parent_pid):
+            continue
+        if not exact_flag_re.search(cmdline):
+            continue
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.kill(pid, signal.SIGTERM)
 
 
 def resolve_current_recordings_dir(base_url: str, data_root: Path) -> Path:
@@ -272,14 +343,28 @@ def _stop_uvicorn(server: Any, thread: threading.Thread, *, timeout_sec: float =
     thread.join(timeout=timeout_sec)
 
 
-def _run_headless(server: Any, thread: threading.Thread) -> int:
+def _run_headless(
+    server: Any,
+    thread: threading.Thread,
+    *,
+    fastapi_app: Any | None = None,
+    data_root: Path | None = None,
+) -> int:
     """Run without macOS menu bar or browser launch, exiting cleanly on SIGTERM/SIGINT."""
     stop_event = threading.Event()
+
+    def _request_quit() -> None:
+        log.info("Headless shutdown requested; stopping uvicorn")
+        stop_event.set()
+        server.should_exit = True
 
     def _on_signal(signum: int, _frame: Any) -> None:
         log.info("Received signal %d in headless mode; initiating graceful shutdown", signum)
         stop_event.set()
         server.should_exit = True
+
+    if fastapi_app is not None:
+        fastapi_app.state.request_app_quit = _request_quit
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
@@ -287,6 +372,8 @@ def _run_headless(server: Any, thread: threading.Thread) -> int:
     while thread.is_alive() and not stop_event.is_set():
         stop_event.wait(timeout=0.25)
 
+    if data_root is not None:
+        _close_ui_windows(ui_window_profile_dir(data_root), _get_ui_window_proc())
     _stop_uvicorn(server, thread)
     return 0
 
@@ -297,34 +384,53 @@ def _run_menubar(
     thread: threading.Thread,
     base_url: str,
     data_root: Path,
+    fastapi_app: Any | None = None,
 ) -> int:
     """Attach macOS menu bar icon via ``rumps`` and open the desktop UI window."""
     import rumps  # type: ignore[import-untyped]
 
     from app.core.paths import logs_dir
 
+    profile_dir = ui_window_profile_dir(data_root)
     shutting_down = threading.Event()
+    quit_requested = threading.Event()
 
     def _graceful_quit(_sender: Any = None) -> None:
         if shutting_down.is_set():
             return
         shutting_down.set()
         log.info("Shutting down LiveCut desktop server...")
+        _close_ui_windows(profile_dir, _get_ui_window_proc())
         _stop_uvicorn(server, thread)
-        rumps.quit_application()
+        with contextlib.suppress(Exception):
+            rumps.quit_application()
+
+    def _request_quit() -> None:
+        log.info("LiveCut quit requested via backend hook (e.g. self-updater)")
+        quit_requested.set()
+        server.should_exit = True
 
     def _on_signal(signum: int, _frame: Any) -> None:
         log.info("Received signal %d; shutting down LiveCut", signum)
+        quit_requested.set()
         server.should_exit = True
-        if not shutting_down.is_set():
-            shutting_down.set()
-            with contextlib.suppress(Exception):
-                rumps.quit_application()
+
+    if fastapi_app is not None:
+        fastapi_app.state.request_app_quit = _request_quit
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
     app = rumps.App("LiveCut", quit_button=None)
+
+    def _poll_quit(timer: Any) -> None:
+        if quit_requested.is_set() or not thread.is_alive():
+            with contextlib.suppress(Exception):
+                timer.stop()
+            _graceful_quit()
+
+    quit_timer = rumps.Timer(_poll_quit, 0.2)
+    quit_timer.start()
 
     @rumps.clicked("打开 LiveCut 工作台")  # type: ignore[untyped-decorator]
     def _open_workspace(_sender: Any) -> None:
@@ -350,6 +456,9 @@ def _run_menubar(
     try:
         app.run()
     finally:
+        with contextlib.suppress(Exception):
+            quit_timer.stop()
+        _close_ui_windows(profile_dir, _get_ui_window_proc())
         _stop_uvicorn(server, thread)
     return 0
 
@@ -411,8 +520,14 @@ def main() -> int:
 
     log.info("LiveCut backend ready at %s (no_gui=%s)", base_url, no_gui)
     if no_gui:
-        return _run_headless(server, thread)
-    return _run_menubar(server=server, thread=thread, base_url=base_url, data_root=cfg.data_root)
+        return _run_headless(server, thread, fastapi_app=fastapi_app, data_root=cfg.data_root)
+    return _run_menubar(
+        server=server,
+        thread=thread,
+        base_url=base_url,
+        data_root=cfg.data_root,
+        fastapi_app=fastapi_app,
+    )
 
 
 if __name__ == "__main__":

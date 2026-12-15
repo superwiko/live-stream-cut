@@ -19,6 +19,15 @@ export type SubtitleFormat = "srt" | "txt" | "json";
 export type ModelDownloadState = "idle" | "downloading" | "ready" | "failed" | "cancelled";
 export type BrowserKind = "chrome" | "msedge" | "chromium";
 export type BrowserInstallState = "idle" | "installing" | "ready" | "failed" | "cancelled";
+export type UpdateInstallState =
+  | "idle"
+  | "downloading"
+  | "verifying"
+  | "ready_to_restart"
+  | "installing"
+  | "restarting"
+  | "failed"
+  | "cancelled";
 export type AsrProvider = "local_qwen" | "cloud_api";
 export type MarkKind = "cut" | "skip";
 export type AlertLevel = "info" | "warning" | "error";
@@ -387,6 +396,28 @@ export interface UpdateCheckResponse {
   published_at: string | null;
   message: string;
   error: string | null;
+  can_self_update?: boolean;
+  self_update_reason?: string | null;
+}
+
+export interface UpdateInstallStatusModel {
+  state: UpdateInstallState;
+  can_self_update: boolean;
+  self_update_reason: string | null;
+  target_version: string | null;
+  asset_name: string | null;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  speed_bps: number;
+  message: string;
+  error: string | null;
+}
+
+export interface UpdateInstallRequest {
+  download_url?: string | null;
+  target_version?: string | null;
+  asset_name?: string | null;
 }
 
 export interface OpenExternalRequest {
@@ -469,5 +500,6 @@ export type WsConsoleFrame =
   | { type: "subtitle_updated"; seq: number; ts: string; data: SubtitleUpdatedEvent }
   | { type: "model_download_updated"; seq: number; ts: string; data: AsrModelStatus }
   | { type: "browser_install_updated"; seq: number; ts: string; data: BrowserInstallStatus }
+  | { type: "app_update_progress"; seq: number; ts: string; data: UpdateInstallStatusModel }
   | { type: "alert"; seq: number; ts: string; data: AlertEvent }
   | { type: "pong"; seq: number; ts: string; data: Record<string, never> };

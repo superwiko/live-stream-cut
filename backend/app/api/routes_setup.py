@@ -18,11 +18,13 @@ from app.schemas.models import (
     SetupStatusResponse,
     ToolCheckModel,
     UpdateCheckResponse,
+    UpdateInstallRequest,
+    UpdateInstallStatusModel,
 )
 from app.services.media.browser_installer import BrowserInstaller
 from app.services.media.model_downloader import AsrModelDownloader
 from app.services.media.probe import check_ffmpeg_version
-from app.services.updater import check_github_release
+from app.services.updater import AppUpdater, check_github_release
 
 router = APIRouter(tags=["setup"])
 
@@ -151,6 +153,89 @@ async def check_update(
         params = await params_repo.get_all_params(conn, data_root=cfg.data_root)
         target_repo = str(params.get("update_repo") or "").strip()
     return await check_github_release(target_repo, cfg.app_version)
+
+
+def _is_runtime_busy_for_restart(request: Request) -> bool:
+    runtime = getattr(request.app.state, "runtime", None)
+    if runtime is None:
+        return False
+    record_state = str(getattr(runtime, "record_state", "stopped"))
+    if record_state not in ("stopped", "idle"):
+        return True
+    slicer = getattr(runtime, "slicer", None)
+    if slicer is not None and int(getattr(slicer, "active_count", 0)) > 0:
+        return True
+    master_sessions = getattr(runtime, "_master_exporting_sessions", None)
+    if master_sessions:
+        return True
+    master_tasks = getattr(runtime, "_master_export_tasks", None)
+    return bool(master_tasks and any(not t.done() for t in master_tasks.values()))
+
+
+@router.get("/api/app/update/status", response_model=UpdateInstallStatusModel)
+async def get_app_update_status(request: Request) -> UpdateInstallStatusModel:
+    updater: AppUpdater = request.app.state.app_updater
+    return updater.get_status()
+
+
+@router.post("/api/app/update/install", response_model=UpdateInstallStatusModel)
+async def install_app_update(
+    request: Request,
+    body: UpdateInstallRequest | None = None,
+) -> UpdateInstallStatusModel:
+    cfg: AppConfig = request.app.state.config
+    conn = request.app.state.db.conn
+    updater: AppUpdater = request.app.state.app_updater
+
+    req_body = body or UpdateInstallRequest()
+    download_url = (req_body.download_url or "").strip()
+    target_version = req_body.target_version
+    asset_name = req_body.asset_name
+
+    if not download_url:
+        params = await params_repo.get_all_params(conn, data_root=cfg.data_root)
+        target_repo = str(params.get("update_repo") or "").strip()
+        check = await check_github_release(target_repo, cfg.app_version)
+        if not check.has_update or not check.download_url:
+            raise HTTPException(
+                status_code=409,
+                detail=check.message or "当前没有可下载的 macOS 安装包更新",
+            )
+        download_url = check.download_url
+        target_version = target_version or check.latest_version
+        asset_name = asset_name or check.asset_name
+
+    try:
+        return await updater.start_install(
+            cfg.data_root,
+            download_url=download_url,
+            target_version=target_version,
+            asset_name=asset_name,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/api/app/update/apply", response_model=UpdateInstallStatusModel)
+async def apply_app_update(request: Request) -> UpdateInstallStatusModel:
+    if _is_runtime_busy_for_restart(request):
+        raise HTTPException(status_code=409, detail="当前正在录制或导出中，请停止后再重启升级")
+
+    cfg: AppConfig = request.app.state.config
+    updater: AppUpdater = request.app.state.app_updater
+    request_quit = getattr(request.app.state, "request_app_quit", None)
+    try:
+        return await updater.apply_update(cfg.data_root, request_quit=request_quit)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/api/app/update/cancel", response_model=UpdateInstallStatusModel)
+async def cancel_app_update(request: Request) -> UpdateInstallStatusModel:
+    updater: AppUpdater = request.app.state.app_updater
+    return await updater.cancel_install()
 
 
 @router.post("/api/app/open-external", response_model=OkResponse)

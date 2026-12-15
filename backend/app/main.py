@@ -35,6 +35,7 @@ from app.services.media.browser_installer import BrowserInstaller
 from app.services.media.model_downloader import AsrModelDownloader
 from app.services.media.subtitle_asr import ProbFn, TranscribeFn
 from app.services.recorder.runtime import AdapterFactory, PipeFactory, RecordRuntime
+from app.services.updater import AppUpdater
 
 log = logging.getLogger("main")
 
@@ -53,6 +54,7 @@ def create_app(
     subtitle_unload_idle_sec: float = 15.0,
     model_downloader: AsrModelDownloader | None = None,
     browser_installer: BrowserInstaller | None = None,
+    app_updater: AppUpdater | None = None,
 ) -> FastAPI:
     """Create and configure the live-stream-cut FastAPI application."""
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
@@ -101,6 +103,12 @@ def create_app(
                 purged,
             )
 
+        if app_updater is not None:
+            app_updater.bind_events(events)
+            updater = app_updater
+        else:
+            updater = AppUpdater(events=events)
+
         app.state.config = cfg
         app.state.clock = clk
         app.state.db = db
@@ -108,10 +116,13 @@ def create_app(
         app.state.runtime = runtime
         app.state.model_downloader = runtime.model_downloader
         app.state.browser_installer = runtime.browser_installer
+        app.state.app_updater = updater
 
         try:
             yield
         finally:
+            with suppress(Exception, asyncio.CancelledError):
+                await asyncio.wait_for(updater.shutdown(), timeout=3.0)
             with suppress(Exception, asyncio.CancelledError):
                 await asyncio.wait_for(runtime.shutdown(), timeout=12.0)
             with suppress(Exception, asyncio.CancelledError):

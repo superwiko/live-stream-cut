@@ -21,6 +21,16 @@ SubtitleFormat = Literal["srt", "txt", "json"]
 ModelDownloadState = Literal["idle", "downloading", "ready", "failed", "cancelled"]
 BrowserKind = Literal["chrome", "msedge", "chromium"]
 BrowserInstallState = Literal["idle", "installing", "ready", "failed", "cancelled"]
+UpdateInstallState = Literal[
+    "idle",
+    "downloading",
+    "verifying",
+    "ready_to_restart",
+    "installing",
+    "restarting",
+    "failed",
+    "cancelled",
+]
 AsrProvider = Literal["local_qwen", "cloud_api"]
 MarkKind = Literal["cut", "skip"]
 
@@ -393,6 +403,28 @@ class UpdateCheckResponse(BaseModel):
     asset_name: str | None = None
     asset_size_bytes: int | None = None
     published_at: str | None = None
+    message: str = ""
+    error: str | None = None
+    can_self_update: bool = False
+    self_update_reason: str | None = None
+
+
+class UpdateInstallRequest(BaseModel):
+    download_url: str | None = Field(default=None, max_length=2048)
+    target_version: str | None = Field(default=None, max_length=64)
+    asset_name: str | None = Field(default=None, max_length=256)
+
+
+class UpdateInstallStatusModel(BaseModel):
+    state: UpdateInstallState = "idle"
+    can_self_update: bool = False
+    self_update_reason: str | None = None
+    target_version: str | None = None
+    asset_name: str | None = None
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    percent: float = 0.0
+    speed_bps: float = 0.0
     message: str = ""
     error: str | None = None
 

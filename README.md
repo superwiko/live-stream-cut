@@ -27,7 +27,7 @@
    - 按 **`R`** 重置切片起点跳过无关片段；
    - 支持极速无损（`copy`）与 Apple Silicon VideoToolbox 硬件精准帧（`smart_cut`）双模式、事后二次微调重切（recut）以及整场母带导出 MP4。
 4. **可选离线高精度字幕引擎**：集成 `Silero VAD` + `Qwen3-ASR-1.7B-6bit`（Apple Silicon MLX），支持 `.txt` 自定义专有名词热词表导入/导出，自动输出 `.srt` / `.txt` / `.transcript.json`，支持在播放器内点击字幕精准跳转。
-5. **国内直连与版本更新**：拉流直连剥离代理；模型下载默认走 `hf-mirror.com`（自动禁用 Xet 绕过），内置 Chromium 安装默认走 `npmmirror`；设置页支持一键检查 GitHub Releases 更新。
+5. **国内直连与在线升级**：拉流直连剥离代理；模型下载默认走 `hf-mirror.com`（自动禁用 Xet 绕过），内置 Chromium 安装默认走 `npmmirror`；设置页支持检查 GitHub Releases 更新、在线下载校验安装包并由用户自行选择「立即重启生效」或「先不重启」。
 
 ## 从源码开发与打包
 
@@ -47,13 +47,13 @@ make install-asr
 # 离线模拟模式启动（可连接 sim:portrait 或 sim:landscape 测试横竖屏录制切片）
 make dev-sim
 
-# 真实模式启动（后端 127.0.0.1:8790 / 前端 127.0.0.1:5175 / 数据目录 ~/.live-stream-cut）
+# 真实开发模式启动（后端 127.0.0.1:8791 / 前端 127.0.0.1:5175 / 数据目录 ~/.live-stream-cut-dev，与生产版 8790 彻底隔离）
 make dev
 
 # 运行全量检查与测试（ruff / mypy --strict / pytest / eslint / tsc / vite build）
 make test
 
-# 构建 Apple Silicon macOS 安装包（dist/LiveCut-v0.1.0-arm64.dmg）
+# 构建 Apple Silicon macOS 安装包（dist/LiveCut-v0.1.1-arm64.dmg）
 make dmg
 ```
 

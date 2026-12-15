@@ -21,6 +21,7 @@ import {
   Save,
   Settings as SettingsIcon,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
@@ -41,6 +42,8 @@ import type {
   SliceMode,
   ToolCheck,
   UpdateCheckResponse,
+  UpdateInstallRequest,
+  UpdateInstallState,
 } from "@/types/api";
 
 const RETENTION_PRESETS = [
@@ -52,7 +55,13 @@ const RETENTION_PRESETS = [
 
 const FIXED_ASR_MODEL_NAME = "Qwen3-ASR-1.7B-6bit";
 const MAX_ASR_HOTWORDS = 150;
-const FALLBACK_APP_VERSION = "0.1.0";
+const FALLBACK_APP_VERSION = "0.1.1";
+const ACTIVE_UPDATE_STATES = new Set<UpdateInstallState>([
+  "downloading",
+  "verifying",
+  "installing",
+  "restarting",
+]);
 
 function formatVersionTag(version: string | null | undefined): string {
   const cleaned = (version || FALLBACK_APP_VERSION).trim().replace(/^[vV]+/, "");
@@ -194,10 +203,20 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
       query.state.data?.browser.install_state === "installing" ? 1000 : false,
   });
 
+  const updateStatusQuery = useQuery({
+    queryKey: ["app-update-status"],
+    queryFn: () => api.app.updateStatus(),
+    refetchInterval: (query) => {
+      const state = query.state.data?.state;
+      return state && ACTIVE_UPDATE_STATES.has(state) ? 800 : false;
+    },
+  });
+
   const [form, setForm] = useState<SettingsFormState | null>(null);
   const [saveMessage, setSaveMessage] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [useMirror, setUseMirror] = useState(true);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResponse | null>(null);
+  const [deferUpdateRestart, setDeferUpdateRestart] = useState(false);
   const hotwordsFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [editingRoomId, setEditingRoomId] = useState<string | null>(null);
@@ -335,6 +354,85 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
       toast.error(err instanceof ApiError ? err.detail : "检查更新失败");
     },
   });
+
+  const installUpdateMutation = useMutation({
+    mutationFn: (body?: UpdateInstallRequest) => api.app.installUpdate(body),
+    onSuccess: (status) => {
+      setDeferUpdateRestart(false);
+      queryClient.setQueryData(["app-update-status"], status);
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "启动在线更新下载失败");
+    },
+  });
+
+  const applyUpdateMutation = useMutation({
+    mutationFn: () => api.app.applyUpdate(),
+    onSuccess: (status) => {
+      setDeferUpdateRestart(false);
+      queryClient.setQueryData(["app-update-status"], status);
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "应用更新并重启失败");
+    },
+  });
+
+  const cancelUpdateMutation = useMutation({
+    mutationFn: () => api.app.cancelUpdate(),
+    onSuccess: (status) => {
+      setDeferUpdateRestart(false);
+      queryClient.setQueryData(["app-update-status"], status);
+      toast.info("已取消更新下载");
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : "取消更新下载失败");
+    },
+  });
+
+  const isUpdateRestarting = updateStatusQuery.data?.state === "restarting";
+  const isUpdateReadyToRestart = updateStatusQuery.data?.state === "ready_to_restart";
+
+  useEffect(() => {
+    if (!isUpdateReadyToRestart) {
+      setDeferUpdateRestart(false);
+    }
+  }, [isUpdateReadyToRestart]);
+
+  useEffect(() => {
+    if (!isUpdateRestarting) return;
+    let cancelled = false;
+    let pollTimer: number | null = null;
+
+    const probeHealth = async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch("/api/health", { cache: "no-store" });
+        if (!cancelled && res.ok) {
+          window.location.reload();
+          return;
+        }
+      } catch {
+        // Backend is restarting; wait for the relaunched process to come back up.
+      }
+      if (!cancelled) {
+        pollTimer = window.setTimeout(() => {
+          void probeHealth();
+        }, 1500);
+      }
+    };
+
+    const initialTimer = window.setTimeout(() => {
+      void probeHealth();
+    }, 4000);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+      }
+    };
+  }, [isUpdateRestarting]);
 
   const openExternalMutation = useMutation({
     mutationFn: (url: string) => api.app.openExternal(url),
@@ -540,6 +638,295 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
   const selfCheck = selfCheckQuery.data;
   const asrModelStatus = asrModelStatusQuery.data;
   const browserInstallStatus = setupStatusQuery.data?.browser;
+  const updateInstallStatus = updateStatusQuery.data;
+  const updateInstallState = updateInstallStatus?.state ?? "idle";
+  const isSelfUpdateActive = ACTIVE_UPDATE_STATES.has(updateInstallState);
+  const isSelfUpdateReadyToRestart = updateInstallState === "ready_to_restart";
+  const isSelfUpdateFailed = updateInstallState === "failed";
+  const isSelfUpdateCancelled = updateInstallState === "cancelled";
+  const hasUpdatePanelContent = Boolean(
+    updateResult ||
+      isSelfUpdateActive ||
+      isSelfUpdateReadyToRestart ||
+      isSelfUpdateFailed ||
+      isSelfUpdateCancelled
+  );
+  const selfUpdateDisabledReason =
+    updateResult?.self_update_reason || updateInstallStatus?.self_update_reason || null;
+  const canRetrySelfUpdate = Boolean(
+    updateResult?.can_self_update ?? updateInstallStatus?.can_self_update
+  );
+
+  const handleStartSelfUpdate = () => {
+    installUpdateMutation.mutate({
+      download_url: updateResult?.download_url ?? undefined,
+      target_version:
+        updateResult?.latest_version ?? updateInstallStatus?.target_version ?? undefined,
+      asset_name: updateResult?.asset_name ?? updateInstallStatus?.asset_name ?? undefined,
+    });
+  };
+
+  const renderSelfUpdateReadyToRestart = () => {
+    if (!updateInstallStatus || !isSelfUpdateReadyToRestart) return null;
+    const readyVersionTag = formatVersionTag(
+      updateInstallStatus.target_version || updateResult?.latest_version
+    );
+
+    if (deferUpdateRestart) {
+      return (
+        <div
+          data-testid="card-self-update-deferred"
+          className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50/75 px-3.5 py-2.5 text-[12px] text-emerald-900"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+            <span className="min-w-0">
+              已暂缓重启（{readyVersionTag} 已就绪），随时可点击「立即重启生效」
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="btn-apply-update-restart"
+            disabled={applyUpdateMutation.isPending}
+            onClick={() => applyUpdateMutation.mutate()}
+            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-emerald-700 px-2.5 text-[11.5px] font-medium text-white shadow-sm transition-colors hover:bg-emerald-800 disabled:opacity-50"
+          >
+            {applyUpdateMutation.isPending ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <RotateCcw className="h-3 w-3" />
+            )}
+            <span>立即重启生效</span>
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <div
+        data-testid="card-self-update-ready"
+        className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/90 p-3.5"
+      >
+        <div className="flex items-start gap-2.5">
+          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+          <div className="min-w-0 flex-1">
+            <p className="text-[12.5px] font-semibold text-emerald-950">
+              新版本 {readyVersionTag} 已下载并校验完成
+            </p>
+            <p className="mt-0.5 text-[11.5px] text-emerald-800/90">
+              不会强制重启；你可以立即重启生效，或先继续使用、稍后再重启
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="btn-apply-update-restart"
+            disabled={applyUpdateMutation.isPending}
+            onClick={() => applyUpdateMutation.mutate()}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-emerald-800 disabled:opacity-50"
+          >
+            {applyUpdateMutation.isPending ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <RotateCcw className="h-3.5 w-3.5" />
+            )}
+            <span>立即重启生效</span>
+          </button>
+          <button
+            type="button"
+            data-testid="btn-defer-update-restart"
+            disabled={applyUpdateMutation.isPending}
+            onClick={() => {
+              setDeferUpdateRestart(true);
+              toast.info("已暂缓重启，随时可点击「立即重启生效」");
+            }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-[12px] font-medium text-emerald-900 transition-colors hover:bg-emerald-50 disabled:opacity-50"
+          >
+            <span>先不重启（稍后再说）</span>
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderSelfUpdateProgress = () => {
+    if (!updateInstallStatus || !isSelfUpdateActive) return null;
+
+    if (
+      updateInstallStatus.state === "restarting" ||
+      updateInstallStatus.state === "installing"
+    ) {
+      return (
+        <div
+          data-testid="card-self-update-progress"
+          className="rounded-xl border border-emerald-200 bg-emerald-50/90 p-3.5"
+        >
+          <div className="flex items-center gap-2.5">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+            <div className="min-w-0 flex-1">
+              <p className="text-[12.5px] font-semibold text-emerald-950">
+                正在替换为新版本并重启 LiveCut，请稍候...
+              </p>
+              {updateInstallStatus.message &&
+              !updateInstallStatus.message.includes("正在替换为新版本并重启") ? (
+                <p className="mt-0.5 text-[11.5px] text-emerald-800/90">
+                  {updateInstallStatus.message}
+                </p>
+              ) : null}
+            </div>
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-emerald-600" />
+          </div>
+        </div>
+      );
+    }
+
+    const isDownloading = updateInstallStatus.state === "downloading";
+    const isVerifying = updateInstallStatus.state === "verifying";
+    const defaultStageMsg = isDownloading
+      ? `正在下载 ${updateInstallStatus.asset_name || "更新包"}...`
+      : "正在校验安装包签名与完整性...";
+    const clampedPercent = Math.min(100, Math.max(0, updateInstallStatus.percent));
+    const barPercent = isDownloading
+      ? clampedPercent
+      : clampedPercent > 0
+        ? clampedPercent
+        : 95;
+
+    return (
+      <div
+        data-testid="card-self-update-progress"
+        className="space-y-2.5 rounded-xl border border-sky-200 bg-sky-50/75 p-3.5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            {isVerifying ? (
+              <ShieldCheck className="h-4 w-4 shrink-0 text-sky-600" />
+            ) : (
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-sky-600" />
+            )}
+            <span className="truncate text-[12.5px] font-semibold text-sky-950">
+              {updateInstallStatus.message || defaultStageMsg}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2.5">
+            {isDownloading || clampedPercent > 0 ? (
+              <span
+                data-testid="self-update-percent"
+                className="font-mono text-[12px] font-semibold tabular-nums text-sky-900"
+              >
+                {clampedPercent.toFixed(1)}%
+              </span>
+            ) : null}
+            {isDownloading ? (
+              <button
+                type="button"
+                data-testid="btn-cancel-self-update"
+                disabled={cancelUpdateMutation.isPending}
+                onClick={() => cancelUpdateMutation.mutate()}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-sky-300 bg-white px-2.5 text-[11.5px] font-medium text-sky-900 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:opacity-50"
+              >
+                {cancelUpdateMutation.isPending ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <X className="h-3 w-3" />
+                )}
+                <span>取消下载</span>
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="h-2 w-full overflow-hidden rounded-full bg-sky-100">
+          <div
+            data-testid="self-update-progress-bar"
+            className={cn(
+              "h-full rounded-full bg-sky-600 transition-[width] duration-300 ease-out",
+              !isDownloading ? "animate-pulse" : ""
+            )}
+            style={{ width: `${barPercent}%` }}
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-sky-900/90">
+          <span className="truncate font-mono">
+            {updateInstallStatus.asset_name ||
+              (updateInstallStatus.target_version
+                ? `LiveCut ${formatVersionTag(updateInstallStatus.target_version)}`
+                : "LiveCut 更新包")}
+          </span>
+          {isDownloading ? (
+            <span className="shrink-0 font-mono tabular-nums text-sky-800">
+              {formatBytes(updateInstallStatus.downloaded_bytes)}
+              {updateInstallStatus.total_bytes > 0
+                ? ` / ${formatBytes(updateInstallStatus.total_bytes)}`
+                : ""}
+              {updateInstallStatus.speed_bps > 0
+                ? ` · ${formatBytes(updateInstallStatus.speed_bps)}/s`
+                : ""}
+            </span>
+          ) : (
+            <span className="shrink-0 text-sky-800">
+              校验完成后由你确认重启，不会强制中断当前操作
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const renderSelfUpdateFeedback = () => {
+    if (!updateInstallStatus || (!isSelfUpdateFailed && !isSelfUpdateCancelled)) return null;
+
+    return (
+      <div
+        data-testid="card-self-update-feedback"
+        className={cn(
+          "flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 text-[12px]",
+          isSelfUpdateFailed
+            ? "border-red-200 bg-red-50 text-red-700"
+            : "border-amber-200 bg-amber-50 text-amber-800"
+        )}
+      >
+        <div className="flex min-w-0 items-start gap-2">
+          {isSelfUpdateFailed ? (
+            <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
+          ) : (
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+          )}
+          <span className="min-w-0 break-words">
+            {isSelfUpdateFailed
+              ? updateInstallStatus.error || updateInstallStatus.message || "在线升级失败，请重试"
+              : updateInstallStatus.message || "已取消本次在线升级"}
+          </span>
+        </div>
+
+        {canRetrySelfUpdate ? (
+          <button
+            type="button"
+            data-testid="btn-retry-self-update"
+            disabled={installUpdateMutation.isPending}
+            onClick={handleStartSelfUpdate}
+            className={cn(
+              "inline-flex h-7 shrink-0 items-center gap-1 rounded-md border bg-white px-2.5 text-[11.5px] font-medium transition-colors disabled:opacity-50",
+              isSelfUpdateFailed
+                ? "border-red-200 text-red-700 hover:bg-red-50"
+                : "border-amber-300 text-amber-900 hover:bg-amber-50"
+            )}
+          >
+            {installUpdateMutation.isPending ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3 w-3" />
+            )}
+            <span>重试升级</span>
+          </button>
+        ) : null}
+      </div>
+    );
+  };
   const savedRecordingsDir = settingsQuery.data?.recordings_dir ?? "";
   const currentVersionTag = formatVersionTag(updateResult?.current_version);
   const defaultRecordingsDir = settingsQuery.data?.default_recordings_dir ?? "";
@@ -611,7 +998,7 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
             <div
               className={cn(
                 "flex flex-wrap items-center justify-between gap-3",
-                updateResult ? "border-b border-line pb-3" : ""
+                hasUpdatePanelContent ? "border-b border-line pb-3" : ""
               )}
             >
               <div className="flex items-center gap-2">
@@ -636,7 +1023,7 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
                 <button
                   type="button"
                   data-testid="btn-check-update"
-                  disabled={checkUpdateMutation.isPending}
+                  disabled={checkUpdateMutation.isPending || isSelfUpdateActive}
                   onClick={() => checkUpdateMutation.mutate(undefined)}
                   className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 disabled:opacity-50"
                 >
@@ -661,116 +1048,201 @@ export function SettingsPage({ onOpenSetupWizard }: SettingsPageProps = {}) {
               </div>
             </div>
 
-            {updateResult ? (
-              <div className="mt-3">
-                {updateResult.has_update ? (
-                  <div
-                    data-testid="card-update-available"
-                    className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/80 p-4"
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="inline-flex items-center gap-1 text-[13px] font-semibold text-emerald-950">
-                            <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-                            <span>
-                              发现新版本 {formatVersionTag(updateResult.latest_version)}
+            {hasUpdatePanelContent ? (
+              <div className="mt-3 space-y-3">
+                {updateResult ? (
+                  updateResult.has_update ? (
+                    <div
+                      data-testid="card-update-available"
+                      className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/80 p-4"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="inline-flex items-center gap-1 text-[13px] font-semibold text-emerald-950">
+                              <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                              <span>
+                                发现新版本 {formatVersionTag(updateResult.latest_version)}
+                              </span>
                             </span>
-                          </span>
-                          {updateResult.release_name &&
-                          updateResult.release_name !== updateResult.latest_version &&
-                          updateResult.release_name !== formatVersionTag(updateResult.latest_version) ? (
-                            <span className="rounded bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
-                              {updateResult.release_name}
-                            </span>
-                          ) : null}
+                            {updateResult.release_name &&
+                            updateResult.release_name !== updateResult.latest_version &&
+                            updateResult.release_name !==
+                              formatVersionTag(updateResult.latest_version) ? (
+                              <span className="rounded bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                                {updateResult.release_name}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-emerald-800/90">
+                            {updateResult.published_at ? (
+                              <span>发布时间：{formatShanghaiTime(updateResult.published_at)}</span>
+                            ) : null}
+                            {updateResult.asset_name ? (
+                              <span className="font-mono">
+                                {updateResult.asset_name}
+                                {updateResult.asset_size_bytes
+                                  ? ` (${formatBytes(updateResult.asset_size_bytes)})`
+                                  : ""}
+                              </span>
+                            ) : null}
+                          </div>
                         </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-emerald-800/90">
-                          {updateResult.published_at ? (
-                            <span>发布时间：{formatShanghaiTime(updateResult.published_at)}</span>
-                          ) : null}
-                          {updateResult.asset_name ? (
-                            <span className="font-mono">
-                              {updateResult.asset_name}
-                              {updateResult.asset_size_bytes
-                                ? ` (${formatBytes(updateResult.asset_size_bytes)})`
-                                : ""}
-                            </span>
-                          ) : null}
-                        </div>
-                      </div>
-                      <span className="rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-medium text-white">
-                        有新版本
-                      </span>
-                    </div>
-
-                    {updateResult.release_notes ? (
-                      <div
-                        data-testid="update-release-notes"
-                        className="max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg border border-emerald-200/80 bg-white/90 p-3 text-[12px] leading-relaxed text-ink-secondary"
-                      >
-                        {updateResult.release_notes}
-                      </div>
-                    ) : null}
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      {updateResult.download_url ? (
-                        <button
-                          type="button"
-                          data-testid="btn-download-dmg"
-                          disabled={openExternalMutation.isPending}
-                          onClick={() => openExternalMutation.mutate(updateResult.download_url!)}
-                          className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-emerald-800 disabled:opacity-50"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          <span>下载新版 .dmg</span>
-                        </button>
-                      ) : null}
-                      {updateResult.release_url ? (
-                        <button
-                          type="button"
-                          data-testid="btn-open-release-page"
-                          disabled={openExternalMutation.isPending}
-                          onClick={() => openExternalMutation.mutate(updateResult.release_url!)}
-                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-[12px] font-medium text-emerald-900 transition-colors hover:bg-emerald-50 disabled:opacity-50"
-                        >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                          <span>打开 Release 页面</span>
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-                ) : (
-                  <div
-                    data-testid="card-update-status"
-                    className={cn(
-                      "flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[12px]",
-                      updateResult.error
-                        ? "border-red-200 bg-red-50 text-red-700"
-                        : updateResult.configured && updateResult.latest_version
-                          ? "border-emerald-200 bg-emerald-50/70 text-emerald-800"
-                          : "border-amber-200 bg-amber-50/70 text-amber-800"
-                    )}
-                  >
-                    {updateResult.error ? (
-                      <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
-                    ) : updateResult.configured && updateResult.latest_version ? (
-                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
-                    ) : (
-                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
-                    )}
-                    <div className="min-w-0">
-                      <span>{updateResult.message || updateResult.error || "已完成更新检测"}</span>
-                      {updateResult.error &&
-                      updateResult.message &&
-                      !updateResult.message.includes(updateResult.error) ? (
-                        <span className="ml-1.5 font-mono text-[11px] opacity-80">
-                          ({updateResult.error})
+                        <span className="rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-medium text-white">
+                          有新版本
                         </span>
+                      </div>
+
+                      {updateResult.release_notes ? (
+                        <div
+                          data-testid="update-release-notes"
+                          className="max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg border border-emerald-200/80 bg-white/90 p-3 text-[12px] leading-relaxed text-ink-secondary"
+                        >
+                          {updateResult.release_notes}
+                        </div>
                       ) : null}
+
+                      {isSelfUpdateActive ? (
+                        renderSelfUpdateProgress()
+                      ) : isSelfUpdateReadyToRestart ? (
+                        renderSelfUpdateReadyToRestart()
+                      ) : (
+                        <>
+                          {renderSelfUpdateFeedback()}
+
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              {updateResult.can_self_update ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    data-testid="btn-self-update"
+                                    disabled={installUpdateMutation.isPending}
+                                    onClick={handleStartSelfUpdate}
+                                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-emerald-800 disabled:opacity-50"
+                                  >
+                                    {installUpdateMutation.isPending ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    ) : (
+                                      <Sparkles className="h-3.5 w-3.5" />
+                                    )}
+                                    <span>在线下载更新</span>
+                                  </button>
+                                  {updateResult.download_url ? (
+                                    <button
+                                      type="button"
+                                      data-testid="btn-download-dmg"
+                                      disabled={openExternalMutation.isPending}
+                                      onClick={() =>
+                                        openExternalMutation.mutate(updateResult.download_url!)
+                                      }
+                                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-[12px] font-medium text-emerald-900 transition-colors hover:bg-emerald-50 disabled:opacity-50"
+                                    >
+                                      <Download className="h-3.5 w-3.5" />
+                                      <span>下载新版 .dmg</span>
+                                    </button>
+                                  ) : null}
+                                  {updateResult.release_url ? (
+                                    <button
+                                      type="button"
+                                      data-testid="btn-open-release-page"
+                                      disabled={openExternalMutation.isPending}
+                                      onClick={() =>
+                                        openExternalMutation.mutate(updateResult.release_url!)
+                                      }
+                                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-[12px] font-medium text-emerald-900 transition-colors hover:bg-emerald-50 disabled:opacity-50"
+                                    >
+                                      <ExternalLink className="h-3.5 w-3.5" />
+                                      <span>查看更新日志 / Release 页面</span>
+                                    </button>
+                                  ) : null}
+                                </>
+                              ) : (
+                                <>
+                                  {updateResult.download_url ? (
+                                    <button
+                                      type="button"
+                                      data-testid="btn-download-dmg"
+                                      disabled={openExternalMutation.isPending}
+                                      onClick={() =>
+                                        openExternalMutation.mutate(updateResult.download_url!)
+                                      }
+                                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-emerald-800 disabled:opacity-50"
+                                    >
+                                      <Download className="h-3.5 w-3.5" />
+                                      <span>下载新版 .dmg</span>
+                                    </button>
+                                  ) : null}
+                                  {updateResult.release_url ? (
+                                    <button
+                                      type="button"
+                                      data-testid="btn-open-release-page"
+                                      disabled={openExternalMutation.isPending}
+                                      onClick={() =>
+                                        openExternalMutation.mutate(updateResult.release_url!)
+                                      }
+                                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-[12px] font-medium text-emerald-900 transition-colors hover:bg-emerald-50 disabled:opacity-50"
+                                    >
+                                      <ExternalLink className="h-3.5 w-3.5" />
+                                      <span>打开 Release 页面</span>
+                                    </button>
+                                  ) : null}
+                                </>
+                              )}
+                            </div>
+
+                            {!updateResult.can_self_update && selfUpdateDisabledReason ? (
+                              <p
+                                data-testid="text-self-update-reason"
+                                className="text-[11.5px] text-emerald-900/75"
+                              >
+                                {selfUpdateDisabledReason}
+                              </p>
+                            ) : null}
+                          </div>
+                        </>
+                      )}
                     </div>
-                  </div>
-                )}
+                  ) : (
+                    <div
+                      data-testid="card-update-status"
+                      className={cn(
+                        "flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[12px]",
+                        updateResult.error
+                          ? "border-red-200 bg-red-50 text-red-700"
+                          : updateResult.configured && updateResult.latest_version
+                            ? "border-emerald-200 bg-emerald-50/70 text-emerald-800"
+                            : "border-amber-200 bg-amber-50/70 text-amber-800"
+                      )}
+                    >
+                      {updateResult.error ? (
+                        <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
+                      ) : updateResult.configured && updateResult.latest_version ? (
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                      ) : (
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                      )}
+                      <div className="min-w-0">
+                        <span>{updateResult.message || updateResult.error || "已完成更新检测"}</span>
+                        {updateResult.error &&
+                        updateResult.message &&
+                        !updateResult.message.includes(updateResult.error) ? (
+                          <span className="ml-1.5 font-mono text-[11px] opacity-80">
+                            ({updateResult.error})
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                  )
+                ) : null}
+
+                {!updateResult?.has_update
+                  ? isSelfUpdateActive
+                    ? renderSelfUpdateProgress()
+                    : isSelfUpdateReadyToRestart
+                      ? renderSelfUpdateReadyToRestart()
+                      : renderSelfUpdateFeedback()
+                  : null}
               </div>
             ) : null}
           </section>

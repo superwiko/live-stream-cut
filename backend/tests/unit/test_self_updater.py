@@ -890,6 +890,16 @@ def test_headless_request_quit_signals_host_pid_and_onedir_env_discovery(
     assert os.environ["LIVE_CUT_FRONTEND_DIST"] == str((internal_dir / "frontend_dist").resolve())
     assert os.environ["LIVE_CUT_BUNDLED_BIN_DIR"] == str((internal_dir / "bin").resolve())
 
+    # Stale non-existent inherited paths (e.g. from older v0.1.x Frameworks/bin) must be replaced
+    monkeypatch.setenv(
+        "LIVE_CUT_FRONTEND_DIST",
+        str(tmp_path / "deleted_overlay" / "frontend_dist"),
+    )
+    monkeypatch.setenv("LIVE_CUT_BUNDLED_BIN_DIR", str(tmp_path / "old_Frameworks" / "bin"))
+    desktop_entry.configure_runtime_env()
+    assert os.environ["LIVE_CUT_FRONTEND_DIST"] == str((internal_dir / "frontend_dist").resolve())
+    assert os.environ["LIVE_CUT_BUNDLED_BIN_DIR"] == str((internal_dir / "bin").resolve())
+
     # 2. _run_headless registers request_app_quit which signals LIVE_CUT_HOST_PID and exits server
     fake_host_pid = 65432 if os.getpid() != 65432 else 65433
     monkeypatch.setenv("LIVE_CUT_HOST_PID", str(fake_host_pid))

@@ -334,6 +334,13 @@ function spawnBackendSidecar(cfg) {
     LIVE_CUT_UPDATE_REPO: process.env.LIVE_CUT_UPDATE_REPO || "superwiko/live-stream-cut",
     HF_HUB_DISABLE_XET: "1",
   };
+  // Scrub overlay/bundle env vars that macOS `open` may inherit from an older updater process.
+  delete env.LIVE_CUT_OVERLAY_VERSION;
+  delete env.LIVE_CUT_OVERLAY_DIR;
+  if (cfg.isPackaged) {
+    delete env.LIVE_CUT_FRONTEND_DIST;
+    delete env.LIVE_CUT_BUNDLED_BIN_DIR;
+  }
 
   logSidecarLine(`Spawning backend: ${spec.command} ${spec.args.join(" ")}`.trim());
 

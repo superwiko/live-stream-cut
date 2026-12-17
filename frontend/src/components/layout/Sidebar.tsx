@@ -172,7 +172,7 @@ export function Sidebar({
             title={updateBadge.title}
             className={cn(
               "relative flex w-full items-center rounded-lg border text-[12.5px] font-medium transition-colors",
-              collapsed ? "h-9 justify-center px-0" : "h-9 gap-2 px-2.5",
+              collapsed ? "h-9 justify-center px-0" : "h-9 gap-1.5 px-2",
               updateBadge.kind === "ready"
                 ? "border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
                 : updateBadge.kind === "downloading"
@@ -183,7 +183,7 @@ export function Sidebar({
             <ArrowUpCircle className="h-[16px] w-[16px] shrink-0" />
             {!collapsed ? (
               <>
-                <span className="truncate">{t("update.updateNow")}</span>
+                <span className="truncate">{t("sidebar.update.cta")}</span>
                 <span
                   className={cn(
                     "ml-auto inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium",

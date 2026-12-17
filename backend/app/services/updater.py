@@ -52,6 +52,15 @@ _ALLOWED_EXACT_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
 _DOWNLOAD_CHUNK_SIZE = 131_072
 _SELF_UPDATE_TARGET_ENV = "LIVE_CUT_SELF_UPDATE_TARGET_APP"
 _HOST_PID_ENV = "LIVE_CUT_HOST_PID"
+_STALE_RELAUNCH_ENV_KEYS: tuple[str, ...] = (
+    "LIVE_CUT_OVERLAY_VERSION",
+    "LIVE_CUT_OVERLAY_DIR",
+    "LIVE_CUT_FRONTEND_DIST",
+    "LIVE_CUT_BUNDLED_BIN_DIR",
+    "LIVE_CUT_HOST_PID",
+    "LIVE_CUT_NO_GUI",
+    "LIVE_CUT_SELF_UPDATE_TARGET_APP",
+)
 _REQUIRED_PATCH_FILES: frozenset[str] = frozenset(
     {
         "backend/app/__init__.py",
@@ -496,6 +505,7 @@ def render_relaunch_script(
         'if [ -n "$SCRIPT_PATH" ] && [ -f "$SCRIPT_PATH" ]; then\n'
         '  rm -f "$SCRIPT_PATH" >/dev/null 2>&1 || true\n'
         "fi\n\n"
+        f"unset {' '.join(_STALE_RELAUNCH_ENV_KEYS)}\n\n"
         'log_msg "Hot-patch overlay staged; relaunching $TARGET_APP"\n'
         'open "$TARGET_APP"\n'
         "exit 0\n"
@@ -556,6 +566,7 @@ def render_apply_update_script(
         '    mv "$BACKUP_APP" "$TARGET_APP" >/dev/null 2>&1 || true\n'
         "  fi\n"
         "  cleanup_mount\n"
+        f"  unset {' '.join(_STALE_RELAUNCH_ENV_KEYS)}\n"
         '  if [ -d "$TARGET_APP" ]; then\n'
         '    open "$TARGET_APP" >/dev/null 2>&1 || true\n'
         "  fi\n"
@@ -601,6 +612,7 @@ def render_apply_update_script(
         'if [ -n "$SCRIPT_PATH" ] && [ -f "$SCRIPT_PATH" ]; then\n'
         '  rm -f "$SCRIPT_PATH" >/dev/null 2>&1 || true\n'
         "fi\n\n"
+        f"unset {' '.join(_STALE_RELAUNCH_ENV_KEYS)}\n\n"
         'log_msg "Update applied successfully; launching $TARGET_APP"\n'
         'open "$TARGET_APP"\n'
         "exit 0\n"
@@ -745,11 +757,13 @@ async def _default_verify_dmg(dmg_path: Path, cancel_event: asyncio.Event) -> No
 
 
 def _default_spawn_update_helper(script_path: Path) -> None:
+    clean_env = {k: v for k, v in os.environ.items() if k not in _STALE_RELAUNCH_ENV_KEYS}
     subprocess.Popen(
         ["/bin/sh", str(script_path)],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=clean_env,
         start_new_session=True,
     )
 

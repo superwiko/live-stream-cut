@@ -50,6 +50,9 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
     raw_data = source.get("LIVE_CUT_DATA_DIR")
     override = Path(raw_data).expanduser() if raw_data else None
     overlay_version = source.get("LIVE_CUT_OVERLAY_VERSION", "").strip()
+    overlay_dir = source.get("LIVE_CUT_OVERLAY_DIR", "").strip()
+    if overlay_version and overlay_dir and not Path(overlay_dir).expanduser().is_dir():
+        overlay_version = ""
     app_version = overlay_version or AppConfig.app_version
     return AppConfig(
         mode=mode,

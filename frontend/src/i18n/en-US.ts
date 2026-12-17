@@ -64,8 +64,9 @@ export const enUS: Record<I18nKey, string> = {
   "sidebar.expand": "Expand Sidebar (⌘B)",
   "sidebar.collapse": "Collapse Sidebar (⌘B)",
   "sidebar.recordingTooltip": "Recording {duration} ({shortcut})",
+  "sidebar.update.cta": "Update",
   "sidebar.update.ready": "Restart",
-  "sidebar.update.downloading": "Downloading",
+  "sidebar.update.downloading": "Updating",
   "sidebar.update.new": "New",
 
   // Update Modal

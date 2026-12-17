@@ -62,6 +62,7 @@ export const zhCN = {
   "sidebar.expand": "展开侧栏 (⌘B)",
   "sidebar.collapse": "收起侧栏 (⌘B)",
   "sidebar.recordingTooltip": "录制中 {duration} ({shortcut})",
+  "sidebar.update.cta": "立即更新",
   "sidebar.update.ready": "待重启",
   "sidebar.update.downloading": "下载中",
   "sidebar.update.new": "新版本",

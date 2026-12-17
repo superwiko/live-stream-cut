@@ -135,6 +135,28 @@ def _activate_overlay_env(active_path: Path, active_version: str) -> Path:
     return resolved
 
 
+def _clear_inherited_overlay_env(overlay_root: Path) -> None:
+    """Scrub stale overlay env vars inherited across macOS ``open`` relaunches."""
+    had_overlay_dir = bool(os.environ.pop("LIVE_CUT_OVERLAY_DIR", "").strip())
+    os.environ.pop("LIVE_CUT_OVERLAY_VERSION", None)
+
+    frontend_raw = os.environ.get("LIVE_CUT_FRONTEND_DIST", "").strip()
+    if not frontend_raw:
+        return
+    if had_overlay_dir:
+        os.environ.pop("LIVE_CUT_FRONTEND_DIST", None)
+        return
+    try:
+        resolved_root = overlay_root.resolve()
+        resolved_frontend = Path(frontend_raw).expanduser().resolve()
+        if resolved_frontend.is_relative_to(resolved_root) or not (
+            resolved_frontend / "index.html"
+        ).is_file():
+            os.environ.pop("LIVE_CUT_FRONTEND_DIST", None)
+    except (OSError, RuntimeError):
+        os.environ.pop("LIVE_CUT_FRONTEND_DIST", None)
+
+
 def bootstrap_overlay(
     data_root: Path,
     *,
@@ -152,6 +174,10 @@ def bootstrap_overlay(
       state to fall back to the bundled ``.app``.
     """
     overlay_root = _overlay_root(data_root)
+    # Always scrub stale overlay env vars first (e.g. inherited via macOS `open`
+    # after an in-app DMG upgrade or ABI bump) so bundled launches never report
+    # the previous overlay version.
+    _clear_inherited_overlay_env(overlay_root)
     state_path = overlay_root / "state.json"
     if not state_path.is_file():
         return None

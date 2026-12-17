@@ -637,3 +637,75 @@ def test_settings_api_and_check_update_syncs_latest_check(
         assert latest is not None
         assert latest["latest_version"] == "0.1.4"
         assert latest["update_kind"] == "patch"
+
+
+def test_bootstrap_overlay_scrubs_inherited_stale_env_after_dmg_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduce v0.1.5 -> v0.2.0 DMG relaunch where macOS `open` leaks old overlay env vars."""
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    # Stage an old ABI=1 overlay v0.1.5 and simulate inherited env vars from the old process.
+    old_overlay = _create_overlay_dir(tmp_path, "0.1.5")
+    overlay_bootstrap.stage_overlay_activation(
+        tmp_path,
+        version="0.1.5",
+        overlay_dir=old_overlay,
+        runtime_abi="1",
+    )
+    monkeypatch.setenv("LIVE_CUT_OVERLAY_VERSION", "0.1.5")
+    monkeypatch.setenv("LIVE_CUT_OVERLAY_DIR", str(old_overlay))
+    monkeypatch.setenv("LIVE_CUT_FRONTEND_DIST", str(old_overlay / "frontend_dist"))
+
+    # Booting bundled v0.2.0 (ABI=2) must discard the old overlay AND clear leaked env vars.
+    activated = overlay_bootstrap.bootstrap_overlay(
+        tmp_path,
+        bundled_version="0.2.0",
+        runtime_abi="2",
+    )
+    assert activated is None
+    assert "LIVE_CUT_OVERLAY_VERSION" not in os.environ
+    assert "LIVE_CUT_OVERLAY_DIR" not in os.environ
+    assert "LIVE_CUT_FRONTEND_DIST" not in os.environ
+    assert load_config().app_version == AppConfig.app_version
+
+    # Even if state.json is already absent, leaked LIVE_CUT_OVERLAY_* must still be scrubbed.
+    monkeypatch.setenv("LIVE_CUT_OVERLAY_VERSION", "0.1.5")
+    monkeypatch.setenv("LIVE_CUT_OVERLAY_DIR", str(tmp_path / "overlay" / "v0.1.5"))
+    monkeypatch.setenv(
+        "LIVE_CUT_FRONTEND_DIST",
+        str(tmp_path / "overlay" / "v0.1.5" / "frontend_dist"),
+    )
+    assert load_config().app_version == AppConfig.app_version  # config.py also ignores dead dir
+
+    assert overlay_bootstrap.bootstrap_overlay(tmp_path, bundled_version="0.2.0") is None
+    assert "LIVE_CUT_OVERLAY_VERSION" not in os.environ
+    assert "LIVE_CUT_OVERLAY_DIR" not in os.environ
+    assert "LIVE_CUT_FRONTEND_DIST" not in os.environ
+
+
+def test_relaunch_and_apply_scripts_unset_stale_overlay_env(tmp_path: Path) -> None:
+    from app.services.updater import render_apply_update_script
+
+    fake_app = tmp_path / "LiveCut.app"
+    log_file = tmp_path / "logs" / "updater.log"
+
+    relaunch = render_relaunch_script(12345, fake_app, log_file)
+    assert "unset LIVE_CUT_OVERLAY_VERSION LIVE_CUT_OVERLAY_DIR LIVE_CUT_FRONTEND_DIST" in relaunch
+    relaunch_sh = tmp_path / "relaunch.sh"
+    relaunch_sh.write_text(relaunch, encoding="utf-8")
+    assert subprocess.run(["/bin/sh", "-n", str(relaunch_sh)], check=False).returncode == 0
+
+    apply_script = render_apply_update_script(
+        pid=12345,
+        dmg_path=tmp_path / "LiveCut.dmg",
+        target_app=fake_app,
+        log_file=log_file,
+    )
+    assert (
+        "unset LIVE_CUT_OVERLAY_VERSION LIVE_CUT_OVERLAY_DIR LIVE_CUT_FRONTEND_DIST"
+        in apply_script
+    )
+    apply_sh = tmp_path / "apply.sh"
+    apply_sh.write_text(apply_script, encoding="utf-8")
+    assert subprocess.run(["/bin/sh", "-n", str(apply_sh)], check=False).returncode == 0

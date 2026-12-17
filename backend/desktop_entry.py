@@ -91,7 +91,9 @@ def configure_runtime_env() -> None:
 
     roots = _bundle_search_roots()
 
-    if not os.environ.get("LIVE_CUT_FRONTEND_DIST", "").strip():
+    existing_frontend = os.environ.get("LIVE_CUT_FRONTEND_DIST", "").strip()
+    if not existing_frontend or not (Path(existing_frontend).expanduser() / "index.html").is_file():
+        os.environ.pop("LIVE_CUT_FRONTEND_DIST", None)
         for root in roots:
             for rel in ("frontend_dist", "frontend/dist"):
                 candidate = root / rel
@@ -101,7 +103,9 @@ def configure_runtime_env() -> None:
             if os.environ.get("LIVE_CUT_FRONTEND_DIST"):
                 break
 
-    if not os.environ.get("LIVE_CUT_BUNDLED_BIN_DIR", "").strip():
+    existing_bin = os.environ.get("LIVE_CUT_BUNDLED_BIN_DIR", "").strip()
+    if not existing_bin or not (Path(existing_bin).expanduser() / "ffmpeg").is_file():
+        os.environ.pop("LIVE_CUT_BUNDLED_BIN_DIR", None)
         for root in roots:
             candidate = root / "bin"
             if (candidate / "ffmpeg").is_file():

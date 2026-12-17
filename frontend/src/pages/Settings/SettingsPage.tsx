@@ -32,18 +32,20 @@ import {
 } from "lucide-react";
 
 import { ACTIVE_UPDATE_STATES, formatVersionTag } from "@/components/update/UpdateModal";
+import { useI18n, type UiLanguageSetting } from "@/i18n";
 import { api, ApiError } from "@/lib/api";
 import { cn, formatBytes } from "@/lib/format";
 import { useRecorderStore } from "@/store/useRecorderStore";
 import { toast } from "@/store/useToastStore";
 import type { Settings, SettingsUpdateRequest, SliceMode } from "@/types/api";
 
-const RETENTION_PRESETS = [
-  { days: 0, label: "不自动清理" },
-  { days: 7, label: "7 天" },
-  { days: 14, label: "14 天" },
-  { days: 30, label: "30 天" },
-] as const;
+const RETENTION_PRESET_DAYS = [0, 7, 14, 30] as const;
+
+const LANGUAGE_OPTIONS: ReadonlyArray<{ value: UiLanguageSetting; fixedLabel?: string }> = [
+  { value: "auto" },
+  { value: "zh-CN", fixedLabel: "简体中文" },
+  { value: "en-US", fixedLabel: "English" },
+];
 
 const ASR_MODEL_TOOLTIP = "Qwen3-ASR-1.7B";
 const MAX_ASR_HOTWORDS = 150;
@@ -150,6 +152,7 @@ export function SettingsPage({
 }: {
   onOpenUpdateModal?: () => void;
 } = {}) {
+  const { t, languageSetting, setLanguageSetting, syncFromServerLanguage } = useI18n();
   const queryClient = useQueryClient();
   const setDiskWarnGb = useRecorderStore((s) => s.setDiskWarnGb);
 
@@ -220,6 +223,9 @@ export function SettingsPage({
   useEffect(() => {
     if (!settingsQuery.data) return;
     const d = settingsQuery.data;
+    if (d.ui_language) {
+      syncFromServerLanguage(d.ui_language);
+    }
     if (!hasInitializedFormRef.current) {
       hasInitializedFormRef.current = true;
       setForm(buildFormFromSettings(d));
@@ -249,7 +255,7 @@ export function SettingsPage({
         auto_download_updates: d.auto_download_updates ?? true,
       };
     });
-  }, [settingsQuery.data]);
+  }, [settingsQuery.data, syncFromServerLanguage]);
 
   const selfCheck = selfCheckQuery.data;
 
@@ -300,10 +306,10 @@ export function SettingsPage({
         }
       } catch (err) {
         options?.onErrorRevert?.();
-        toast.error(err instanceof ApiError ? err.detail : "保存设置失败，请稍后重试");
+        toast.error(err instanceof ApiError ? err.detail : t("settings.error.saveFailed"));
       }
     },
-    [queryClient, setDiskWarnGb, triggerSavedFlash]
+    [queryClient, setDiskWarnGb, t, triggerSavedFlash]
   );
 
   // Instant-save field validators / committers
@@ -311,7 +317,7 @@ export function SettingsPage({
     (rawValue: string) => {
       const trimmed = rawValue.trim();
       if (!trimmed) {
-        setFieldError("recordings_dir", "录像保存位置不能为空");
+        setFieldError("recordings_dir", t("settings.error.dirEmpty"));
         return;
       }
       clearFieldError("recordings_dir");
@@ -319,14 +325,14 @@ export function SettingsPage({
       if (saved && trimmed === saved.recordings_dir) return;
       void savePatch({ recordings_dir: trimmed });
     },
-    [clearFieldError, savePatch, setFieldError]
+    [clearFieldError, savePatch, setFieldError, t]
   );
 
   const commitMinClipSec = useCallback(
     (rawValue: string) => {
       const val = Number(rawValue);
       if (!rawValue.trim() || !Number.isFinite(val) || val < 0.5 || val > 10) {
-        setFieldError("min_clip_sec", "请填写 0.5 ~ 10 之间的数字");
+        setFieldError("min_clip_sec", t("settings.error.minClipRange"));
         return;
       }
       clearFieldError("min_clip_sec");
@@ -334,14 +340,14 @@ export function SettingsPage({
       if (saved && val === saved.min_clip_sec) return;
       void savePatch({ min_clip_sec: val });
     },
-    [clearFieldError, savePatch, setFieldError]
+    [clearFieldError, savePatch, setFieldError, t]
   );
 
   const commitPrebufferSec = useCallback(
     (rawValue: string) => {
       const val = Number(rawValue);
       if (!rawValue.trim() || !Number.isFinite(val) || val < 1 || val > 10) {
-        setFieldError("prebuffer_gop_sec", "请填写 1 ~ 10 之间的数字");
+        setFieldError("prebuffer_gop_sec", t("settings.error.prebufferRange"));
         return;
       }
       clearFieldError("prebuffer_gop_sec");
@@ -349,7 +355,7 @@ export function SettingsPage({
       if (saved && val === saved.prebuffer_gop_sec) return;
       void savePatch({ prebuffer_gop_sec: val });
     },
-    [clearFieldError, savePatch, setFieldError]
+    [clearFieldError, savePatch, setFieldError, t]
   );
 
   const commitDiskThresholds = useCallback(
@@ -359,14 +365,14 @@ export function SettingsPage({
       let hasError = false;
 
       if (!rawWarn.trim() || !Number.isFinite(warnGb) || warnGb < 0.5) {
-        setFieldError("disk_warn_gb", "需不小于 0.5 GB");
+        setFieldError("disk_warn_gb", t("settings.error.diskWarnMin"));
         hasError = true;
       } else {
         clearFieldError("disk_warn_gb");
       }
 
       if (!rawStop.trim() || !Number.isFinite(stopGb) || stopGb < 0.2) {
-        setFieldError("disk_stop_gb", "需不小于 0.2 GB");
+        setFieldError("disk_stop_gb", t("settings.error.diskStopMin"));
         hasError = true;
       } else {
         clearFieldError("disk_stop_gb");
@@ -376,9 +382,9 @@ export function SettingsPage({
 
       if (stopGb >= warnGb) {
         if (editedField === "disk_warn_gb") {
-          setFieldError("disk_warn_gb", "提醒阈值必须大于自动停录阈值");
+          setFieldError("disk_warn_gb", t("settings.error.diskWarnGtStop"));
         } else {
-          setFieldError("disk_stop_gb", "自动停录阈值必须小于提醒阈值");
+          setFieldError("disk_stop_gb", t("settings.error.diskStopLtWarn"));
         }
         return;
       }
@@ -390,7 +396,7 @@ export function SettingsPage({
       }
       void savePatch({ disk_warn_gb: warnGb, disk_stop_gb: stopGb });
     },
-    [clearFieldError, savePatch, setFieldError]
+    [clearFieldError, savePatch, setFieldError, t]
   );
 
   const commitHotwords = useCallback(
@@ -399,7 +405,7 @@ export function SettingsPage({
       if (parsed.length > MAX_ASR_HOTWORDS) {
         setFieldError(
           "asr_hotwords_text",
-          `最多支持 ${MAX_ASR_HOTWORDS} 个词（当前 ${parsed.length} 个）`
+          t("settings.error.hotwordsLimit", { max: MAX_ASR_HOTWORDS, count: parsed.length })
         );
         return;
       }
@@ -408,7 +414,7 @@ export function SettingsPage({
       if (stringArraysEqual(parsed, savedWords)) return;
       void savePatch({ asr_hotwords: parsed });
     },
-    [clearFieldError, savePatch, setFieldError]
+    [clearFieldError, savePatch, setFieldError, t]
   );
 
   const handleHotwordsChange = (nextText: string) => {
@@ -422,7 +428,7 @@ export function SettingsPage({
     if (parsed.length > MAX_ASR_HOTWORDS) {
       setFieldError(
         "asr_hotwords_text",
-        `最多支持 ${MAX_ASR_HOTWORDS} 个词（当前 ${parsed.length} 个）`
+        t("settings.error.hotwordsLimit", { max: MAX_ASR_HOTWORDS, count: parsed.length })
       );
       return;
     }
@@ -443,14 +449,14 @@ export function SettingsPage({
       void savePatch({ recordings_dir: res.path });
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "无法打开文件夹选择器");
+      toast.error(err instanceof ApiError ? err.detail : t("settings.error.pickDirFailed"));
     },
   });
 
   const pickAsrModelsDirMutation = useMutation({
     mutationFn: (defaultPath: string) =>
       api.settings.pickDirectory({
-        prompt: "选择自动字幕组件存放位置",
+        prompt: t("settings.pickAsrDirPrompt"),
         default_path: defaultPath || undefined,
       }),
     onSuccess: (res) => {
@@ -459,28 +465,30 @@ export function SettingsPage({
       void savePatch({ asr_models_dir: res.path });
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "无法打开文件夹选择器");
+      toast.error(err instanceof ApiError ? err.detail : t("settings.error.pickDirFailed"));
     },
   });
 
   const openAsrModelsDirMutation = useMutation({
     mutationFn: () => api.settings.openAsrModelsDir(),
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "无法打开字幕组件目录");
+      toast.error(err instanceof ApiError ? err.detail : t("settings.error.openAsrDirFailed"));
     },
   });
 
   const openRecordingsDirMutation = useMutation({
     mutationFn: () => api.settings.openRecordingsDir(),
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "无法打开录像文件夹");
+      toast.error(
+        err instanceof ApiError ? err.detail : t("settings.error.openRecordingsDirFailed")
+      );
     },
   });
 
   const openStorageSettingsMutation = useMutation({
     mutationFn: () => api.settings.openStorageSettings(),
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "无法打开系统储存空间设置");
+      toast.error(err instanceof ApiError ? err.detail : t("common.error.openStorageSettings"));
     },
   });
 
@@ -490,11 +498,13 @@ export function SettingsPage({
       queryClient.setQueryData(["asr-models-status"], status);
       if (status.download_state === "ready") {
         void queryClient.invalidateQueries({ queryKey: ["self-check"] });
-        toast.success("字幕组件已就绪");
+        toast.success(t("settings.toast.asrReady"));
       }
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "启动字幕组件下载失败");
+      toast.error(
+        err instanceof ApiError ? err.detail : t("settings.error.startAsrDownloadFailed")
+      );
     },
   });
 
@@ -502,10 +512,10 @@ export function SettingsPage({
     mutationFn: () => api.settings.cancelAsrModelsDownload(),
     onSuccess: (status) => {
       queryClient.setQueryData(["asr-models-status"], status);
-      toast.info("已取消下载，下次可继续下载");
+      toast.info(t("settings.toast.asrDownloadCancelled"));
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "取消下载失败");
+      toast.error(err instanceof ApiError ? err.detail : t("update.toast.cancelFailed"));
     },
   });
 
@@ -517,10 +527,10 @@ export function SettingsPage({
       void queryClient.invalidateQueries({ queryKey: ["settings"] });
       void queryClient.invalidateQueries({ queryKey: ["self-check"] });
       void queryClient.invalidateQueries({ queryKey: ["setup-status"] });
-      toast.success("已卸载自动字幕组件");
+      toast.success(t("settings.toast.asrUninstalled"));
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "卸载自动字幕组件失败");
+      toast.error(err instanceof ApiError ? err.detail : t("settings.error.uninstallAsrFailed"));
     },
   });
 
@@ -533,7 +543,7 @@ export function SettingsPage({
       const content = await file.text();
       const importedWords = parseHotwordsInput(content);
       if (importedWords.length === 0) {
-        toast.info("文件中没有找到有效词条");
+        toast.info(t("settings.toast.hotwordsEmptyFile"));
         return;
       }
 
@@ -559,7 +569,7 @@ export function SettingsPage({
       clearFieldError("asr_hotwords_text");
 
       if (addedCount === 0 && !truncated) {
-        toast.info("文件中的词条都已存在");
+        toast.info(t("settings.toast.hotwordsAllExist"));
         return;
       }
 
@@ -567,13 +577,16 @@ export function SettingsPage({
 
       if (truncated) {
         toast.warning(
-          `已导入 ${addedCount} 个词（超出 ${MAX_ASR_HOTWORDS} 个上限，已保留前 ${MAX_ASR_HOTWORDS} 个）`
+          t("settings.toast.hotwordsImportedTruncated", {
+            added: addedCount,
+            max: MAX_ASR_HOTWORDS,
+          })
         );
       } else {
-        toast.success(`已导入 ${addedCount} 个词`);
+        toast.success(t("settings.toast.hotwordsImported", { added: addedCount }));
       }
     } catch {
-      toast.error("读取文件失败，请确认为文本文件");
+      toast.error(t("settings.error.hotwordsReadFailed"));
     }
   };
 
@@ -593,7 +606,7 @@ export function SettingsPage({
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
-    toast.success(`已导出 ${words.length} 个词`);
+    toast.success(t("settings.toast.hotwordsExported", { count: words.length }));
   };
 
   const handleClearHotwords = () => {
@@ -665,7 +678,7 @@ export function SettingsPage({
       <header className="flex h-[52px] shrink-0 items-center justify-between border-b border-line bg-surface-panel px-5">
         <div className="flex items-center gap-2.5">
           <SettingsIcon className="h-4 w-4 text-ink-secondary" />
-          <h1 className="text-[14.5px] font-semibold text-ink">设置</h1>
+          <h1 className="text-[14.5px] font-semibold text-ink">{t("settings.title")}</h1>
         </div>
 
         <div className="flex items-center gap-2">
@@ -675,13 +688,13 @@ export function SettingsPage({
               className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11.5px] font-medium text-emerald-700 transition-opacity"
             >
               <Check className="h-3 w-3" />
-              <span>已保存</span>
+              <span>{t("settings.saved")}</span>
             </span>
           ) : null}
 
           {showSimBadge ? (
             <span className="inline-flex items-center rounded-full bg-surface-muted px-2.5 py-0.5 text-[11.5px] font-medium text-ink-secondary">
-              模拟模式
+              {t("settings.simMode")}
             </span>
           ) : null}
         </div>
@@ -690,20 +703,22 @@ export function SettingsPage({
       {/* Main Scroll Area */}
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         <div className="mx-auto max-w-4xl space-y-5">
-          {/* Section 1: 录制 */}
+          {/* Section 1: 录制 / Recording */}
           <section
             data-testid="section-recording"
             className="rounded-xl border border-line bg-surface-panel p-5 shadow-sm"
           >
             <div className="flex items-center gap-2 border-b border-line pb-3">
               <FolderCog className="h-4 w-4 text-ink-secondary" />
-              <h2 className="text-[14px] font-semibold text-ink">录制</h2>
+              <h2 className="text-[14px] font-semibold text-ink">
+                {t("settings.section.recording")}
+              </h2>
             </div>
 
             {settingsQuery.isLoading || !form ? (
               <div className="flex items-center gap-2 py-8 text-[12.5px] text-ink-muted">
                 <Loader2 className="h-4 w-4 animate-spin" />
-                <span>正在读取设置…</span>
+                <span>{t("settings.loading")}</span>
               </div>
             ) : (
               <div className="mt-4 space-y-5">
@@ -713,7 +728,7 @@ export function SettingsPage({
                     htmlFor="recordings-dir"
                     className="block text-[12.5px] font-medium text-ink"
                   >
-                    录像保存位置
+                    {t("settings.recording.dirLabel")}
                   </label>
                   <div className="mt-1.5 flex flex-wrap items-center gap-2">
                     <input
@@ -754,7 +769,7 @@ export function SettingsPage({
                       ) : (
                         <FolderSearch className="h-3.5 w-3.5" />
                       )}
-                      <span>选择文件夹…</span>
+                      <span>{t("common.chooseFolder")}</span>
                     </button>
                     <button
                       type="button"
@@ -768,7 +783,7 @@ export function SettingsPage({
                       ) : (
                         <FolderOpen className="h-3.5 w-3.5" />
                       )}
-                      <span>打开文件夹</span>
+                      <span>{t("common.openFolder")}</span>
                     </button>
                     {canResetDefaultDir ? (
                       <button
@@ -780,11 +795,11 @@ export function SettingsPage({
                           clearFieldError("recordings_dir");
                           void savePatch({ recordings_dir: defaultRecordingsDir });
                         }}
-                        title={`恢复默认路径：${defaultRecordingsDir}`}
+                        title={t("settings.recording.resetDirTitle", { path: defaultRecordingsDir })}
                         className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-surface-elevated px-3 text-[12px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink"
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
-                        <span>恢复默认</span>
+                        <span>{t("common.resetDefault")}</span>
                       </button>
                     ) : null}
                   </div>
@@ -794,26 +809,28 @@ export function SettingsPage({
                     </p>
                   ) : (
                     <p className="mt-1 text-[11.5px] text-ink-muted">
-                      修改后仅对新场次生效，历史录像保留在原位置
+                      {t("settings.recording.dirHint")}
                     </p>
                   )}
                 </div>
 
                 {/* 默认切片方式 */}
                 <div>
-                  <span className="block text-[12.5px] font-medium text-ink">默认切片方式</span>
+                  <span className="block text-[12.5px] font-medium text-ink">
+                    {t("settings.recording.sliceModeLabel")}
+                  </span>
                   <div className="mt-1.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                     {(
                       [
                         {
                           value: "copy",
-                          title: "快速",
-                          desc: "几秒出片，画质不变。开头可能提前 1–3 秒。",
+                          title: t("clip.mode.fast"),
+                          desc: t("settings.recording.modeFastDesc"),
                         },
                         {
                           value: "smart_cut",
-                          title: "精准",
-                          desc: "起止时间精确到帧，导出稍慢一点。",
+                          title: t("clip.mode.precise"),
+                          desc: t("settings.recording.modePreciseDesc"),
                         },
                       ] as const
                     ).map((opt) => {
@@ -868,10 +885,10 @@ export function SettingsPage({
                 <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line bg-surface-elevated/60 px-3.5 py-2.5">
                   <div>
                     <div className="text-[12.5px] font-medium text-ink">
-                      停止录制时自动保存最后一段
+                      {t("settings.recording.autoExportTail")}
                     </div>
                     <div className="text-[11.5px] text-ink-muted">
-                      停录或下播时，自动将最后一段未切画面导出为独立切片
+                      {t("settings.recording.autoExportTailDesc")}
                     </div>
                   </div>
                   <ToggleSwitch
@@ -896,7 +913,9 @@ export function SettingsPage({
                 {/* 自动释放空间 + 磁盘剩余空间提醒 */}
                 <div>
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[12.5px] font-medium text-ink">自动释放空间</span>
+                    <span className="text-[12.5px] font-medium text-ink">
+                      {t("settings.recording.autoCleanup")}
+                    </span>
                     {selfCheck ? (
                       <span
                         data-testid="badge-disk-space"
@@ -913,26 +932,30 @@ export function SettingsPage({
                           <AlertTriangle className="h-3 w-3" />
                         )}
                         <span>
-                          剩余 {selfCheck.disk_free_gb.toFixed(1)} GB
-                          {selfCheck.disk_ok ? "" : " · 空间偏低"}
+                          {t("common.diskFree", { gb: selfCheck.disk_free_gb.toFixed(1) })}
+                          {selfCheck.disk_ok ? "" : t("settings.recording.diskLowSuffix")}
                         </span>
                       </span>
                     ) : null}
                   </div>
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    {RETENTION_PRESETS.map((preset) => {
-                      const active = form.raw_retention_days === preset.days;
+                    {RETENTION_PRESET_DAYS.map((days) => {
+                      const active = form.raw_retention_days === days;
+                      const label =
+                        days === 0
+                          ? t("settings.recording.retentionNever")
+                          : t("settings.recording.retentionDays", { days });
                       return (
                         <button
-                          key={preset.days}
+                          key={days}
                           type="button"
-                          data-testid={`btn-retention-${preset.days}`}
+                          data-testid={`btn-retention-${days}`}
                           onClick={() => {
-                            if (form.raw_retention_days === preset.days) return;
+                            if (form.raw_retention_days === days) return;
                             const prevDays = form.raw_retention_days;
-                            setForm({ ...form, raw_retention_days: preset.days });
+                            setForm({ ...form, raw_retention_days: days });
                             void savePatch(
-                              { raw_retention_days: preset.days },
+                              { raw_retention_days: days },
                               {
                                 onErrorRevert: () =>
                                   setForm((prev) =>
@@ -948,13 +971,13 @@ export function SettingsPage({
                               : "border-line bg-white text-ink-secondary hover:border-line-strong hover:text-ink"
                           )}
                         >
-                          {preset.label}
+                          {label}
                         </button>
                       );
                     })}
                   </div>
                   <p className="mt-1.5 text-[11.5px] text-ink-muted">
-                    自动删除过期场次的原始录制文件以节省空间，已导出的切片和整场录像都会保留
+                    {t("settings.recording.autoCleanupDesc")}
                   </p>
 
                   {selfCheck && !selfCheck.disk_ok ? (
@@ -965,11 +988,13 @@ export function SettingsPage({
                       <div className="flex min-w-0 items-center gap-2 text-[12px] text-amber-900">
                         <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
                         <span className="min-w-0">
-                          当前磁盘剩余{" "}
+                          {t("settings.recording.diskLowPrefix")}{" "}
                           <span className="font-mono font-semibold tabular-nums">
                             {selfCheck.disk_free_gb.toFixed(1)} GB
                           </span>
-                          ，低于提醒阈值（{selfCheck.disk_warn_gb.toFixed(1)} GB）
+                          {t("settings.recording.diskLowSuffixDetail", {
+                            warn: selfCheck.disk_warn_gb.toFixed(1),
+                          })}
                         </span>
                       </div>
                       <button
@@ -984,7 +1009,7 @@ export function SettingsPage({
                         ) : (
                           <HardDrive className="h-3.5 w-3.5" />
                         )}
-                        <span>清理空间</span>
+                        <span>{t("common.cleanUpStorage")}</span>
                       </button>
                     </div>
                   ) : null}
@@ -993,20 +1018,22 @@ export function SettingsPage({
             )}
           </section>
 
-          {/* Section 2: 自动字幕 */}
+          {/* Section 2: 自动字幕 / Auto Subtitles */}
           <section
             data-testid="section-asr-settings"
             className="rounded-xl border border-line bg-surface-panel p-5 shadow-sm"
           >
             <div className="flex items-center gap-2 border-b border-line pb-3">
               <Captions className="h-4 w-4 text-ink-secondary" />
-              <h2 className="text-[14px] font-semibold text-ink">自动字幕</h2>
+              <h2 className="text-[14px] font-semibold text-ink">
+                {t("settings.section.subtitles")}
+              </h2>
             </div>
 
             {settingsQuery.isLoading || !form ? (
               <div className="flex items-center gap-2 py-8 text-[12.5px] text-ink-muted">
                 <Loader2 className="h-4 w-4 animate-spin" />
-                <span>正在读取字幕设置…</span>
+                <span>{t("settings.asr.loading")}</span>
               </div>
             ) : (
               <div className="mt-4 space-y-4">
@@ -1015,18 +1042,18 @@ export function SettingsPage({
                   {asrModelStatusQuery.isLoading && !asrModelStatus ? (
                     <div className="flex items-center gap-2 rounded-xl border border-line bg-surface-elevated/60 px-3.5 py-2.5 text-[12px] text-ink-muted">
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      <span>正在检测字幕组件状态…</span>
+                      <span>{t("settings.asr.checking")}</span>
                     </div>
                   ) : asrModelStatusQuery.isError && !asrModelStatus ? (
                     <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-[12px] text-red-700">
-                      <span>检测字幕组件状态失败，请稍后重试</span>
+                      <span>{t("settings.asr.checkFailed")}</span>
                       <button
                         type="button"
                         onClick={() => void asrModelStatusQuery.refetch()}
                         className="inline-flex h-7 items-center gap-1 rounded-md border border-red-200 bg-white px-2.5 text-[11.5px] font-medium text-red-700 hover:bg-red-50"
                       >
                         <RefreshCw className="h-3 w-3" />
-                        <span>重试</span>
+                        <span>{t("common.retry")}</span>
                       </button>
                     </div>
                   ) : asrModelStatus ? (
@@ -1039,7 +1066,7 @@ export function SettingsPage({
                           <div className="flex items-center gap-2" title={ASR_MODEL_TOOLTIP}>
                             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
                             <span className="text-[12.5px] font-medium text-emerald-900">
-                              字幕组件已就绪
+                              {t("settings.asr.ready")}
                             </span>
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -1057,7 +1084,7 @@ export function SettingsPage({
                                   ) : (
                                     <Trash2 className="h-3 w-3" />
                                   )}
-                                  <span>确认卸载</span>
+                                  <span>{t("settings.asr.confirmUninstall")}</span>
                                 </button>
                                 <button
                                   type="button"
@@ -1066,7 +1093,7 @@ export function SettingsPage({
                                   onClick={() => setConfirmUninstallAsr(false)}
                                   className="inline-flex h-7 items-center rounded-md border border-emerald-200 bg-white px-2.5 text-[11.5px] font-medium text-ink-secondary hover:text-ink disabled:opacity-50"
                                 >
-                                  取消
+                                  {t("common.cancel")}
                                 </button>
                               </>
                             ) : (
@@ -1083,7 +1110,7 @@ export function SettingsPage({
                                   ) : (
                                     <FolderOpen className="h-3 w-3" />
                                   )}
-                                  <span>打开目录</span>
+                                  <span>{t("settings.asr.openDir")}</span>
                                 </button>
                                 <button
                                   type="button"
@@ -1099,7 +1126,7 @@ export function SettingsPage({
                                   ) : (
                                     <FolderSearch className="h-3 w-3" />
                                   )}
-                                  <span>更改目录…</span>
+                                  <span>{t("settings.asr.changeDir")}</span>
                                 </button>
                                 <button
                                   type="button"
@@ -1108,7 +1135,7 @@ export function SettingsPage({
                                   className="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-200 bg-white px-2.5 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700"
                                 >
                                   <Trash2 className="h-3 w-3" />
-                                  <span>卸载</span>
+                                  <span>{t("settings.asr.uninstall")}</span>
                                 </button>
                               </>
                             )}
@@ -1120,7 +1147,7 @@ export function SettingsPage({
                               className="min-w-0 truncate font-mono"
                               title={currentAsrModelsDir}
                             >
-                              存放位置：{currentAsrModelsDir}
+                              {t("settings.asr.location", { dir: currentAsrModelsDir })}
                             </span>
                             {isCustomAsrModelsDir ? (
                               <button
@@ -1130,10 +1157,12 @@ export function SettingsPage({
                                   setConfirmUninstallAsr(false);
                                   void savePatch({ asr_models_dir: defaultAsrModelsDir });
                                 }}
-                                title={`恢复默认位置：${defaultAsrModelsDir}`}
+                                title={t("settings.asr.resetDirTitle", {
+                                  dir: defaultAsrModelsDir,
+                                })}
                                 className="shrink-0 font-medium text-emerald-800 hover:underline"
                               >
-                                恢复默认
+                                {t("common.resetDefault")}
                               </button>
                             ) : null}
                           </div>
@@ -1151,7 +1180,7 @@ export function SettingsPage({
                               className="truncate text-[12.5px] font-medium text-sky-950"
                               title={ASR_MODEL_TOOLTIP}
                             >
-                              {asrModelStatus.message || "正在安装字幕组件…"}
+                              {asrModelStatus.message || t("settings.asr.installingFallback")}
                             </span>
                           </div>
                           <div className="flex shrink-0 items-center gap-2.5">
@@ -1176,7 +1205,7 @@ export function SettingsPage({
                               ) : (
                                 <X className="h-3 w-3" />
                               )}
-                              <span>取消</span>
+                              <span>{t("common.cancel")}</span>
                             </button>
                           </div>
                         </div>
@@ -1185,7 +1214,7 @@ export function SettingsPage({
                             className="mt-1.5 truncate font-mono text-[11px] text-sky-900/75"
                             title={currentAsrModelsDir}
                           >
-                            安装位置：{currentAsrModelsDir}
+                            {t("settings.asr.installLocation", { dir: currentAsrModelsDir })}
                           </p>
                         ) : null}
                         <div
@@ -1210,8 +1239,10 @@ export function SettingsPage({
                             <Download className="h-4 w-4 shrink-0 text-ink-secondary" />
                             <span className="text-[12.5px] font-medium text-ink">
                               {!isAllModelWeightsReady
-                                ? `字幕组件未安装（可选，约 ${asrModelStatus.estimated_size_gb.toFixed(1)} GB）`
-                                : "字幕组件暂不可用"}
+                                ? t("settings.asr.notInstalled", {
+                                    gb: asrModelStatus.estimated_size_gb.toFixed(1),
+                                  })
+                                : t("settings.asr.unavailable")}
                             </span>
                           </div>
 
@@ -1230,7 +1261,7 @@ export function SettingsPage({
                                   ) : (
                                     <Trash2 className="h-3.5 w-3.5" />
                                   )}
-                                  <span>确认卸载</span>
+                                  <span>{t("settings.asr.confirmUninstall")}</span>
                                 </button>
                                 <button
                                   type="button"
@@ -1239,7 +1270,7 @@ export function SettingsPage({
                                   onClick={() => setConfirmUninstallAsr(false)}
                                   className="inline-flex h-8 items-center rounded-lg border border-line bg-white px-2.5 text-[12px] font-medium text-ink-secondary hover:text-ink disabled:opacity-50"
                                 >
-                                  取消
+                                  {t("common.cancel")}
                                 </button>
                               </>
                             ) : (
@@ -1258,7 +1289,7 @@ export function SettingsPage({
                                   ) : (
                                     <FolderSearch className="h-3.5 w-3.5" />
                                   )}
-                                  <span>更改目录…</span>
+                                  <span>{t("settings.asr.changeDir")}</span>
                                 </button>
                                 {hasInstalledAsrArtifacts ? (
                                   <button
@@ -1268,7 +1299,7 @@ export function SettingsPage({
                                     className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-white px-2.5 text-[12px] font-medium text-ink-secondary transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700"
                                   >
                                     <Trash2 className="h-3.5 w-3.5" />
-                                    <span>卸载</span>
+                                    <span>{t("settings.asr.uninstall")}</span>
                                   </button>
                                 ) : null}
                                 {!isAllModelWeightsReady ? (
@@ -1285,7 +1316,9 @@ export function SettingsPage({
                                       <Download className="h-3.5 w-3.5" />
                                     )}
                                     <span>
-                                      {isModelFailed || isModelCancelled ? "继续安装" : "一键安装"}
+                                      {isModelFailed || isModelCancelled
+                                        ? t("settings.asr.resumeInstall")
+                                        : t("settings.asr.install")}
                                     </span>
                                   </button>
                                 ) : null}
@@ -1300,7 +1333,7 @@ export function SettingsPage({
                               className="min-w-0 truncate font-mono"
                               title={currentAsrModelsDir}
                             >
-                              安装位置：{currentAsrModelsDir}
+                              {t("settings.asr.installLocation", { dir: currentAsrModelsDir })}
                             </span>
                             {isCustomAsrModelsDir ? (
                               <button
@@ -1310,10 +1343,12 @@ export function SettingsPage({
                                   setConfirmUninstallAsr(false);
                                   void savePatch({ asr_models_dir: defaultAsrModelsDir });
                                 }}
-                                title={`恢复默认位置：${defaultAsrModelsDir}`}
+                                title={t("settings.asr.resetDirTitle", {
+                                  dir: defaultAsrModelsDir,
+                                })}
                                 className="shrink-0 font-medium text-ink-secondary hover:text-ink hover:underline"
                               >
-                                恢复默认
+                                {t("common.resetDefault")}
                               </button>
                             ) : null}
                           </div>
@@ -1326,10 +1361,12 @@ export function SettingsPage({
                           >
                             <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
                             <span className="break-words">
-                              安装失败：
-                              {asrModelStatus.error ||
-                                asrModelStatus.message ||
-                                "网络连接异常，请重试"}
+                              {t("settings.asr.installFailed", {
+                                error:
+                                  asrModelStatus.error ||
+                                  asrModelStatus.message ||
+                                  t("settings.asr.networkErrorFallback"),
+                              })}
                             </span>
                           </div>
                         ) : isModelCancelled ? (
@@ -1337,7 +1374,7 @@ export function SettingsPage({
                             data-testid="asr-download-cancelled"
                             className="flex items-start gap-2 rounded-lg border border-line bg-white px-3 py-2 text-[11.5px] text-ink-muted"
                           >
-                            <span>已取消安装，下次点击可继续</span>
+                            <span>{t("settings.asr.cancelledHint")}</span>
                           </div>
                         ) : null}
                       </div>
@@ -1353,11 +1390,13 @@ export function SettingsPage({
                   )}
                 >
                   <div>
-                    <div className="text-[12.5px] font-medium text-ink">切好后自动生成字幕</div>
+                    <div className="text-[12.5px] font-medium text-ink">
+                      {t("settings.asr.autoTranscribe")}
+                    </div>
                     <div className="text-[11.5px] text-ink-muted">
                       {isModelFullyReady
-                        ? "会占用一定电脑性能，不影响录制"
-                        : "需先在上方安装自动字幕组件后才能开启"}
+                        ? t("settings.asr.autoTranscribeDescReady")
+                        : t("settings.asr.autoTranscribeDescMissing")}
                     </div>
                   </div>
                   <ToggleSwitch
@@ -1396,7 +1435,7 @@ export function SettingsPage({
                       htmlFor="asr-hotwords"
                       className="block text-[12.5px] font-medium text-ink"
                     >
-                      专有名词表
+                      {t("settings.asr.hotwords")}
                     </label>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
@@ -1406,7 +1445,7 @@ export function SettingsPage({
                         className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-white px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink"
                       >
                         <Upload className="h-3 w-3" />
-                        <span>导入 .txt</span>
+                        <span>{t("settings.asr.importTxt")}</span>
                       </button>
                       <button
                         type="button"
@@ -1416,7 +1455,7 @@ export function SettingsPage({
                         className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-white px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
                       >
                         <Download className="h-3 w-3" />
-                        <span>导出 .txt</span>
+                        <span>{t("settings.asr.exportTxt")}</span>
                       </button>
                       <button
                         type="button"
@@ -1426,7 +1465,7 @@ export function SettingsPage({
                         className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-white px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:cursor-not-allowed disabled:opacity-45"
                       >
                         <Trash2 className="h-3 w-3" />
-                        <span>清空</span>
+                        <span>{t("settings.asr.clear")}</span>
                       </button>
                       <span
                         data-testid="asr-hotwords-count"
@@ -1460,7 +1499,7 @@ export function SettingsPage({
                       }
                       commitHotwords(e.target.value);
                     }}
-                    placeholder="每行一个词，例如品牌名、产品型号、主播昵称"
+                    placeholder={t("settings.asr.hotwordsPlaceholder")}
                     className={cn(
                       "mt-1.5 w-full resize-y rounded-lg border bg-surface-elevated px-3 py-2 text-[12.5px] leading-relaxed text-ink placeholder:text-ink-muted outline-none focus:border-accent focus:bg-white",
                       fieldErrors.asr_hotwords_text || parsedHotwordsCount > MAX_ASR_HOTWORDS
@@ -1474,7 +1513,7 @@ export function SettingsPage({
                     </p>
                   ) : (
                     <p className="mt-1 text-[11.5px] text-ink-muted">
-                      每行一个词，例如品牌名、产品型号、人名，最多 {MAX_ASR_HOTWORDS} 个
+                      {t("settings.asr.hotwordsHint", { max: MAX_ASR_HOTWORDS })}
                     </p>
                   )}
                 </div>
@@ -1482,7 +1521,7 @@ export function SettingsPage({
             )}
           </section>
 
-          {/* Section 3: 软件版本 */}
+          {/* Section 3: 软件版本 / App & Language */}
           <section
             data-testid="section-app-update"
             className="rounded-xl border border-line bg-surface-panel p-5 shadow-sm"
@@ -1490,7 +1529,9 @@ export function SettingsPage({
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
               <div className="flex flex-wrap items-center gap-2">
                 <ArrowUpCircle className="h-4 w-4 text-ink-secondary" />
-                <h2 className="text-[14px] font-semibold text-ink">软件版本</h2>
+                <h2 className="text-[14px] font-semibold text-ink">
+                  {t("settings.section.appVersion")}
+                </h2>
                 <span
                   data-testid="badge-app-version"
                   className="rounded-md bg-surface-muted px-2 py-0.5 font-mono text-[11px] font-semibold text-ink"
@@ -1503,7 +1544,11 @@ export function SettingsPage({
                     className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700"
                   >
                     <CheckCircle2 className="h-3 w-3" />
-                    <span>{latestVersionTag ? `${latestVersionTag} 已就绪` : "新版本已就绪"}</span>
+                    <span>
+                      {latestVersionTag
+                        ? t("settings.update.readyVersion", { version: latestVersionTag })
+                        : t("settings.update.readyGeneric")}
+                    </span>
                   </span>
                 ) : isSelfUpdateActive ? (
                   <span
@@ -1512,7 +1557,9 @@ export function SettingsPage({
                   >
                     <Loader2 className="h-3 w-3 animate-spin" />
                     <span>
-                      {latestVersionTag ? `正在下载 ${latestVersionTag}` : "正在下载更新"}
+                      {latestVersionTag
+                        ? t("settings.update.downloadingVersion", { version: latestVersionTag })
+                        : t("settings.update.downloadingGeneric")}
                     </span>
                   </span>
                 ) : hasNewVersion ? (
@@ -1520,7 +1567,11 @@ export function SettingsPage({
                     data-testid="badge-update-available"
                     className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700"
                   >
-                    <span>{latestVersionTag ? `有新版本 ${latestVersionTag}` : "有新版本"}</span>
+                    <span>
+                      {latestVersionTag
+                        ? t("settings.update.availableVersion", { version: latestVersionTag })
+                        : t("settings.update.availableGeneric")}
+                    </span>
                   </span>
                 ) : isUpToDate ? (
                   <span
@@ -1528,7 +1579,7 @@ export function SettingsPage({
                     className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700"
                   >
                     <CheckCircle2 className="h-3 w-3" />
-                    <span>已是最新版本</span>
+                    <span>{t("settings.update.upToDate")}</span>
                   </span>
                 ) : null}
               </div>
@@ -1541,35 +1592,87 @@ export function SettingsPage({
                   className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 text-[12px] font-medium text-white shadow-sm transition-colors hover:bg-zinc-800"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
-                  <span>立即更新</span>
+                  <span>{t("update.updateNow")}</span>
                 </button>
               ) : null}
             </div>
 
-            <label className="mt-3 flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line bg-surface-elevated/60 px-3.5 py-2.5">
-              <span className="text-[12.5px] font-medium text-ink">发现新版本时自动下载更新</span>
-              <ToggleSwitch
-                testId="toggle-auto-download-updates"
-                disabled={settingsQuery.isLoading}
-                checked={autoDownloadUpdates}
-                onChange={(next) => {
-                  const prevVal = autoDownloadUpdates;
-                  setForm((prev) => (prev ? { ...prev, auto_download_updates: next } : prev));
-                  void savePatch(
-                    { auto_download_updates: next },
-                    {
-                      onErrorRevert: () =>
-                        setForm((prev) =>
-                          prev ? { ...prev, auto_download_updates: prevVal } : prev
-                        ),
-                    }
-                  );
-                }}
-              />
-            </label>
+            <div className="mt-3 space-y-2.5">
+              {/* Language switcher row */}
+              <div
+                data-testid="row-ui-language"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface-elevated/60 px-3.5 py-2.5"
+              >
+                <span className="text-[12.5px] font-medium text-ink">
+                  {t("settings.language.label")}
+                </span>
+                <div
+                  role="radiogroup"
+                  aria-label={t("settings.language.label")}
+                  className="inline-flex items-center gap-0.5 rounded-lg border border-line bg-surface-muted p-0.5"
+                >
+                  {LANGUAGE_OPTIONS.map((opt) => {
+                    const active = languageSetting === opt.value;
+                    const label = opt.fixedLabel ?? t("settings.language.auto");
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        data-testid={`btn-ui-language-${opt.value}`}
+                        onClick={() => {
+                          if (languageSetting === opt.value) return;
+                          const prevLang = languageSetting;
+                          setLanguageSetting(opt.value);
+                          void savePatch(
+                            { ui_language: opt.value },
+                            {
+                              onErrorRevert: () => setLanguageSetting(prevLang),
+                            }
+                          );
+                        }}
+                        className={cn(
+                          "h-7 rounded-md px-2.5 text-[12px] font-medium transition-colors",
+                          active
+                            ? "bg-zinc-900 text-white shadow-sm"
+                            : "text-ink-secondary hover:text-ink"
+                        )}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line bg-surface-elevated/60 px-3.5 py-2.5">
+                <span className="text-[12.5px] font-medium text-ink">
+                  {t("settings.update.autoDownload")}
+                </span>
+                <ToggleSwitch
+                  testId="toggle-auto-download-updates"
+                  disabled={settingsQuery.isLoading}
+                  checked={autoDownloadUpdates}
+                  onChange={(next) => {
+                    const prevVal = autoDownloadUpdates;
+                    setForm((prev) => (prev ? { ...prev, auto_download_updates: next } : prev));
+                    void savePatch(
+                      { auto_download_updates: next },
+                      {
+                        onErrorRevert: () =>
+                          setForm((prev) =>
+                            prev ? { ...prev, auto_download_updates: prevVal } : prev
+                          ),
+                      }
+                    );
+                  }}
+                />
+              </label>
+            </div>
           </section>
 
-          {/* Section 5: 高级（默认折叠） */}
+          {/* Section 4: 高级 / Advanced（默认折叠） */}
           <section
             data-testid="section-advanced"
             className="rounded-xl border border-line bg-surface-panel shadow-sm"
@@ -1583,7 +1686,9 @@ export function SettingsPage({
             >
               <div className="flex items-center gap-2">
                 <SlidersHorizontal className="h-4 w-4 text-ink-secondary" />
-                <h2 className="text-[14px] font-semibold text-ink">高级</h2>
+                <h2 className="text-[14px] font-semibold text-ink">
+                  {t("settings.section.advanced")}
+                </h2>
               </div>
               <ChevronDown
                 className={cn(
@@ -1595,17 +1700,19 @@ export function SettingsPage({
 
             {advancedExpanded ? (
               <div className="space-y-6 border-t border-line px-5 py-4">
-                {/* 5.1 录制细节（2×2 compact grid） */}
+                {/* 4.1 录制细节（2×2 compact grid） */}
                 {form ? (
                   <div>
-                    <h3 className="text-[13px] font-semibold text-ink">录制细节</h3>
+                    <h3 className="text-[13px] font-semibold text-ink">
+                      {t("settings.advanced.recordingDetails")}
+                    </h3>
                     <div className="mt-2.5 grid grid-cols-1 gap-3.5 sm:grid-cols-2">
                       <div>
                         <label
                           htmlFor="min-clip-sec"
                           className="block text-[12px] font-medium text-ink"
                         >
-                          最短切片时长（秒）
+                          {t("settings.advanced.minClipSec")}
                         </label>
                         <input
                           id="min-clip-sec"
@@ -1643,10 +1750,10 @@ export function SettingsPage({
                       <div>
                         <label
                           htmlFor="prebuffer-gop-sec"
-                          title="点开始录制时，自动带上之前的几秒画面"
+                          title={t("settings.advanced.prebufferHint")}
                           className="block text-[12px] font-medium text-ink"
                         >
-                          开录前多录几秒
+                          {t("settings.advanced.prebufferSec")}
                         </label>
                         <input
                           id="prebuffer-gop-sec"
@@ -1654,7 +1761,7 @@ export function SettingsPage({
                           step="0.5"
                           min="1"
                           max="10"
-                          title="点开始录制时，自动带上之前的几秒画面"
+                          title={t("settings.advanced.prebufferHint")}
                           value={form.prebuffer_gop_sec}
                           onFocus={() => {
                             focusedFieldRef.current = "prebuffer_gop_sec";
@@ -1683,7 +1790,7 @@ export function SettingsPage({
                           </p>
                         ) : (
                           <p className="mt-1 text-[11px] text-ink-muted">
-                            点开始录制时，自动带上之前的几秒画面
+                            {t("settings.advanced.prebufferHint")}
                           </p>
                         )}
                       </div>
@@ -1693,7 +1800,7 @@ export function SettingsPage({
                           htmlFor="disk-warn-gb"
                           className="block text-[12px] font-medium text-ink"
                         >
-                          磁盘空间提醒阈值（GB）
+                          {t("settings.advanced.diskWarnGb")}
                         </label>
                         <input
                           id="disk-warn-gb"
@@ -1734,7 +1841,7 @@ export function SettingsPage({
                           htmlFor="disk-stop-gb"
                           className="block text-[12px] font-medium text-ink"
                         >
-                          磁盘不足自动停录（GB）
+                          {t("settings.advanced.diskStopGb")}
                         </label>
                         <input
                           id="disk-stop-gb"

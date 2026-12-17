@@ -18,15 +18,16 @@ import {
   X,
 } from "lucide-react";
 
+import { useI18n, type I18nKey } from "@/i18n";
 import { api } from "@/lib/api";
 import { cn, formatBytes, formatDurationMs } from "@/lib/format";
 import type { Clip, ClipStatus, Orientation } from "@/types/api";
 
-const CLIP_STATUS_META: Record<ClipStatus, { label: string; className: string }> = {
-  queued: { label: "排队中", className: "bg-zinc-100 text-zinc-700" },
-  exporting: { label: "导出中…", className: "bg-sky-100 text-sky-800" },
-  ready: { label: "已就绪", className: "bg-emerald-100 text-emerald-800" },
-  failed: { label: "导出失败", className: "bg-red-100 text-red-700" },
+const CLIP_STATUS_META: Record<ClipStatus, { labelKey: I18nKey; className: string }> = {
+  queued: { labelKey: "clip.status.queued", className: "bg-zinc-100 text-zinc-700" },
+  exporting: { labelKey: "clip.status.exporting", className: "bg-sky-100 text-sky-800" },
+  ready: { labelKey: "clip.status.ready", className: "bg-emerald-100 text-emerald-800" },
+  failed: { labelKey: "clip.status.failed", className: "bg-red-100 text-red-700" },
 };
 
 export interface ClipCardProps {
@@ -58,6 +59,7 @@ export function ClipCard({
   onTranscribe,
   onOpenSubtitles,
 }: ClipCardProps) {
+  const { t } = useI18n();
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState(clip.title);
   const [savingTitle, setSavingTitle] = useState(false);
@@ -231,7 +233,7 @@ export function ClipCard({
             <div className="flex h-full w-full animate-pulse flex-col items-center justify-center gap-1 bg-zinc-900 px-1 text-center text-sky-300">
               <Loader2 className="h-4 w-4 animate-spin" />
               <span className="text-[10px] font-medium leading-tight">
-                {clip.status === "queued" ? "排队中" : "导出中…"}
+                {clip.status === "queued" ? t("clip.status.queued") : t("clip.status.exporting")}
               </span>
             </div>
           ) : isReady ? (
@@ -239,7 +241,7 @@ export function ClipCard({
               type="button"
               data-testid={`btn-play-clip-${clip.seq_no}`}
               onClick={() => onPlay(clip)}
-              title="点击播放"
+              title={t("clip.playTitle")}
               className="group/thumb relative flex h-full w-full items-center justify-center overflow-hidden bg-black focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
             >
               {clip.thumb_name && !thumbError ? (
@@ -262,7 +264,9 @@ export function ClipCard({
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-1 bg-red-950/80 px-1 text-center text-red-300">
               <AlertCircle className="h-4 w-4 shrink-0" />
-              <span className="text-[10px] font-medium leading-tight">导出失败</span>
+              <span className="text-[10px] font-medium leading-tight">
+                {t("clip.status.failed")}
+              </span>
             </div>
           )}
         </div>
@@ -300,7 +304,7 @@ export function ClipCard({
                   type="button"
                   data-testid={`btn-edit-title-${clip.seq_no}`}
                   onClick={startEditing}
-                  title="点击编辑切片标题"
+                  title={t("clip.editTitleTooltip")}
                   className="group/title flex min-w-0 flex-1 items-center gap-1 rounded px-0.5 text-left transition-colors hover:bg-surface-muted/70"
                 >
                   <span className="truncate text-[12.5px] font-semibold text-ink">
@@ -317,7 +321,7 @@ export function ClipCard({
                 statusMeta.className
               )}
             >
-              {statusMeta.label}
+              {t(statusMeta.labelKey)}
             </span>
           </div>
 
@@ -340,23 +344,23 @@ export function ClipCard({
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10.5px]">
             {resolution ? (
               <span className="rounded bg-surface-elevated px-1.5 py-0.5 font-mono text-ink-secondary ring-1 ring-inset ring-line">
-                {isPortrait ? "竖屏" : "横屏"} {resolution}
+                {isPortrait ? t("common.portrait") : t("common.landscape")} {resolution}
               </span>
             ) : null}
             {clip.mode === "smart_cut" ? (
               <span className="inline-flex items-center gap-0.5 rounded bg-indigo-50 px-1.5 py-0.5 font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200">
                 <Sparkles className="h-2.5 w-2.5" />
-                <span>精准</span>
+                <span>{t("clip.mode.precise")}</span>
               </span>
             ) : (
               <span className="rounded bg-surface-elevated px-1.5 py-0.5 text-ink-secondary ring-1 ring-inset ring-line">
-                快速
+                {t("clip.mode.fast")}
               </span>
             )}
             {clip.has_gap ? (
               <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 font-medium text-amber-800">
                 <AlertTriangle className="h-3 w-3" />
-                含 {Math.max(1, Math.round(clip.gap_ms / 1000))} 秒断流
+                {t("clip.hasGap", { sec: Math.max(1, Math.round(clip.gap_ms / 1000)) })}
               </span>
             ) : null}
           </div>
@@ -376,11 +380,13 @@ export function ClipCard({
             <p
               data-testid={`clip-subtitle-error-${clip.seq_no}`}
               className="mt-1.5 line-clamp-1 flex items-center gap-1 rounded bg-red-50 px-2 py-0.5 text-[10.5px] text-red-700"
-              title={clip.subtitle_error || "字幕生成失败，请点击重试"}
+              title={clip.subtitle_error || t("clip.subtitleErrorTooltip")}
             >
               <AlertCircle className="h-3 w-3 shrink-0" />
               <span className="truncate">
-                字幕生成失败：{clip.subtitle_error || "请点击重试"}
+                {t("clip.subtitleErrorLine", {
+                  error: clip.subtitle_error || t("clip.subtitleErrorRetryHint"),
+                })}
               </span>
             </p>
           ) : null}
@@ -391,7 +397,7 @@ export function ClipCard({
       <div className="mt-2 flex items-center justify-between gap-2 border-t border-line/80 pt-2">
         {confirmDelete ? (
           <div className="flex w-full items-center justify-between gap-2 rounded-lg bg-red-50 px-2.5 py-1 text-[11.5px] text-red-800">
-            <span className="font-medium">确认删除此切片文件？</span>
+            <span className="font-medium">{t("clip.confirmDeletePrompt")}</span>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
@@ -405,7 +411,7 @@ export function ClipCard({
                 ) : (
                   <Check className="h-3 w-3" />
                 )}
-                <span>确认删除</span>
+                <span>{t("clip.confirmDelete")}</span>
               </button>
               <button
                 type="button"
@@ -414,7 +420,7 @@ export function ClipCard({
                 className="inline-flex h-6 items-center gap-0.5 rounded border border-red-200 bg-white px-2 text-[11px] font-medium text-ink-secondary hover:bg-zinc-50"
               >
                 <X className="h-3 w-3" />
-                <span>取消</span>
+                <span>{t("common.cancel")}</span>
               </button>
             </div>
           </div>
@@ -428,11 +434,11 @@ export function ClipCard({
                       type="button"
                       data-testid={`btn-recut-clip-${clip.seq_no}`}
                       onClick={() => onRecut(clip)}
-                      title="调整切片的开始和结束时间"
+                      title={t("clip.adjustTooltip")}
                       className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-surface-elevated px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
                     >
                       <SlidersHorizontal className="h-3 w-3" />
-                      <span>调整</span>
+                      <span>{t("clip.adjust")}</span>
                     </button>
                   ) : null}
 
@@ -443,18 +449,18 @@ export function ClipCard({
                       className="inline-flex h-6 items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2 text-[11px] font-medium text-sky-800"
                     >
                       <Loader2 className="h-3 w-3 animate-spin" />
-                      <span>生成中…</span>
+                      <span>{t("clip.subtitlesGenerating")}</span>
                     </span>
                   ) : isSubtitleReady ? (
                     <button
                       type="button"
                       data-testid={`btn-open-subtitles-clip-${clip.seq_no}`}
                       onClick={() => (onOpenSubtitles ? onOpenSubtitles(clip) : onPlay(clip))}
-                      title="查看字幕"
+                      title={t("clip.viewSubtitles")}
                       className="inline-flex h-6 items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-medium text-emerald-800 transition-colors hover:border-emerald-300 hover:bg-emerald-100"
                     >
                       <Captions className="h-3 w-3" />
-                      <span>字幕</span>
+                      <span>{t("clip.subtitles")}</span>
                     </button>
                   ) : onTranscribe ? (
                     <button
@@ -464,8 +470,10 @@ export function ClipCard({
                       onClick={() => void handleTranscribe()}
                       title={
                         isSubtitleFailed
-                          ? `上次生成失败：${clip.subtitle_error || "未知错误"}（点击重试）`
-                          : "在本机识别说话内容并生成字幕"
+                          ? t("clip.transcribeFailedTooltip", {
+                              error: clip.subtitle_error || t("common.unknownError"),
+                            })
+                          : t("clip.transcribeTooltip")
                       }
                       className={cn(
                         "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors disabled:opacity-50",
@@ -479,7 +487,7 @@ export function ClipCard({
                       ) : (
                         <Captions className="h-3 w-3" />
                       )}
-                      <span>生成字幕</span>
+                      <span>{t("clip.generateSubtitles")}</span>
                     </button>
                   ) : null}
                 </>
@@ -489,7 +497,9 @@ export function ClipCard({
                     type="button"
                     data-testid={`btn-retry-clip-${clip.seq_no}`}
                     disabled={busyAction === "retry" || rawPurged}
-                    title={rawPurged ? "原始录制文件已释放，无法重试导出" : "重新导出该切片"}
+                    title={
+                      rawPurged ? t("clip.retryDisabledPurged") : t("clip.retryTooltip")
+                    }
                     onClick={() => void handleRetry()}
                     className="inline-flex h-6 items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 text-[11px] font-medium text-amber-900 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
                   >
@@ -498,25 +508,25 @@ export function ClipCard({
                     ) : (
                       <RotateCcw className="h-3 w-3" />
                     )}
-                    <span>重试导出</span>
+                    <span>{t("clip.retryExport")}</span>
                   </button>
                   {onRecut && !rawPurged ? (
                     <button
                       type="button"
                       data-testid={`btn-recut-clip-${clip.seq_no}`}
                       onClick={() => onRecut(clip)}
-                      title="调整切片的开始和结束时间"
+                      title={t("clip.adjustTooltip")}
                       className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-surface-elevated px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
                     >
                       <SlidersHorizontal className="h-3 w-3" />
-                      <span>调整</span>
+                      <span>{t("clip.adjust")}</span>
                     </button>
                   ) : null}
                 </>
               ) : (
                 <span className="inline-flex items-center gap-1 text-[11px] text-ink-muted">
                   <Loader2 className="h-3 w-3 animate-spin text-sky-600" />
-                  <span>正在生成…</span>
+                  <span>{t("clip.exportingStatus")}</span>
                 </span>
               )}
             </div>
@@ -525,7 +535,7 @@ export function ClipCard({
               <button
                 type="button"
                 data-testid={`btn-clip-more-${clip.seq_no}`}
-                aria-label="更多操作"
+                aria-label={t("common.moreActions")}
                 aria-expanded={menuOpen}
                 onClick={() => setMenuOpen((v) => !v)}
                 className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-surface-muted hover:text-ink"
@@ -536,7 +546,7 @@ export function ClipCard({
               {menuOpen ? (
                 <div
                   role="menu"
-                  className="absolute bottom-full right-0 z-30 mb-1 w-44 rounded-xl border border-line bg-white p-1 text-[12px] shadow-lg"
+                  className="absolute bottom-full right-0 z-30 mb-1 w-48 rounded-xl border border-line bg-white p-1 text-[12px] shadow-lg"
                 >
                   {isReady ? (
                     <button
@@ -551,7 +561,7 @@ export function ClipCard({
                       className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
                     >
                       <FolderSearch className="h-3.5 w-3.5 text-ink-secondary" />
-                      <span>在 Finder 中显示</span>
+                      <span>{t("common.revealInFinder")}</span>
                     </button>
                   ) : null}
 
@@ -566,7 +576,7 @@ export function ClipCard({
                     className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated"
                   >
                     <Pencil className="h-3.5 w-3.5 text-ink-secondary" />
-                    <span>重命名</span>
+                    <span>{t("clip.rename")}</span>
                   </button>
 
                   {isReady && isSubtitleReady ? (
@@ -579,7 +589,7 @@ export function ClipCard({
                       className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated"
                     >
                       <Download className="h-3.5 w-3.5 text-ink-secondary" />
-                      <span>下载字幕 (.srt)</span>
+                      <span>{t("clip.downloadSrt")}</span>
                     </a>
                   ) : null}
 
@@ -596,7 +606,7 @@ export function ClipCard({
                     className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-red-600 transition-colors hover:bg-red-50"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    <span>删除切片</span>
+                    <span>{t("clip.delete")}</span>
                   </button>
                 </div>
               ) : null}

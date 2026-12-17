@@ -13,7 +13,7 @@ A lightweight macOS desktop tool for recording Douyin livestreams at maximum ori
 - **Original-Quality Adaptive Recording**: Automatically selects the highest available stream quality and preserves the native portrait (`9:16`) or landscape (`16:9`) aspect ratio without stretching or re-encoding. Auto-reconnects on network drops while preserving already recorded footage.
 - **One-Click Live Slicing & Post-Recut**: Press `C` or `Space` while watching to export an independent MP4 clip within seconds (ready for macOS QuickTime and CapCut / Jianying). Press `R` to reset the slice start cursor, fine-tune start/end timestamps afterward (fast lossless or frame-accurate), or export the full-session recording in one click.
 - **Optional Local Offline Subtitles (Apple Silicon MLX)**: Download the local `Qwen3-ASR-1.7B` + `Silero VAD` component on demand inside **Settings → Auto Subtitles** (`设置 → 自动字幕`) to generate high-accuracy Chinese subtitles completely offline, with custom vocabulary/hotwords and `.srt` / `.txt` export.
-- **Lightweight Desktop Experience**: Menu bar status with live recording timer, standard macOS shortcuts (`⌘W`, `⌘,`, `⌘1/2/3`, `⌘B`), instant-save settings, and ~300 KB incremental in-app updates (never forces restarts while recording).
+- **Native macOS Desktop Experience & Bilingual UI**: Standalone single-Dock-icon native app (embedded Chromium—never spawns an external Chrome window), native menu bar tray with live recording timer, built-in **English / 简体中文** language switching (follows system language by default), standard macOS shortcuts (`⌘W`, `⌘,`, `⌘1/2/3`, `⌘B`), instant-save settings, and ~330 KB incremental in-app updates (never forces restarts while recording).
 
 ## Download & Install
 
@@ -51,7 +51,7 @@ No. Offline subtitles are completely optional (~1.9 GB). Without it, live monito
 Requires Apple Silicon Mac, Python 3.12+, Node.js 20+, and FFmpeg 6.1+ (`brew install ffmpeg`).
 
 ```bash
-# Install backend and frontend dependencies
+# Install backend, frontend, and Electron desktop dependencies
 make install
 
 # Optional: install local MLX ASR dependencies
@@ -60,8 +60,11 @@ make install-asr
 # Run in offline simulation mode (connect to sim:portrait or sim:landscape)
 make dev-sim
 
-# Run in real development mode (isolated port & data directory from production app)
+# Run in real development mode (browser preview, isolated port & data dir)
 make dev
+
+# Run in native Electron desktop dev mode
+make dev-electron
 
 # Run full lint, typecheck, and test suite
 make test

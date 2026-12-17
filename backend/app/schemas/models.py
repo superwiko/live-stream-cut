@@ -34,6 +34,7 @@ UpdateInstallState = Literal[
 UpdateKind = Literal["patch", "dmg"]
 AsrProvider = Literal["local_qwen", "cloud_api"]
 MarkKind = Literal["cut", "skip"]
+UiLanguage = Literal["auto", "zh-CN", "en-US"]
 
 
 class StreamMetaModel(BaseModel):
@@ -303,6 +304,7 @@ class SettingsModel(BaseModel):
     setup_completed: bool = False
     update_repo: str = ""
     auto_download_updates: bool = True
+    ui_language: UiLanguage = "auto"
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -323,6 +325,7 @@ class SettingsUpdateRequest(BaseModel):
     setup_completed: bool | None = None
     update_repo: str | None = Field(default=None, max_length=200)
     auto_download_updates: bool | None = None
+    ui_language: UiLanguage | None = None
 
 
 class ToolCheckModel(BaseModel):

@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { AlertCircle, Clock, Loader2, Scissors, SlidersHorizontal, Sparkles, X } from "lucide-react";
 
+import { useI18n } from "@/i18n";
 import { api, ApiError } from "@/lib/api";
 import { cn, formatDurationMs } from "@/lib/format";
 import { toast } from "@/store/useToastStore";
@@ -79,6 +80,7 @@ export function RecutModal({
   onClose,
   onSuccess,
 }: RecutModalProps) {
+  const { t } = useI18n();
   const [startMs, setStartMs] = useState(0);
   const [endMs, setEndMs] = useState(0);
   const [startText, setStartText] = useState("00:00:00");
@@ -187,7 +189,7 @@ export function RecutModal({
     const finalStart = commitStartText();
     const finalEnd = commitEndText();
     if (finalEnd - finalStart < 1000) {
-      setError("结束时间要比开始时间晚至少 1 秒");
+      setError(t("recut.minDurationError"));
       return;
     }
 
@@ -202,14 +204,13 @@ export function RecutModal({
         create_new: createNew,
       });
       await onSuccess(result, createNew);
+      const seq = String(result.seq_no).padStart(3, "0");
       toast.success(
-        createNew
-          ? `已保存为新切片 #${String(result.seq_no).padStart(3, "0")}，正在导出…`
-          : `正在重新导出切片 #${String(result.seq_no).padStart(3, "0")}…`
+        createNew ? t("recut.toast.savedNew", { seq }) : t("recut.toast.replacing", { seq })
       );
       onClose();
     } catch (err) {
-      const msg = err instanceof ApiError ? err.detail : "调整切片失败";
+      const msg = err instanceof ApiError ? err.detail : t("recut.error.failed");
       setError(msg);
       toast.error(msg);
     } finally {
@@ -217,11 +218,13 @@ export function RecutModal({
     }
   };
 
+  const seqText = String(clip.seq_no).padStart(3, "0");
+
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={`调整切片 ${displayTitle}`}
+      aria-label={t("recut.ariaLabel", { title: displayTitle })}
       data-testid="recut-modal"
       onClick={() => {
         if (!submitting) onClose();
@@ -237,14 +240,14 @@ export function RecutModal({
           <div className="flex min-w-0 items-center gap-2">
             <SlidersHorizontal className="h-4 w-4 shrink-0 text-accent" />
             <h3 className="truncate text-[14.5px] font-semibold text-ink">
-              调整切片 #{String(clip.seq_no).padStart(3, "0")}
+              {t("recut.title", { seq: seqText })}
             </h3>
           </div>
           <button
             type="button"
             disabled={submitting}
             onClick={onClose}
-            aria-label="关闭弹窗"
+            aria-label={t("recut.closeAria")}
             className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-surface-muted hover:text-ink disabled:opacity-40"
           >
             <X className="h-4 w-4" />
@@ -260,14 +263,19 @@ export function RecutModal({
               </div>
               <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11.5px] tabular-nums text-ink-muted">
                 <span>
-                  原区间 {formatDurationMs(clip.start_ms)} → {formatDurationMs(clip.end_ms)}
+                  {t("recut.originalRange", {
+                    start: formatDurationMs(clip.start_ms),
+                    end: formatDurationMs(clip.end_ms),
+                  })}
                 </span>
                 <span>·</span>
-                <span>原时长 {formatDurationMs(clip.duration_ms)}</span>
+                <span>
+                  {t("recut.originalDuration", { duration: formatDurationMs(clip.duration_ms) })}
+                </span>
               </div>
             </div>
             <div className="shrink-0 rounded-lg border border-line bg-white px-2.5 py-1 font-mono text-[11.5px] tabular-nums text-ink-secondary">
-              本场总时长 {formatDurationMs(maxMs)}
+              {t("recut.sessionDuration", { duration: formatDurationMs(maxMs) })}
             </div>
           </div>
 
@@ -278,10 +286,10 @@ export function RecutModal({
                 htmlFor="recut-start-input"
                 className="text-[12.5px] font-semibold text-ink"
               >
-                开始时间
+                {t("recut.startTime")}
               </label>
               <span className="font-mono text-[11.5px] tabular-nums text-ink-muted">
-                {(startMs / 1000).toFixed(1)} 秒
+                {t("recut.seconds", { sec: (startMs / 1000).toFixed(1) })}
               </span>
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -292,7 +300,7 @@ export function RecutModal({
                 value={startText}
                 onChange={(e) => handleStartInputChange(e.target.value)}
                 onBlur={commitStartText}
-                placeholder="HH:MM:SS 或秒数"
+                placeholder={t("recut.timePlaceholder")}
                 className="h-8 w-36 rounded-lg border border-line bg-white px-2.5 font-mono text-[12.5px] tabular-nums text-ink outline-none focus:border-accent"
               />
               <div className="flex flex-wrap items-center gap-1">
@@ -318,10 +326,10 @@ export function RecutModal({
                 htmlFor="recut-end-input"
                 className="text-[12.5px] font-semibold text-ink"
               >
-                结束时间
+                {t("recut.endTime")}
               </label>
               <span className="font-mono text-[11.5px] tabular-nums text-ink-muted">
-                {(endMs / 1000).toFixed(1)} 秒
+                {t("recut.seconds", { sec: (endMs / 1000).toFixed(1) })}
               </span>
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -332,7 +340,7 @@ export function RecutModal({
                 value={endText}
                 onChange={(e) => handleEndInputChange(e.target.value)}
                 onBlur={commitEndText}
-                placeholder="HH:MM:SS 或秒数"
+                placeholder={t("recut.timePlaceholder")}
                 className="h-8 w-36 rounded-lg border border-line bg-white px-2.5 font-mono text-[12.5px] tabular-nums text-ink outline-none focus:border-accent"
               />
               <div className="flex flex-wrap items-center gap-1">
@@ -363,19 +371,25 @@ export function RecutModal({
             <span className="inline-flex items-center gap-1.5 font-medium">
               <Clock className="h-3.5 w-3.5" />
               <span>
-                新区间 {formatEditableTimecode(startMs)} → {formatEditableTimecode(endMs)}
+                {t("recut.newRange", {
+                  start: formatEditableTimecode(startMs),
+                  end: formatEditableTimecode(endMs),
+                })}
               </span>
             </span>
             <span className="font-mono font-semibold tabular-nums" data-testid="recut-duration">
               {durationValid
-                ? `调整后时长 ${formatEditableTimecode(nextDurationMs)}（${(nextDurationMs / 1000).toFixed(1)}s）`
-                : "结束时间要比开始时间晚至少 1 秒"}
+                ? t("recut.newDuration", {
+                    formatted: formatEditableTimecode(nextDurationMs),
+                    sec: (nextDurationMs / 1000).toFixed(1),
+                  })
+                : t("recut.minDurationError")}
             </span>
           </div>
 
           {/* Slice mode selection */}
           <div>
-            <span className="block text-[12.5px] font-medium text-ink">剪辑模式</span>
+            <span className="block text-[12.5px] font-medium text-ink">{t("recut.modeLabel")}</span>
             <div className="mt-1.5 grid grid-cols-2 gap-2.5">
               <button
                 type="button"
@@ -390,7 +404,7 @@ export function RecutModal({
               >
                 <div className="flex items-center gap-1.5 text-[12.5px] font-semibold">
                   <Scissors className="h-3.5 w-3.5" />
-                  <span>快速</span>
+                  <span>{t("clip.mode.fast")}</span>
                 </div>
                 <p
                   className={cn(
@@ -398,7 +412,7 @@ export function RecutModal({
                     mode === "copy" ? "text-zinc-300" : "text-ink-muted"
                   )}
                 >
-                  几秒出片，画质不变。开头可能比所选位置提前 1–3 秒。
+                  {t("recut.modeFastDesc")}
                 </p>
               </button>
 
@@ -415,7 +429,7 @@ export function RecutModal({
               >
                 <div className="flex items-center gap-1.5 text-[12.5px] font-semibold">
                   <Sparkles className="h-3.5 w-3.5" />
-                  <span>精准</span>
+                  <span>{t("clip.mode.precise")}</span>
                 </div>
                 <p
                   className={cn(
@@ -423,7 +437,7 @@ export function RecutModal({
                     mode === "smart_cut" ? "text-indigo-100" : "text-ink-muted"
                   )}
                 >
-                  起止时间精确到帧，导出稍慢一点。
+                  {t("recut.modePreciseDesc")}
                 </p>
               </button>
             </div>
@@ -432,10 +446,10 @@ export function RecutModal({
           {/* Replace original checkbox (default off -> saves as new clip) */}
           <label className="flex cursor-pointer items-center justify-between rounded-xl border border-line bg-surface-elevated/60 px-3.5 py-2.5">
             <div>
-              <div className="text-[12.5px] font-medium text-ink">替换原切片</div>
-              <div className="text-[11.5px] text-ink-muted">
-                不勾选时会保存为新切片并保留原切片；勾选后将覆盖当前切片
+              <div className="text-[12.5px] font-medium text-ink">
+                {t("recut.replaceOriginal")}
               </div>
+              <div className="text-[11.5px] text-ink-muted">{t("recut.replaceOriginalDesc")}</div>
             </div>
             <input
               type="checkbox"
@@ -461,7 +475,7 @@ export function RecutModal({
               onClick={onClose}
               className="inline-flex h-9 items-center rounded-lg border border-line bg-white px-3.5 text-[12.5px] font-medium text-ink-secondary transition-colors hover:bg-surface-elevated hover:text-ink disabled:opacity-50"
             >
-              取消
+              {t("common.cancel")}
             </button>
             <button
               type="submit"
@@ -479,7 +493,7 @@ export function RecutModal({
               ) : (
                 <Scissors className="h-3.5 w-3.5" />
               )}
-              <span>{replaceOriginal ? "替换原切片" : "保存为新切片"}</span>
+              <span>{replaceOriginal ? t("recut.replaceOriginal") : t("recut.saveAsNew")}</span>
             </button>
           </div>
         </form>

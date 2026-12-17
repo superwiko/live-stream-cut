@@ -14,6 +14,7 @@ import {
   XCircle,
 } from "lucide-react";
 
+import { useI18n } from "@/i18n";
 import { api, ApiError } from "@/lib/api";
 import { cn, formatBytes, formatShanghaiTime } from "@/lib/format";
 import { toast } from "@/store/useToastStore";
@@ -23,7 +24,7 @@ import type {
   UpdateInstallStatusModel,
 } from "@/types/api";
 
-export const FALLBACK_APP_VERSION = "0.1.5";
+export const FALLBACK_APP_VERSION = "0.2.0";
 
 export const ACTIVE_UPDATE_STATES = new Set<UpdateInstallState>([
   "downloading",
@@ -66,6 +67,7 @@ interface UpdateModalProps {
 }
 
 export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const autoTriggeredForOpenRef = useRef(false);
 
@@ -98,7 +100,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
       queryClient.setQueryData(["app-update-status"], nextStatus);
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "启动更新下载失败");
+      toast.error(err instanceof ApiError ? err.detail : t("update.toast.startFailed"));
     },
   });
 
@@ -108,7 +110,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
       queryClient.setQueryData(["app-update-status"], nextStatus);
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "重启更新失败，请稍后重试");
+      toast.error(err instanceof ApiError ? err.detail : t("update.toast.applyFailed"));
     },
   });
 
@@ -116,17 +118,23 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
     mutationFn: () => api.app.cancelUpdate(),
     onSuccess: (nextStatus) => {
       queryClient.setQueryData(["app-update-status"], nextStatus);
-      toast.info("已取消更新下载");
+      toast.info(t("update.toast.cancelled"));
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "取消下载失败");
+      toast.error(err instanceof ApiError ? err.detail : t("update.toast.cancelFailed"));
     },
   });
 
   const openExternalMutation = useMutation({
-    mutationFn: (url: string) => api.app.openExternal(url),
+    mutationFn: async (url: string) => {
+      if (window.livecutDesktop?.openExternal) {
+        await window.livecutDesktop.openExternal(url);
+        return;
+      }
+      await api.app.openExternal(url);
+    },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "无法打开链接");
+      toast.error(err instanceof ApiError ? err.detail : t("update.toast.openExternalFailed"));
     },
   });
 
@@ -215,8 +223,8 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
             <div className="min-w-0">
               <h2 id="update-modal-title" className="text-[15px] font-semibold text-ink">
                 {isReadyToRestart
-                  ? `新版本 ${targetVersionTag} 已就绪`
-                  : `发现新版本 ${targetVersionTag}`}
+                  ? t("update.titleReady", { version: targetVersionTag })
+                  : t("update.titleAvailable", { version: targetVersionTag })}
               </h2>
               <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px] text-ink-muted">
                 <span className="font-mono">
@@ -242,7 +250,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
             <button
               type="button"
               data-testid="btn-close-update-modal"
-              aria-label="关闭更新面板"
+              aria-label={t("update.closeAria")}
               onClick={onClose}
               className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-surface-muted hover:text-ink"
             >
@@ -256,7 +264,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
           {/* Release Notes */}
           <div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[12px] font-semibold text-ink">更新日志</span>
+              <span className="text-[12px] font-semibold text-ink">{t("update.releaseNotes")}</span>
               {latestCheck?.release_url ? (
                 <button
                   type="button"
@@ -265,7 +273,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
                   onClick={() => openExternalMutation.mutate(latestCheck.release_url!)}
                   className="inline-flex items-center gap-1 text-[11.5px] font-medium text-ink-muted transition-colors hover:text-ink"
                 >
-                  <span>查看详情</span>
+                  <span>{t("update.viewDetails")}</span>
                   <ExternalLink className="h-3 w-3" />
                 </button>
               ) : null}
@@ -274,7 +282,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
               data-testid="update-release-notes"
               className="mt-1.5 max-h-52 overflow-y-auto whitespace-pre-wrap rounded-xl border border-line bg-surface-elevated/70 p-3.5 text-[12px] leading-relaxed text-ink-secondary"
             >
-              {latestCheck?.release_notes?.trim() || "包含功能体验优化与稳定性修复。"}
+              {latestCheck?.release_notes?.trim() || t("update.defaultNotes")}
             </div>
           </div>
 
@@ -317,18 +325,18 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
                     )}
                   >
                     {isReadyToRestart
-                      ? "更新已下载完成"
+                      ? t("update.status.ready")
                       : isInstallingOrRestarting
-                        ? "正在安装新版本并重启 LiveCut，请稍候…"
+                        ? t("update.status.restarting")
                         : isVerifying
-                          ? updateStatus?.message || "正在校验更新包…"
+                          ? updateStatus?.message || t("update.status.verifying")
                           : isDownloading || installUpdateMutation.isPending
-                            ? updateStatus?.message || "正在下载更新…"
+                            ? updateStatus?.message || t("update.status.downloading")
                             : isFailed
-                              ? updateStatus?.error || updateStatus?.message || "更新下载失败"
+                              ? updateStatus?.error || updateStatus?.message || t("update.status.failed")
                               : isCancelled
-                                ? "已取消下载"
-                                : "准备下载更新…"}
+                                ? t("update.status.cancelled")
+                                : t("update.status.preparing")}
                   </span>
                 </div>
 
@@ -362,7 +370,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
                       ) : (
                         <X className="h-3 w-3" />
                       )}
-                      <span>取消</span>
+                      <span>{t("common.cancel")}</span>
                     </button>
                   ) : null}
                 </div>
@@ -389,13 +397,13 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
                 {isReadyToRestart ? (
                   <span className="font-medium text-emerald-900">
-                    需要重启软件后生效，录制期间建议先选「暂不重启」
+                    {t("update.caption.ready")}
                   </span>
                 ) : isInstallingOrRestarting ? (
-                  <span className="text-emerald-900/80">软件重启完成后页面会自动刷新</span>
+                  <span className="text-emerald-900/80">{t("update.caption.restarting")}</span>
                 ) : isDownloading && updateStatus ? (
                   <>
-                    <span className="text-ink-muted">下载完成后可选择是否重启</span>
+                    <span className="text-ink-muted">{t("update.caption.downloading")}</span>
                     <span className="font-mono tabular-nums text-ink-secondary">
                       {formatBytes(updateStatus.downloaded_bytes)}
                       {updateStatus.total_bytes > 0
@@ -407,13 +415,13 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
                     </span>
                   </>
                 ) : isVerifying ? (
-                  <span className="text-ink-muted">校验通过后即可点击「立即重启」生效</span>
+                  <span className="text-ink-muted">{t("update.caption.verifying")}</span>
                 ) : isFailed || isCancelled ? (
                   <span className={isFailed ? "text-red-700" : "text-ink-muted"}>
-                    {isFailed ? "请检查网络连接后重试" : "点击下方按钮可重新下载更新"}
+                    {isFailed ? t("update.caption.failed") : t("update.caption.cancelled")}
                   </span>
                 ) : (
-                  <span className="text-ink-muted">正在连接更新服务器…</span>
+                  <span className="text-ink-muted">{t("update.caption.connecting")}</span>
                 )}
               </div>
             </div>
@@ -422,7 +430,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
               data-testid="card-update-manual-only"
               className="space-y-1 rounded-xl border border-line bg-surface-elevated/60 p-3.5 text-[12px] text-ink-secondary"
             >
-              <p>{selfUpdateReason || "当前环境暂不支持自动安装，可手动下载最新版安装包。"}</p>
+              <p>{selfUpdateReason || t("update.manualOnlyFallback")}</p>
             </div>
           )}
         </div>
@@ -432,7 +440,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
           {isInstallingOrRestarting ? (
             <div className="inline-flex items-center gap-2 text-[12px] font-medium text-emerald-800">
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              <span>正在重启应用…</span>
+              <span>{t("update.footer.restarting")}</span>
             </div>
           ) : isReadyToRestart ? (
             <>
@@ -443,7 +451,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
                 onClick={onClose}
                 className="inline-flex h-9 items-center rounded-lg border border-line bg-white px-4 text-[12.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink disabled:opacity-50"
               >
-                暂不重启
+                {t("update.restartLater")}
               </button>
               <button
                 type="button"
@@ -457,7 +465,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
                 ) : (
                   <RotateCcw className="h-3.5 w-3.5" />
                 )}
-                <span>立即重启</span>
+                <span>{t("update.restartNow")}</span>
               </button>
             </>
           ) : isDownloading || isVerifying || installUpdateMutation.isPending ? (
@@ -468,7 +476,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
                 onClick={onClose}
                 className="inline-flex h-9 items-center rounded-lg border border-line bg-white px-4 text-[12.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink"
               >
-                暂不重启
+                {t("update.restartLater")}
               </button>
               <button
                 type="button"
@@ -477,7 +485,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
                 className="inline-flex h-9 cursor-not-allowed items-center gap-1.5 rounded-lg bg-zinc-900/40 px-4 text-[12.5px] font-medium text-white"
               >
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>立即重启</span>
+                <span>{t("update.restartNow")}</span>
               </button>
             </>
           ) : canSelfUpdate ? (
@@ -488,7 +496,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
                 onClick={onClose}
                 className="inline-flex h-9 items-center rounded-lg border border-line bg-white px-4 text-[12.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink"
               >
-                暂不重启
+                {t("update.restartLater")}
               </button>
               <button
                 type="button"
@@ -497,7 +505,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-zinc-900 px-4 text-[12.5px] font-medium text-white shadow-sm transition-colors hover:bg-zinc-800"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
-                <span>{isFailed ? "重试下载" : "开始下载"}</span>
+                <span>{isFailed ? t("update.retryDownload") : t("update.startDownload")}</span>
               </button>
             </>
           ) : (
@@ -507,7 +515,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
                 onClick={onClose}
                 className="inline-flex h-9 items-center rounded-lg border border-line bg-white px-4 text-[12.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink"
               >
-                暂不更新
+                {t("update.later")}
               </button>
               {latestCheck?.download_url ? (
                 <button
@@ -518,7 +526,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-zinc-900 px-4 text-[12.5px] font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 disabled:opacity-50"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  <span>下载新版 .dmg</span>
+                  <span>{t("update.downloadDmg")}</span>
                 </button>
               ) : null}
             </>

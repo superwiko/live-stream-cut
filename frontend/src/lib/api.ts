@@ -1,3 +1,4 @@
+import { getActiveLocale, translate } from "@/i18n";
 import type {
   AsrModelDownloadRequest,
   AsrModelStatus,
@@ -46,6 +47,9 @@ export class ApiError extends Error {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
+  if (!headers.has("Accept-Language")) {
+    headers.set("Accept-Language", getActiveLocale());
+  }
   if (init?.body !== undefined && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
@@ -56,7 +60,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   if (!response.ok) {
-    let detail = "操作没有成功，请稍后重试";
+    let detail = translate("errors.requestFailed");
     try {
       const data = (await response.json()) as { detail?: unknown };
       if (typeof data.detail === "string" && data.detail.trim()) {

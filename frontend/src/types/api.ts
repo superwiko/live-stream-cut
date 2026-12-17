@@ -29,8 +29,23 @@ export type UpdateInstallState =
   | "failed"
   | "cancelled";
 export type AsrProvider = "local_qwen" | "cloud_api";
+export type UiLanguage = "auto" | "zh-CN" | "en-US";
 export type MarkKind = "cut" | "skip";
 export type AlertLevel = "info" | "warning" | "error";
+
+export interface LiveCutDesktopBridge {
+  isElectron: boolean;
+  platform: string;
+  setLanguage: (lang: UiLanguage) => void;
+  hideWindow: () => void;
+  openExternal: (url: string) => Promise<void>;
+}
+
+declare global {
+  interface Window {
+    livecutDesktop?: LiveCutDesktopBridge;
+  }
+}
 
 export interface StreamMeta {
   stream_url: string;
@@ -293,6 +308,7 @@ export interface Settings {
   setup_completed: boolean;
   update_repo: string;
   auto_download_updates?: boolean;
+  ui_language?: UiLanguage;
 }
 
 export interface SettingsUpdateRequest {
@@ -313,6 +329,7 @@ export interface SettingsUpdateRequest {
   setup_completed?: boolean;
   update_repo?: string;
   auto_download_updates?: boolean;
+  ui_language?: UiLanguage;
 }
 
 export interface ToolCheck {

@@ -9,6 +9,7 @@ import {
   VolumeX,
 } from "lucide-react";
 
+import { useI18n } from "@/i18n";
 import { cn } from "@/lib/format";
 import { wsStreamUrl } from "@/lib/ws";
 import { useRecorderStore } from "@/store/useRecorderStore";
@@ -19,6 +20,7 @@ interface StageDimensions {
 }
 
 export function AdaptiveLivePlayer() {
+  const { t } = useI18n();
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -76,7 +78,7 @@ export function AdaptiveLivePlayer() {
     let disposed = false;
     let retryTimer: number | null = null;
 
-    const scheduleRetry = () => {
+    const scheduleRetry = (delayMs = 1500) => {
       if (disposed || retryTimer !== null) return;
       setPlaying(false);
       retryTimer = window.setTimeout(() => {
@@ -84,7 +86,7 @@ export function AdaptiveLivePlayer() {
         if (!disposed) {
           setRetryTick((n) => n + 1);
         }
-      }, 1500);
+      }, delayMs);
     };
 
     const player = mpegts.createPlayer(
@@ -103,7 +105,46 @@ export function AdaptiveLivePlayer() {
 
     el.muted = mutedRef.current;
 
+    const snapToLiveEdge = (maxLagSec: number) => {
+      if (el.buffered.length === 0) return;
+      const liveEdge = el.buffered.end(el.buffered.length - 1);
+      if (liveEdge - el.currentTime > maxLagSec) {
+        try {
+          el.currentTime = Math.max(0, liveEdge - 0.35);
+        } catch {
+          // ignore seek race during MSE append
+        }
+        void Promise.resolve(el.play()).catch(() => undefined);
+      }
+    };
+
+    let lastObservedTime = -1;
+    let stallTicks = 0;
+    const watchdog = window.setInterval(() => {
+      if (disposed || document.hidden) return;
+      snapToLiveEdge(3.5);
+      if (el.readyState >= 2) {
+        if (lastObservedTime >= 0 && Math.abs(el.currentTime - lastObservedTime) < 0.05) {
+          stallTicks += 1;
+          if (stallTicks >= 3) {
+            scheduleRetry(400);
+          }
+        } else {
+          stallTicks = 0;
+        }
+        lastObservedTime = el.currentTime;
+      }
+    }, 2000);
+
+    const onVisibilityChange = () => {
+      if (!document.hidden && !disposed) {
+        stallTicks = 0;
+        snapToLiveEdge(2.0);
+      }
+    };
+
     const onPlaying = () => {
+      stallTicks = 0;
       if (!disposed) setPlaying(true);
     };
     const onLoadedMeta = () => {
@@ -112,8 +153,9 @@ export function AdaptiveLivePlayer() {
 
     el.addEventListener("playing", onPlaying);
     el.addEventListener("loadedmetadata", onLoadedMeta);
-    player.on(mpegts.Events.ERROR, scheduleRetry);
-    player.on(mpegts.Events.LOADING_COMPLETE, scheduleRetry);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    player.on(mpegts.Events.ERROR, () => scheduleRetry(1500));
+    player.on(mpegts.Events.LOADING_COMPLETE, () => scheduleRetry(400));
 
     player.attachMediaElement(el);
     player.load();
@@ -121,11 +163,13 @@ export function AdaptiveLivePlayer() {
 
     return () => {
       disposed = true;
+      window.clearInterval(watchdog);
       if (retryTimer !== null) {
         window.clearTimeout(retryTimer);
       }
       el.removeEventListener("playing", onPlaying);
       el.removeEventListener("loadedmetadata", onLoadedMeta);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       setPlaying(false);
       try {
         player.pause();
@@ -168,19 +212,19 @@ export function AdaptiveLivePlayer() {
   const statusMeta = (() => {
     if (connectionState === "previewing") {
       return playing
-        ? { label: "实时预览中", dotClass: "bg-emerald-400 animate-pulse" }
-        : { label: "画面加载中", dotClass: "bg-sky-400 animate-pulse" };
+        ? { label: t("player.status.previewing"), dotClass: "bg-emerald-400 animate-pulse" }
+        : { label: t("player.status.loading"), dotClass: "bg-sky-400 animate-pulse" };
     }
     if (connectionState === "reconnecting") {
-      return { label: "断流重连中", dotClass: "bg-amber-400 animate-pulse" };
+      return { label: t("player.status.reconnecting"), dotClass: "bg-amber-400 animate-pulse" };
     }
     if (connectionState === "connecting") {
-      return { label: "正在获取最高画质", dotClass: "bg-sky-400 animate-pulse" };
+      return { label: t("player.status.connecting"), dotClass: "bg-sky-400 animate-pulse" };
     }
     if (connectionState === "ended") {
-      return { label: "直播已结束", dotClass: "bg-zinc-400" };
+      return { label: t("player.status.ended"), dotClass: "bg-zinc-400" };
     }
-    return { label: "未连接", dotClass: "bg-zinc-500" };
+    return { label: t("player.status.idle"), dotClass: "bg-zinc-500" };
   })();
 
   return (
@@ -211,7 +255,7 @@ export function AdaptiveLivePlayer() {
             type="button"
             data-testid="btn-toggle-mute"
             onClick={toggleMute}
-            title={muted ? "开启直播原声" : "静音预览"}
+            title={muted ? t("player.unmuteTitle") : t("player.muteTitle")}
             className={cn(
               "inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium backdrop-blur-md transition-colors",
               muted
@@ -222,12 +266,12 @@ export function AdaptiveLivePlayer() {
             {muted ? (
               <>
                 <VolumeX className="h-3.5 w-3.5" />
-                <span>开启声音</span>
+                <span>{t("player.unmute")}</span>
               </>
             ) : (
               <>
                 <Volume2 className="h-3.5 w-3.5" />
-                <span>静音</span>
+                <span>{t("player.mute")}</span>
               </>
             )}
           </button>
@@ -261,13 +305,13 @@ export function AdaptiveLivePlayer() {
                 <>
                   <RefreshCw className="h-6 w-6 animate-spin text-amber-400" />
                   <span className="text-[13px] font-medium text-amber-200">
-                    信号暂时中断，正在自动重连…
+                    {t("player.reconnectingOverlay")}
                   </span>
                 </>
               ) : (
                 <>
                   <Loader2 className="h-6 w-6 animate-spin text-sky-400" />
-                  <span className="text-[12.5px] text-zinc-300">画面加载中…</span>
+                  <span className="text-[12.5px] text-zinc-300">{t("player.loadingOverlay")}</span>
                 </>
               )}
             </div>
@@ -281,14 +325,16 @@ export function AdaptiveLivePlayer() {
               <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-sky-400/25 bg-sky-500/10 text-sky-400">
                 <Loader2 className="h-6 w-6 animate-spin" />
               </div>
-              <p className="text-[14px] font-medium text-zinc-100">正在获取最高画质…</p>
+              <p className="text-[14px] font-medium text-zinc-100">
+                {t("player.connectingHeadline")}
+              </p>
             </>
           ) : connectionState === "ended" ? (
             <>
               <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-zinc-700 bg-zinc-900 text-zinc-400">
                 <AlertTriangle className="h-6 w-6 text-amber-400" />
               </div>
-              <p className="text-[14px] font-medium text-zinc-100">当前直播间已下播或暂未开播</p>
+              <p className="text-[14px] font-medium text-zinc-100">{t("player.endedHeadline")}</p>
               {lastError ? (
                 <p className="mt-1.5 text-[12px] text-zinc-400">{lastError}</p>
               ) : null}
@@ -298,9 +344,9 @@ export function AdaptiveLivePlayer() {
               <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/10 bg-zinc-900/90 text-zinc-400">
                 <Tv className="h-6 w-6" />
               </div>
-              <p className="text-[14px] font-medium text-zinc-100">粘贴直播间链接开始</p>
+              <p className="text-[14px] font-medium text-zinc-100">{t("player.idleHeadline")}</p>
               <p className="mt-1.5 text-[12px] leading-relaxed text-zinc-400">
-                支持抖音直播间链接、分享口令或房间号，竖屏、横屏会自动适配。
+                {t("player.idleDesc")}
               </p>
               {lastError ? (
                 <div className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-200">

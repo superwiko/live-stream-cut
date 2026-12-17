@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { Captions, X } from "lucide-react";
 
 import { SubtitlePanel, type SubtitleTarget } from "@/components/video/SubtitlePanel";
+import { useI18n } from "@/i18n";
 
 export interface SubtitleViewerModalProps {
   open: boolean;
@@ -16,10 +17,12 @@ export function SubtitleViewerModal({
   open,
   title,
   subtitle,
-  badge = "整场字幕",
+  badge,
   target,
   onClose,
 }: SubtitleViewerModalProps) {
+  const { t } = useI18n();
+  const resolvedBadge = badge ?? t("subtitleViewer.defaultBadge");
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -40,7 +43,7 @@ export function SubtitleViewerModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={`查看字幕 ${title}`}
+      aria-label={t("subtitleViewer.ariaLabel", { title })}
       data-testid="subtitle-viewer-modal"
       onClick={onClose}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
@@ -55,7 +58,7 @@ export function SubtitleViewerModal({
             <div className="flex items-center gap-2">
               <span className="inline-flex shrink-0 items-center gap-1 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-200">
                 <Captions className="h-3 w-3" />
-                <span>{badge}</span>
+                <span>{resolvedBadge}</span>
               </span>
               <h3 className="truncate text-[14px] font-semibold text-white" title={title}>
                 {title}
@@ -70,7 +73,7 @@ export function SubtitleViewerModal({
             type="button"
             data-testid="btn-close-subtitle-viewer"
             onClick={onClose}
-            aria-label="关闭字幕查看弹窗"
+            aria-label={t("subtitleViewer.closeAria")}
             className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/10 hover:text-white"
           >
             <X className="h-4 w-4" />

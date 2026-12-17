@@ -21,6 +21,7 @@ import {
   useSubtitleDetail,
   type SubtitleTarget,
 } from "@/components/video/SubtitlePanel";
+import { useI18n } from "@/i18n";
 import { api, ApiError } from "@/lib/api";
 import { cn, formatBytes, formatDurationMs } from "@/lib/format";
 import { toast } from "@/store/useToastStore";
@@ -57,6 +58,7 @@ export type ClipPlayerModalProps =
     });
 
 export function ClipPlayerModal(props: ClipPlayerModalProps) {
+  const { t } = useI18n();
   const {
     orientation = "landscape",
     resolution,
@@ -126,7 +128,7 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
   const showSubtitlePanel = hasSubtitlePanel && subtitlesOpen;
   const displayTitle = activeClip
     ? activeClip.title || activeClip.file_name
-    : (props.title ?? "视频回放");
+    : (props.title ?? t("playerModal.fallbackTitle"));
   const canReveal = Boolean(activeClip || props.onReveal);
 
   const handleTimeSync = () => {
@@ -152,13 +154,13 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
           await (props.onReveal as (clip: Clip) => Promise<void> | void)(activeClip);
         } else {
           await api.clips.reveal(activeClip.id);
-          toast.success("已在 Finder 中显示切片");
+          toast.success(t("playerModal.toast.revealed"));
         }
       } else if (props.onReveal) {
         await (props.onReveal as () => Promise<void> | void)();
       }
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.detail : "在 Finder 中显示失败");
+      toast.error(err instanceof ApiError ? err.detail : t("playerModal.error.revealFailed"));
     } finally {
       setRevealing(false);
     }
@@ -168,7 +170,7 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={`回放视频 ${displayTitle}`}
+      aria-label={t("playerModal.ariaLabel", { title: displayTitle })}
       data-testid="clip-player-modal"
       data-orientation={orientation}
       onClick={onClose}
@@ -197,7 +199,7 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
             ) : (
               <span className="inline-flex shrink-0 items-center gap-1 rounded bg-sky-500/20 px-1.5 py-0.5 text-[11px] font-semibold text-sky-200">
                 <Film className="h-3 w-3" />
-                <span>{props.badge ?? "整场录像"}</span>
+                <span>{props.badge ?? t("playerModal.fullRecording")}</span>
               </span>
             )}
             <h3 className="truncate text-[14px] font-semibold text-white" title={displayTitle}>
@@ -207,11 +209,11 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
               activeClip.mode === "smart_cut" ? (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-indigo-400/30 bg-indigo-500/20 px-1.5 py-0.5 text-[10.5px] font-medium text-indigo-200">
                   <Sparkles className="h-2.5 w-2.5" />
-                  <span>精准</span>
+                  <span>{t("clip.mode.precise")}</span>
                 </span>
               ) : (
                 <span className="shrink-0 rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-300">
-                  快速
+                  {t("clip.mode.fast")}
                 </span>
               )
             ) : null}
@@ -223,7 +225,7 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
                 type="button"
                 data-testid="btn-toggle-cc-overlay"
                 onClick={() => setCcEnabled((v) => !v)}
-                title={ccEnabled ? "隐藏画面底部悬浮字幕" : "显示画面底部悬浮字幕"}
+                title={ccEnabled ? t("playerModal.hideCc") : t("playerModal.showCc")}
                 className={cn(
                   "inline-flex h-7 items-center gap-1 rounded-lg border px-2 font-mono text-[11px] font-semibold transition-colors",
                   ccEnabled
@@ -241,7 +243,11 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
                 type="button"
                 data-testid="btn-toggle-subtitle-panel"
                 onClick={() => setSubtitlesOpen((v) => !v)}
-                title={subtitlesOpen ? "收起字幕面板" : "展开字幕面板"}
+                title={
+                  subtitlesOpen
+                    ? t("playerModal.collapseSubtitles")
+                    : t("playerModal.expandSubtitles")
+                }
                 className={cn(
                   "inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors",
                   subtitlesOpen
@@ -254,7 +260,7 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
                 ) : (
                   <PanelRightOpen className="h-3.5 w-3.5" />
                 )}
-                <span>字幕</span>
+                <span>{t("clip.subtitles")}</span>
               </button>
             ) : null}
 
@@ -262,7 +268,7 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
               type="button"
               data-testid="btn-close-player-modal"
               onClick={onClose}
-              aria-label="关闭回放弹窗"
+              aria-label={t("playerModal.closeAria")}
               className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/10 hover:text-white"
             >
               <X className="h-4 w-4" />
@@ -327,7 +333,9 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
                   {formatDurationMs(activeClip.start_ms)} → {formatDurationMs(activeClip.end_ms)}
                 </span>
                 <span className="text-zinc-600">·</span>
-                <span>时长 {formatDurationMs(activeClip.duration_ms)}</span>
+                <span>
+                  {t("playerModal.duration", { duration: formatDurationMs(activeClip.duration_ms) })}
+                </span>
                 {activeClip.size_bytes > 0 ? (
                   <>
                     <span className="text-zinc-600">·</span>
@@ -351,7 +359,7 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
                   ) : (
                     <Monitor className="h-3.5 w-3.5 text-zinc-400" />
                   )}
-                  {isPortrait ? "竖屏" : "横屏"} {resolution}
+                  {isPortrait ? t("common.portrait") : t("common.landscape")} {resolution}
                 </span>
               </>
             ) : null}
@@ -359,7 +367,7 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
             {activeClip?.has_gap ? (
               <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 font-sans text-[11px] font-medium text-amber-200">
                 <AlertTriangle className="h-3 w-3" />
-                含 {Math.max(1, Math.round(activeClip.gap_ms / 1000))} 秒断流
+                {t("clip.hasGap", { sec: Math.max(1, Math.round(activeClip.gap_ms / 1000)) })}
               </span>
             ) : null}
           </div>
@@ -378,7 +386,7 @@ export function ClipPlayerModal(props: ClipPlayerModalProps) {
                 ) : (
                   <FolderSearch className="h-3.5 w-3.5" />
                 )}
-                <span>在 Finder 中显示</span>
+                <span>{t("common.revealInFinder")}</span>
               </button>
             </div>
           ) : null}

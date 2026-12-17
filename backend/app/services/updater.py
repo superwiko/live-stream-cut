@@ -51,6 +51,7 @@ _ALLOWED_EXACT_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
 )
 _DOWNLOAD_CHUNK_SIZE = 131_072
 _SELF_UPDATE_TARGET_ENV = "LIVE_CUT_SELF_UPDATE_TARGET_APP"
+_HOST_PID_ENV = "LIVE_CUT_HOST_PID"
 _REQUIRED_PATCH_FILES: frozenset[str] = frozenset(
     {
         "backend/app/__init__.py",
@@ -219,6 +220,17 @@ def detect_updatable_app_bundle(
         )
 
     return (bundle, True, None)
+
+
+def resolve_host_app_pid(env: Mapping[str, str] | None = None) -> int:
+    """Return the outer host app PID from ``LIVE_CUT_HOST_PID`` (> 1), else ``os.getpid()``."""
+    source_env = env if env is not None else os.environ
+    raw = source_env.get(_HOST_PID_ENV, "").strip()
+    if raw and raw.isascii() and raw.isdigit():
+        pid = int(raw)
+        if pid > 1:
+            return pid
+    return os.getpid()
 
 
 def validate_update_download_url(raw_url: str) -> str:
@@ -1333,6 +1345,7 @@ class AppUpdater:
             self._emit_status(force=True)
 
             try:
+                wait_pid = resolve_host_app_pid()
                 if update_kind == "patch":
                     raw_version = (self._target_version or "").strip().lstrip("vV")
                     if not raw_version:
@@ -1372,7 +1385,7 @@ class AppUpdater:
 
                     script_path = updates_dir / "relaunch_overlay.sh"
                     script_content = render_relaunch_script(
-                        os.getpid(),
+                        wait_pid,
                         target_app,
                         logs_dir(effective_root) / "updater.log",
                         script_path=script_path,
@@ -1380,7 +1393,7 @@ class AppUpdater:
                 else:
                     script_path = updates_dir / "apply_update.sh"
                     script_content = render_apply_update_script(
-                        pid=os.getpid(),
+                        pid=wait_pid,
                         dmg_path=artifact_path,
                         target_app=target_app,
                         log_file=logs_dir(effective_root) / "updater.log",
@@ -1415,8 +1428,14 @@ class AppUpdater:
             await asyncio.sleep(self._restart_delay_sec)
         if request_quit is not None:
             request_quit()
+            return
+        self_pid = os.getpid()
+        host_pid = resolve_host_app_pid()
+        if host_pid != self_pid:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(host_pid, signal.SIGTERM)
         else:
-            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(self_pid, signal.SIGTERM)
 
     async def cancel_install(self) -> UpdateInstallStatusModel:
         """Cancel an in-flight download/verify (or discard a staged artifact if requested)."""

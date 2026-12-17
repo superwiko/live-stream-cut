@@ -1,5 +1,6 @@
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from "lucide-react";
 
+import { useI18n } from "@/i18n";
 import { cn } from "@/lib/format";
 import { useToastStore, type ToastVariant } from "@/store/useToastStore";
 
@@ -30,6 +31,7 @@ const VARIANT_STYLES: Record<
 };
 
 export function ToastViewport() {
+  const { t } = useI18n();
   const items = useToastStore((s) => s.items);
   const dismiss = useToastStore((s) => s.dismiss);
 
@@ -57,7 +59,7 @@ export function ToastViewport() {
             <span className="min-w-0 flex-1 break-words font-medium">{item.message}</span>
             <button
               type="button"
-              aria-label="关闭提示"
+              aria-label={t("common.dismissNotification")}
               onClick={() => dismiss(item.id)}
               className="shrink-0 rounded p-0.5 opacity-60 transition-opacity hover:bg-black/5 hover:opacity-100"
             >

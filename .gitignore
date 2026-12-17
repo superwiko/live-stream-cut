@@ -27,10 +27,12 @@ htmlcov/
 dist/
 build/
 
-# Node / frontend
+# Node / frontend / desktop
 node_modules/
 frontend/dist/
 frontend/.vite/
+desktop/node_modules/
+desktop/dist/
 *.tsbuildinfo
 npm-debug.log*
 pnpm-debug.log*

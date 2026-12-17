@@ -27,6 +27,7 @@ import { ClipCard } from "@/components/clips/ClipCard";
 import { RecutModal } from "@/components/clips/RecutModal";
 import { ClipPlayerModal } from "@/components/video/ClipPlayerModal";
 import { SubtitleViewerModal } from "@/components/video/SubtitleViewerModal";
+import { useI18n, type I18nKey } from "@/i18n";
 import { api, ApiError } from "@/lib/api";
 import {
   cn,
@@ -41,34 +42,29 @@ import type { Clip, Orientation, SessionStatus } from "@/types/api";
 
 const SESSION_STATUS_META: Record<
   SessionStatus,
-  { label: string; className: string; tooltip?: string }
+  { labelKey: I18nKey; className: string; tooltipKey?: I18nKey }
 > = {
-  recording: { label: "录制中", className: "bg-red-100 text-red-700" },
-  stopped: { label: "已停录", className: "bg-zinc-100 text-zinc-700" },
-  ended: { label: "已下播", className: "bg-emerald-100 text-emerald-800" },
+  recording: { labelKey: "library.status.recording", className: "bg-red-100 text-red-700" },
+  stopped: { labelKey: "library.status.stopped", className: "bg-zinc-100 text-zinc-700" },
+  ended: { labelKey: "library.status.ended", className: "bg-emerald-100 text-emerald-800" },
   crash_recovered: {
-    label: "已自动恢复",
+    labelKey: "library.status.crashRecovered",
     className: "bg-amber-100 text-amber-800",
-    tooltip: "LiveCut 上次意外退出，已恢复本场已录内容",
+    tooltipKey: "library.status.crashRecoveredTooltip",
   },
 };
 
-const QUALITY_LABELS: Record<string, string> = {
-  ORIGIN: "原画",
-  FULL_HD1: "蓝光",
-  HD1: "超清",
-  SD1: "高清",
-  SD2: "标清",
-  SNIFFED: "高清",
+const QUALITY_LABEL_KEYS: Record<string, I18nKey> = {
+  ORIGIN: "quality.origin",
+  FULL_HD1: "quality.fullHd1",
+  HD1: "quality.hd1",
+  SD1: "quality.sd1",
+  SD2: "quality.sd2",
+  SNIFFED: "quality.sniffed",
 };
 
-function formatQualityLabel(raw?: string | null): string | null {
-  if (!raw) return null;
-  const key = raw.trim().toUpperCase();
-  return QUALITY_LABELS[key] ?? raw;
-}
-
 export function LibraryPage() {
+  const { t } = useI18n();
   const queryClient = useQueryClient();
 
   const [search, setSearch] = useState("");
@@ -179,10 +175,10 @@ export function LibraryPage() {
   const openDirMutation = useMutation({
     mutationFn: (sessionId: string) => api.sessions.openDir(sessionId),
     onSuccess: () => {
-      toast.success("已在 Finder 中打开文件夹");
+      toast.success(t("library.toast.openedDir"));
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "打开文件夹失败");
+      toast.error(err instanceof ApiError ? err.detail : t("library.error.openDirFailed"));
     },
   });
 
@@ -194,10 +190,10 @@ export function LibraryPage() {
         queryClient.invalidateQueries({ queryKey: ["sessions"] }),
         queryClient.invalidateQueries({ queryKey: ["session-detail", res.session_id] }),
       ]);
-      toast.success(`已释放 ${formatBytes(res.freed_bytes)} 空间，切片和整场录像均已保留`);
+      toast.success(t("library.toast.purgedRaw", { size: formatBytes(res.freed_bytes) }));
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "释放空间失败");
+      toast.error(err instanceof ApiError ? err.detail : t("library.error.purgeRawFailed"));
     },
   });
 
@@ -209,23 +205,23 @@ export function LibraryPage() {
         queryClient.invalidateQueries({ queryKey: ["session-detail", updated.id] }),
       ]);
       if (updated.master_export_status === "exporting") {
-        toast.info("正在后台导出整场录像…");
+        toast.info(t("library.toast.exportingMaster"));
       } else if (updated.master_export_status === "ready") {
         setMasterExportRevision((rev) => rev + 1);
       }
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "导出整场录像失败");
+      toast.error(err instanceof ApiError ? err.detail : t("library.error.exportMasterFailed"));
     },
   });
 
   const revealMasterMutation = useMutation({
     mutationFn: (sessionId: string) => api.sessions.revealMaster(sessionId),
     onSuccess: () => {
-      toast.success("已在 Finder 中显示整场录像");
+      toast.success(t("library.toast.revealedMaster"));
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "在 Finder 中显示整场录像失败");
+      toast.error(err instanceof ApiError ? err.detail : t("library.error.revealMasterFailed"));
     },
   });
 
@@ -237,10 +233,12 @@ export function LibraryPage() {
         queryClient.invalidateQueries({ queryKey: ["session-detail", updated.id] }),
         queryClient.invalidateQueries({ queryKey: ["subtitles", "session", updated.id] }),
       ]);
-      toast.info("正在生成整场字幕，完成后会自动更新");
+      toast.info(t("library.toast.transcribingSession"));
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "生成整场字幕失败");
+      toast.error(
+        err instanceof ApiError ? err.detail : t("library.error.transcribeSessionFailed")
+      );
     },
   });
 
@@ -258,10 +256,10 @@ export function LibraryPage() {
       }
       queryClient.removeQueries({ queryKey: ["session-detail", deletedSessionId] });
       await queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      toast.success("已删除该场直播及其全部文件");
+      toast.success(t("library.toast.deletedSession"));
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "删除整场失败");
+      toast.error(err instanceof ApiError ? err.detail : t("library.error.deleteSessionFailed"));
     },
   });
 
@@ -280,9 +278,9 @@ export function LibraryPage() {
         queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] }),
         queryClient.invalidateQueries({ queryKey: ["sessions"] }),
       ]);
-      toast.success("已更新切片标题并同步重命名文件");
+      toast.success(t("clip.toast.renamed"));
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.detail : "更新切片标题失败");
+      toast.error(err instanceof ApiError ? err.detail : t("clip.error.renameFailed"));
       throw err;
     }
   };
@@ -300,18 +298,18 @@ export function LibraryPage() {
       const updated = await api.clips.retry(clip.id);
       syncStoreClip(updated);
       await queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] });
-      toast.info(`已重新加入导出队列 #${String(clip.seq_no).padStart(3, "0")}`);
+      toast.info(t("library.toast.retryClip", { seq: String(clip.seq_no).padStart(3, "0") }));
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.detail : "重试切片导出失败");
+      toast.error(err instanceof ApiError ? err.detail : t("library.error.retryClipFailed"));
     }
   };
 
   const handleRevealClip = async (clip: Clip) => {
     try {
       await api.clips.reveal(clip.id);
-      toast.success("已在 Finder 中显示切片");
+      toast.success(t("playerModal.toast.revealed"));
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.detail : "在 Finder 中显示失败");
+      toast.error(err instanceof ApiError ? err.detail : t("playerModal.error.revealFailed"));
     }
   };
 
@@ -323,9 +321,13 @@ export function LibraryPage() {
         queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] }),
         queryClient.invalidateQueries({ queryKey: ["subtitles", "clip", clip.id] }),
       ]);
-      toast.info(`正在为切片 #${String(clip.seq_no).padStart(3, "0")} 生成字幕…`);
+      toast.info(
+        t("library.toast.transcribingClip", { seq: String(clip.seq_no).padStart(3, "0") })
+      );
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.detail : "生成切片字幕失败");
+      toast.error(
+        err instanceof ApiError ? err.detail : t("library.error.transcribeClipFailed")
+      );
     }
   };
 
@@ -343,9 +345,9 @@ export function LibraryPage() {
         queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] }),
         queryClient.invalidateQueries({ queryKey: ["sessions"] }),
       ]);
-      toast.success(`已删除切片 #${String(clip.seq_no).padStart(3, "0")}`);
+      toast.success(t("clip.toast.deleted", { seq: String(clip.seq_no).padStart(3, "0") }));
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.detail : "删除切片失败");
+      toast.error(err instanceof ApiError ? err.detail : t("clip.error.deleteFailed"));
     }
   };
 
@@ -388,7 +390,14 @@ export function LibraryPage() {
     detail && !detail.raw_purged && detail.status !== "recording" && !isMasterExporting
   );
   const detailResolution = detail ? `${detail.width}×${detail.height}` : undefined;
+  const formatQualityLabel = (raw?: string | null): string | null => {
+    if (!raw) return null;
+    const key = raw.trim().toUpperCase();
+    const i18nKey = QUALITY_LABEL_KEYS[key];
+    return i18nKey ? t(i18nKey) : raw;
+  };
   const detailQualityLabel = formatQualityLabel(detail?.quality_label);
+  const sessionsTotal = sessionsQuery.data?.length ?? 0;
   const fullSessionDirPath =
     detail && detail.base_dir
       ? `${detail.base_dir.replace(/\/+$/, "")}/${detail.dir_rel_path}`
@@ -403,9 +412,11 @@ export function LibraryPage() {
       <header className="flex h-[52px] shrink-0 items-center justify-between border-b border-line bg-surface-panel px-5">
         <div className="flex items-center gap-2.5">
           <FolderKanban className="h-4 w-4 text-ink-secondary" />
-          <h1 className="text-[14.5px] font-semibold text-ink">素材库</h1>
+          <h1 className="text-[14.5px] font-semibold text-ink">{t("library.title")}</h1>
           <span className="rounded-md bg-surface-muted px-2 py-0.5 font-mono text-[11.5px] tabular-nums text-ink-secondary">
-            {sessionsQuery.data?.length ?? 0} 场
+            {sessionsTotal === 1
+              ? t("library.sessionsCountOne", { count: sessionsTotal })
+              : t("library.sessionsCount", { count: sessionsTotal })}
           </span>
         </div>
       </header>
@@ -421,16 +432,16 @@ export function LibraryPage() {
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="搜索主播名或房间号…"
+                placeholder={t("library.searchPlaceholder")}
                 className="h-8 w-full rounded-lg border border-line bg-surface-elevated pl-8 pr-2.5 text-[12.5px] text-ink placeholder:text-ink-muted outline-none focus:border-accent focus:bg-white"
               />
             </div>
             <div className="grid grid-cols-3 gap-1 rounded-lg bg-surface-muted p-0.5 text-[11.5px]">
               {(
                 [
-                  { id: "all", label: "全部画幅" },
-                  { id: "portrait", label: "竖屏" },
-                  { id: "landscape", label: "横屏" },
+                  { id: "all", label: t("library.filter.all") },
+                  { id: "portrait", label: t("common.portrait") },
+                  { id: "landscape", label: t("common.landscape") },
                 ] as const
               ).map((tab) => (
                 <button
@@ -454,23 +465,21 @@ export function LibraryPage() {
             {sessionsQuery.isLoading ? (
               <div className="flex items-center justify-center gap-2 py-12 text-[12.5px] text-ink-muted">
                 <Loader2 className="h-4 w-4 animate-spin" />
-                <span>加载场次列表…</span>
+                <span>{t("library.loadingList")}</span>
               </div>
             ) : sessionsQuery.isError ? (
               <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-[12px] text-red-700">
                 <div className="flex items-center gap-1.5 font-medium">
                   <AlertCircle className="h-4 w-4 shrink-0" />
-                  <span>加载场次失败</span>
+                  <span>{t("library.loadListFailed")}</span>
                 </div>
                 <p className="mt-1 opacity-90">{sessionsQuery.error.message}</p>
               </div>
             ) : filteredSessions.length === 0 ? (
               <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-line px-4 py-12 text-center">
                 <Film className="mb-2 h-6 w-6 text-ink-muted" />
-                <p className="text-[13px] font-medium text-ink">暂无录制场次</p>
-                <p className="mt-1 text-[12px] text-ink-muted">
-                  在录制工作台完成录制与切片后，历史场次与切片将自动归档在此处。
-                </p>
+                <p className="text-[13px] font-medium text-ink">{t("library.emptyTitle")}</p>
+                <p className="mt-1 text-[12px] text-ink-muted">{t("library.emptyDesc")}</p>
               </div>
             ) : (
               filteredSessions.map((session) => {
@@ -494,13 +503,13 @@ export function LibraryPage() {
                         {session.room_title || session.room_id}
                       </span>
                       <span
-                        title={statusInfo.tooltip}
+                        title={statusInfo.tooltipKey ? t(statusInfo.tooltipKey) : undefined}
                         className={cn(
                           "shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-medium",
                           selected ? "bg-white/15 text-zinc-100" : statusInfo.className
                         )}
                       >
-                        {statusInfo.label}
+                        {t(statusInfo.labelKey)}
                       </span>
                     </div>
 
@@ -530,7 +539,11 @@ export function LibraryPage() {
                       <span>·</span>
                       <span>{formatDurationMs(session.duration_ms)}</span>
                       <span>·</span>
-                      <span>{session.clip_count} 切片</span>
+                      <span>
+                        {session.clip_count === 1
+                          ? t("library.clipCountShortOne", { count: session.clip_count })
+                          : t("library.clipCountShort", { count: session.clip_count })}
+                      </span>
                       {session.master_export_status === "exporting" ? (
                         <span
                           className={cn(
@@ -538,12 +551,12 @@ export function LibraryPage() {
                             selected ? "bg-sky-400/20 text-sky-200" : "bg-sky-100 text-sky-800"
                           )}
                         >
-                          导出中
+                          {t("library.badge.exporting")}
                         </span>
                       ) : session.master_export_status === "ready" && session.master_mp4_name ? (
                         <span
-                          title="已导出整场录像"
-                          aria-label="已导出整场录像"
+                          title={t("library.badge.masterExported")}
+                          aria-label={t("library.badge.masterExported")}
                           className={cn(
                             "inline-flex items-center",
                             selected ? "text-emerald-300" : "text-emerald-600"
@@ -560,12 +573,12 @@ export function LibraryPage() {
                             selected ? "bg-sky-400/20 text-sky-200" : "bg-sky-100 text-sky-800"
                           )}
                         >
-                          生成字幕中
+                          {t("library.badge.subtitlesRunning")}
                         </span>
                       ) : session.master_subtitle_status === "ready" ? (
                         <span
-                          title="已有整场字幕"
-                          aria-label="已有整场字幕"
+                          title={t("library.badge.subtitlesReadyIcon")}
+                          aria-label={t("library.badge.subtitlesReadyIcon")}
                           className={cn(
                             "inline-flex items-center",
                             selected ? "text-emerald-300" : "text-emerald-600"
@@ -587,18 +600,18 @@ export function LibraryPage() {
           {!selectedSessionId ? (
             <div className="flex h-full flex-col items-center justify-center rounded-xl border border-dashed border-line bg-surface-panel/60 p-8 text-center">
               <FolderKanban className="mb-3 h-8 w-8 text-ink-muted" />
-              <p className="text-[14px] font-medium text-ink">
-                选择左侧的一场直播，查看录像和切片
-              </p>
+              <p className="text-[14px] font-medium text-ink">{t("library.selectPrompt")}</p>
             </div>
           ) : detailQuery.isLoading ? (
             <div className="flex h-full items-center justify-center gap-2 text-[13px] text-ink-muted">
               <Loader2 className="h-4 w-4 animate-spin" />
-              <span>正在加载场次详情…</span>
+              <span>{t("library.loadingDetail")}</span>
             </div>
           ) : detailQuery.isError || !detail ? (
             <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-[13px] text-red-700">
-              无法加载该场次详情：{detailQuery.error?.message ?? "未知错误"}
+              {t("library.loadDetailFailed", {
+                error: detailQuery.error?.message ?? t("common.unknownError"),
+              })}
             </div>
           ) : (
             <div className="mx-auto max-w-5xl space-y-5">
@@ -611,37 +624,41 @@ export function LibraryPage() {
                         {detail.room_title || detail.room_id}
                       </h2>
                       <span
-                        title={SESSION_STATUS_META[detail.status].tooltip}
+                        title={
+                          SESSION_STATUS_META[detail.status].tooltipKey
+                            ? t(SESSION_STATUS_META[detail.status].tooltipKey!)
+                            : undefined
+                        }
                         className={cn(
                           "rounded-md px-2 py-0.5 text-[11px] font-medium",
                           SESSION_STATUS_META[detail.status].className
                         )}
                       >
-                        {SESSION_STATUS_META[detail.status].label}
+                        {t(SESSION_STATUS_META[detail.status].labelKey)}
                       </span>
                       {detail.raw_purged ? (
                         <span className="rounded-md bg-zinc-100 px-2 py-0.5 text-[11px] font-medium text-zinc-600">
-                          已释放空间
+                          {t("library.badge.spaceFreed")}
                         </span>
                       ) : null}
                       {isMasterReady ? (
                         <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
-                          整场录像就绪
+                          {t("library.badge.masterReady")}
                         </span>
                       ) : isMasterExporting ? (
                         <span className="inline-flex items-center gap-1 rounded-md bg-sky-100 px-2 py-0.5 text-[11px] font-medium text-sky-800">
                           <Loader2 className="h-3 w-3 animate-spin" />
-                          <span>导出中</span>
+                          <span>{t("library.badge.exporting")}</span>
                         </span>
                       ) : null}
                       {isMasterSubtitleReady ? (
                         <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
-                          字幕就绪
+                          {t("library.badge.subtitlesReady")}
                         </span>
                       ) : isMasterSubtitleBusy ? (
                         <span className="inline-flex items-center gap-1 rounded-md bg-sky-100 px-2 py-0.5 text-[11px] font-medium text-sky-800">
                           <Loader2 className="h-3 w-3 animate-spin" />
-                          <span>生成字幕中</span>
+                          <span>{t("library.badge.subtitlesRunning")}</span>
                         </span>
                       ) : null}
                     </div>
@@ -664,7 +681,7 @@ export function LibraryPage() {
                         className="inline-flex h-8 cursor-not-allowed items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 text-[12px] font-medium text-sky-800"
                       >
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        <span>正在导出整场…</span>
+                        <span>{t("library.action.exportingMaster")}</span>
                       </button>
                     ) : isMasterReady ? (
                       <button
@@ -678,7 +695,7 @@ export function LibraryPage() {
                         className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-[12px] font-medium text-white transition-colors hover:bg-zinc-800"
                       >
                         <Play className="h-3.5 w-3.5 fill-current" />
-                        <span>播放整场</span>
+                        <span>{t("library.action.playMaster")}</span>
                       </button>
                     ) : !detail.raw_purged ? (
                       <button
@@ -691,8 +708,8 @@ export function LibraryPage() {
                         }}
                         title={
                           detail.status === "recording"
-                            ? "当前正在录制中，停止录制后可导出整场录像"
-                            : "导出完整可播放的整场录像"
+                            ? t("library.action.exportMasterTooltipRecording")
+                            : t("library.action.exportMasterTooltipReady")
                         }
                         className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-[12px] font-medium text-white transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:bg-surface-elevated disabled:text-ink-muted disabled:opacity-60"
                       >
@@ -701,7 +718,7 @@ export function LibraryPage() {
                         ) : (
                           <Download className="h-3.5 w-3.5" />
                         )}
-                        <span>导出整场录像</span>
+                        <span>{t("library.action.exportMaster")}</span>
                       </button>
                     ) : null}
 
@@ -729,14 +746,18 @@ export function LibraryPage() {
                           ) : (
                             <Captions className="h-3.5 w-3.5" />
                           )}
-                          <span>{isMasterSubtitleBusy ? "生成字幕中" : "字幕"}</span>
+                          <span>
+                            {isMasterSubtitleBusy
+                              ? t("library.badge.subtitlesRunning")
+                              : t("clip.subtitles")}
+                          </span>
                           <ChevronDown className="h-3.5 w-3.5 opacity-70" />
                         </button>
 
                         {openMenu === "subtitle" ? (
                           <div
                             role="menu"
-                            className="absolute right-0 top-full z-30 mt-1 w-48 rounded-xl border border-line bg-white p-1 text-[12px] shadow-lg"
+                            className="absolute right-0 top-full z-30 mt-1 w-52 rounded-xl border border-line bg-white p-1 text-[12px] shadow-lg"
                           >
                             {isMasterSubtitleBusy ? (
                               <div
@@ -744,7 +765,7 @@ export function LibraryPage() {
                                 className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-sky-700"
                               >
                                 <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-                                <span>正在生成整场字幕…</span>
+                                <span>{t("library.action.subtitlesRunningMenu")}</span>
                               </div>
                             ) : hasMasterSubtitleSource ? (
                               <button
@@ -754,8 +775,8 @@ export function LibraryPage() {
                                 disabled={!canTranscribeMaster || transcribeSessionMutation.isPending}
                                 title={
                                   detail.status === "recording"
-                                    ? "当前正在录制中，停止录制后可生成字幕"
-                                    : "在本机识别说话内容并生成整场字幕"
+                                    ? t("library.action.transcribeTooltipRecording")
+                                    : t("library.action.transcribeTooltipReady")
                                 }
                                 onClick={() => {
                                   setOpenMenu(null);
@@ -769,7 +790,9 @@ export function LibraryPage() {
                                   <Captions className="h-3.5 w-3.5 text-ink-secondary" />
                                 )}
                                 <span>
-                                  {isMasterSubtitleReady ? "重新生成字幕" : "生成整场字幕"}
+                                  {isMasterSubtitleReady
+                                    ? t("library.action.regenerateSubtitles")
+                                    : t("library.action.generateSessionSubtitles")}
                                 </span>
                               </button>
                             ) : null}
@@ -794,7 +817,7 @@ export function LibraryPage() {
                                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated"
                                 >
                                   <Captions className="h-3.5 w-3.5 text-emerald-600" />
-                                  <span>查看整场字幕</span>
+                                  <span>{t("library.action.viewSessionSubtitles")}</span>
                                 </button>
                                 <div className="my-1 border-t border-line" />
                                 <a
@@ -806,7 +829,7 @@ export function LibraryPage() {
                                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated"
                                 >
                                   <Download className="h-3.5 w-3.5 text-ink-secondary" />
-                                  <span>下载 .SRT</span>
+                                  <span>{t("library.action.downloadSrt")}</span>
                                 </a>
                                 <a
                                   href={api.sessions.subtitleDownloadUrl(detail.id, "txt")}
@@ -817,7 +840,7 @@ export function LibraryPage() {
                                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated"
                                 >
                                   <Download className="h-3.5 w-3.5 text-ink-secondary" />
-                                  <span>下载 .TXT</span>
+                                  <span>{t("library.action.downloadTxt")}</span>
                                 </a>
                               </>
                             ) : null}
@@ -831,7 +854,7 @@ export function LibraryPage() {
                       <button
                         type="button"
                         data-testid="btn-session-more-menu"
-                        aria-label="更多操作"
+                        aria-label={t("common.moreActions")}
                         aria-expanded={openMenu === "more"}
                         onClick={() => setOpenMenu((prev) => (prev === "more" ? null : "more"))}
                         className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line-strong bg-white text-ink-secondary transition-colors hover:bg-surface-elevated hover:text-ink"
@@ -842,7 +865,7 @@ export function LibraryPage() {
                       {openMenu === "more" ? (
                         <div
                           role="menu"
-                          className="absolute right-0 top-full z-30 mt-1 w-52 rounded-xl border border-line bg-white p-1 text-[12px] shadow-lg"
+                          className="absolute right-0 top-full z-30 mt-1 w-60 rounded-xl border border-line bg-white p-1 text-[12px] shadow-lg"
                         >
                           <button
                             type="button"
@@ -857,7 +880,7 @@ export function LibraryPage() {
                             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
                           >
                             <FolderOpen className="h-3.5 w-3.5 text-ink-secondary" />
-                            <span>打开文件夹</span>
+                            <span>{t("common.openFolder")}</span>
                           </button>
 
                           {isMasterReady ? (
@@ -873,7 +896,7 @@ export function LibraryPage() {
                               className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
                             >
                               <FolderSearch className="h-3.5 w-3.5 text-ink-secondary" />
-                              <span>在 Finder 中显示整场录像</span>
+                              <span>{t("library.action.revealMaster")}</span>
                             </button>
                           ) : null}
 
@@ -890,7 +913,7 @@ export function LibraryPage() {
                               className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-ink transition-colors hover:bg-surface-elevated disabled:opacity-50"
                             >
                               <RotateCcw className="h-3.5 w-3.5 text-ink-secondary" />
-                              <span>重新导出整场录像</span>
+                              <span>{t("library.action.reexportMaster")}</span>
                             </button>
                           ) : null}
 
@@ -904,9 +927,9 @@ export function LibraryPage() {
                               disabled={!canPurgeRaw || purgeRawMutation.isPending}
                               title={
                                 detail.status === "recording"
-                                  ? "当前正在录制中，停止后可释放空间"
+                                  ? t("library.action.freeSpaceTooltipRecording")
                                   : isMasterExporting
-                                    ? "正在导出整场录像，请稍候"
+                                    ? t("library.action.masterExportingWait")
                                     : undefined
                               }
                               onClick={() => {
@@ -917,7 +940,7 @@ export function LibraryPage() {
                               className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-amber-700 transition-colors hover:bg-amber-50 disabled:cursor-not-allowed disabled:text-ink-muted disabled:opacity-50"
                             >
                               <HardDrive className="h-3.5 w-3.5" />
-                              <span>释放空间</span>
+                              <span>{t("library.action.freeSpace")}</span>
                             </button>
                           ) : null}
 
@@ -928,9 +951,9 @@ export function LibraryPage() {
                             disabled={!canDeleteSession || deleteSessionMutation.isPending}
                             title={
                               detail.status === "recording"
-                                ? "正在录制中的直播不可删除"
+                                ? t("library.action.deleteSessionTooltipRecording")
                                 : isMasterExporting
-                                  ? "正在导出整场录像，请稍候"
+                                  ? t("library.action.masterExportingWait")
                                   : undefined
                             }
                             onClick={() => {
@@ -941,7 +964,7 @@ export function LibraryPage() {
                             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-red-600 transition-colors hover:bg-red-50 disabled:cursor-not-allowed disabled:text-ink-muted disabled:opacity-50"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
-                            <span>删除整场</span>
+                            <span>{t("library.action.deleteSession")}</span>
                           </button>
                         </div>
                       ) : null}
@@ -957,7 +980,11 @@ export function LibraryPage() {
                   >
                     <div className="flex items-start gap-2">
                       <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                      <span>整场录像导出失败：{detail.master_export_error}</span>
+                      <span>
+                        {t("app.toast.masterFailedWithReason", {
+                          error: detail.master_export_error,
+                        })}
+                      </span>
                     </div>
                     {canExportMaster ? (
                       <button
@@ -967,7 +994,7 @@ export function LibraryPage() {
                         className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-red-600 px-2.5 text-[11.5px] font-medium text-white hover:bg-red-700 disabled:opacity-50"
                       >
                         <RotateCcw className="h-3 w-3" />
-                        <span>重试导出</span>
+                        <span>{t("clip.retryExport")}</span>
                       </button>
                     ) : null}
                   </div>
@@ -981,7 +1008,11 @@ export function LibraryPage() {
                   >
                     <div className="flex items-start gap-2">
                       <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                      <span>整场字幕生成失败：{detail.master_subtitle_error}</span>
+                      <span>
+                        {t("app.toast.sessionSubtitlesFailedWithReason", {
+                          error: detail.master_subtitle_error,
+                        })}
+                      </span>
                     </div>
                     {canTranscribeMaster ? (
                       <button
@@ -991,7 +1022,7 @@ export function LibraryPage() {
                         className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-red-600 px-2.5 text-[11.5px] font-medium text-white hover:bg-red-700 disabled:opacity-50"
                       >
                         <RotateCcw className="h-3 w-3" />
-                        <span>重新生成</span>
+                        <span>{t("subtitles.regenerate")}</span>
                       </button>
                     ) : null}
                   </div>
@@ -1006,9 +1037,9 @@ export function LibraryPage() {
                     <div className="flex items-start gap-2">
                       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
                       <div>
-                        <p className="font-semibold">确认删除整场直播？此操作无法撤销</p>
+                        <p className="font-semibold">{t("library.confirmDelete.title")}</p>
                         <p className="mt-0.5 text-[11.5px] text-red-800">
-                          将永久删除本场的全部文件，包括整场录像和 {detail.clips.length} 个切片。
+                          {t("library.confirmDelete.desc", { count: detail.clips.length })}
                         </p>
                       </div>
                     </div>
@@ -1020,7 +1051,7 @@ export function LibraryPage() {
                         className="inline-flex h-8 items-center gap-1 rounded-lg border border-red-300 bg-white px-2.5 text-[12px] font-medium text-red-900 hover:bg-red-50"
                       >
                         <X className="h-3.5 w-3.5" />
-                        <span>取消</span>
+                        <span>{t("common.cancel")}</span>
                       </button>
                       <button
                         type="button"
@@ -1034,7 +1065,7 @@ export function LibraryPage() {
                         ) : (
                           <Trash2 className="h-3.5 w-3.5" />
                         )}
-                        <span>确认删除整场</span>
+                        <span>{t("library.confirmDelete.confirm")}</span>
                       </button>
                     </div>
                   </div>
@@ -1049,11 +1080,11 @@ export function LibraryPage() {
                     <div className="flex items-start gap-2">
                       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
                       <p className="leading-relaxed text-amber-900">
-                        删除本场的原始录制文件，可释放{" "}
+                        {t("library.confirmPurge.prefix")}{" "}
                         <span className="font-mono font-semibold">
                           {formatBytes(detail.raw_size_bytes)}
                         </span>
-                        。已导出的 {detail.clips.length} 个切片和整场录像都会保留。删除后，本场切片将不能再调整或重试导出。
+                        {t("library.confirmPurge.suffix", { count: detail.clips.length })}
                       </p>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
@@ -1063,7 +1094,7 @@ export function LibraryPage() {
                         onClick={() => setConfirmPurge(false)}
                         className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 text-[12px] font-medium text-amber-900 hover:bg-amber-50"
                       >
-                        <span>取消</span>
+                        <span>{t("common.cancel")}</span>
                       </button>
                       <button
                         type="button"
@@ -1075,7 +1106,7 @@ export function LibraryPage() {
                         {purgeRawMutation.isPending ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         ) : null}
-                        <span>释放空间</span>
+                        <span>{t("library.action.freeSpace")}</span>
                       </button>
                     </div>
                   </div>
@@ -1084,13 +1115,17 @@ export function LibraryPage() {
                 {/* Stream specs pills */}
                 <div className="mt-3 flex flex-wrap items-center gap-2 font-mono text-[11.5px] tabular-nums text-ink-secondary">
                   <span className="rounded-md border border-line bg-surface-elevated px-2.5 py-1">
-                    {detail.orientation === "portrait" ? "竖屏" : "横屏"} {detail.width}×
-                    {detail.height}
+                    {detail.orientation === "portrait"
+                      ? t("common.portrait")
+                      : t("common.landscape")}{" "}
+                    {detail.width}×{detail.height}
                   </span>
                   <span
                     title={
                       detail.video_codec
-                        ? `视频编码：${detail.video_codec.toUpperCase()}`
+                        ? t("library.videoCodecTooltip", {
+                            codec: detail.video_codec.toUpperCase(),
+                          })
                         : undefined
                     }
                     className="rounded-md border border-line bg-surface-elevated px-2.5 py-1"
@@ -1105,7 +1140,7 @@ export function LibraryPage() {
                   <div className="rounded-lg border border-line bg-surface-elevated p-2.5">
                     <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
                       <Clock className="h-3.5 w-3.5" />
-                      <span>录制时长</span>
+                      <span>{t("library.metric.duration")}</span>
                     </div>
                     <div className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-ink">
                       {formatDurationMs(detail.duration_ms)}
@@ -1114,10 +1149,10 @@ export function LibraryPage() {
                   <div className="rounded-lg border border-line bg-surface-elevated p-2.5">
                     <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
                       <Film className="h-3.5 w-3.5" />
-                      <span>切片数量</span>
+                      <span>{t("library.metric.clips")}</span>
                     </div>
                     <div className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-ink">
-                      {detail.clips.length} 个
+                      {t("library.metric.clipsValue", { count: detail.clips.length })}
                       {detail.clips_size_bytes > 0
                         ? ` (${formatBytes(detail.clips_size_bytes)})`
                         : ""}
@@ -1126,13 +1161,16 @@ export function LibraryPage() {
                   <div className="rounded-lg border border-line bg-surface-elevated p-2.5">
                     <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
                       <HardDrive className="h-3.5 w-3.5" />
-                      <span>空间占用</span>
+                      <span>{t("library.metric.storage")}</span>
                     </div>
                     <div
                       title={
                         detail.raw_purged
-                          ? "原始录制文件已释放"
-                          : `切片 ${formatBytes(detail.clips_size_bytes)}，原始录制文件 ${formatBytes(detail.raw_size_bytes)}`
+                          ? t("library.metric.storagePurgedTooltip")
+                          : t("library.metric.storageBreakdownTooltip", {
+                              clipsSize: formatBytes(detail.clips_size_bytes),
+                              rawSize: formatBytes(detail.raw_size_bytes),
+                            })
                       }
                       className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-ink"
                     >
@@ -1146,13 +1184,13 @@ export function LibraryPage() {
               <section className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-[13.5px] font-semibold text-ink">
-                    本场切片（{detail.clips.length}）
+                    {t("library.clipsSectionTitle", { count: detail.clips.length })}
                   </h3>
                 </div>
 
                 {detail.clips.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-line bg-surface-panel p-8 text-center text-[12.5px] text-ink-muted">
-                    这场直播还没有切片
+                    {t("library.clipsEmpty")}
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
@@ -1225,9 +1263,17 @@ export function LibraryPage() {
             ? `${detail.id}-${masterMediaFingerprint}`
             : undefined
         }
-        title={detail ? `${detail.room_title || detail.room_id} · 整场录像` : "整场录像"}
-        subtitle={detail ? `时长 ${formatDurationMs(detail.duration_ms)}` : undefined}
-        badge="整场录像"
+        title={
+          detail
+            ? t("library.modal.masterTitle", { room: detail.room_title || detail.room_id })
+            : t("playerModal.fullRecording")
+        }
+        subtitle={
+          detail
+            ? t("playerModal.duration", { duration: formatDurationMs(detail.duration_ms) })
+            : undefined
+        }
+        badge={t("playerModal.fullRecording")}
         orientation={detail?.orientation ?? "landscape"}
         resolution={detailResolution}
         subtitleTarget={
@@ -1264,9 +1310,17 @@ export function LibraryPage() {
       {/* Pure Subtitle Viewer Modal (when session subtitles exist without full recording) */}
       <SubtitleViewerModal
         open={viewingMasterSubtitles && Boolean(detail)}
-        title={detail ? `${detail.room_title || detail.room_id} · 整场字幕` : "整场字幕"}
-        subtitle={detail ? `时长 ${formatDurationMs(detail.duration_ms)}` : undefined}
-        badge="整场字幕"
+        title={
+          detail
+            ? t("library.modal.subtitlesTitle", { room: detail.room_title || detail.room_id })
+            : t("subtitleViewer.defaultBadge")
+        }
+        subtitle={
+          detail
+            ? t("playerModal.duration", { duration: formatDurationMs(detail.duration_ms) })
+            : undefined
+        }
+        badge={t("subtitleViewer.defaultBadge")}
         target={
           detail
             ? {

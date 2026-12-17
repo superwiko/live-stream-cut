@@ -23,27 +23,21 @@ import {
 import { ClipCard } from "@/components/clips/ClipCard";
 import { AdaptiveLivePlayer } from "@/components/video/AdaptiveLivePlayer";
 import { ClipPlayerModal } from "@/components/video/ClipPlayerModal";
+import { useI18n, type I18nKey } from "@/i18n";
 import { api, ApiError } from "@/lib/api";
 import { cn, formatBitrate, formatDurationMs } from "@/lib/format";
 import { useRecorderStore } from "@/store/useRecorderStore";
 import { toast } from "@/store/useToastStore";
 import type { Clip, SavedRoom } from "@/types/api";
 
-const QUALITY_LABEL_MAP: Record<string, string> = {
-  ORIGIN: "原画",
-  FULL_HD1: "蓝光",
-  HD1: "超清",
-  SD1: "高清",
-  SD2: "标清",
-  SNIFFED: "高清",
+const QUALITY_LABEL_KEY_MAP: Record<string, I18nKey> = {
+  ORIGIN: "quality.origin",
+  FULL_HD1: "quality.fullHd1",
+  HD1: "quality.hd1",
+  SD1: "quality.sd1",
+  SD2: "quality.sd2",
+  SNIFFED: "quality.sniffed",
 };
-
-function formatQualityLabel(label: string | null | undefined): string | null {
-  if (!label) return null;
-  const key = label.trim().toUpperCase();
-  if (!key) return null;
-  return QUALITY_LABEL_MAP[key] ?? label.trim();
-}
 
 function formatResolutionTier(width: number, height: number): string | null {
   const shortEdge = Math.min(width, height);
@@ -51,10 +45,10 @@ function formatResolutionTier(width: number, height: number): string | null {
   return `${shortEdge}p`;
 }
 
-function formatFpsCn(fps: number): string | null {
+function formatFpsValue(fps: number): string | null {
   if (!Number.isFinite(fps) || fps <= 0) return null;
   const rounded = Math.round(fps);
-  return Math.abs(fps - rounded) < 0.05 ? `${rounded} 帧` : `${fps.toFixed(1)} 帧`;
+  return Math.abs(fps - rounded) < 0.05 ? String(rounded) : fps.toFixed(1);
 }
 
 function isEditableElement(node: EventTarget | null): boolean {
@@ -77,6 +71,7 @@ function isInteractiveButtonOrLink(node: EventTarget | null): boolean {
 }
 
 export function StudioPage() {
+  const { t } = useI18n();
   const queryClient = useQueryClient();
 
   const mode = useRecorderStore((s) => s.mode);
@@ -170,10 +165,10 @@ export function StudioPage() {
       await queryClient.invalidateQueries({ queryKey: ["rooms"] });
       const snap = await api.session.snapshot().catch(() => null);
       if (snap) applySnapshot(snap);
-      toast.success("已连接直播间");
+      toast.success(t("studio.toast.connected"));
     },
     onError: (err) => {
-      setActionError(err instanceof ApiError ? err.detail : "连接直播间失败，请稍后重试");
+      setActionError(err instanceof ApiError ? err.detail : t("studio.error.connectFailed"));
     },
   });
 
@@ -187,10 +182,10 @@ export function StudioPage() {
       setPlayingClipId(null);
       applySnapshot(snapshot);
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      toast.info("已断开直播间连接");
+      toast.info(t("studio.toast.disconnected"));
     },
     onError: (err) => {
-      setActionError(err instanceof ApiError ? err.detail : "断开连接失败");
+      setActionError(err instanceof ApiError ? err.detail : t("studio.error.disconnectFailed"));
     },
   });
 
@@ -203,10 +198,10 @@ export function StudioPage() {
       setPlayingClipId(null);
       applySnapshot(res.snapshot);
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      toast.success("已开始录制，按 C 或空格随时切片");
+      toast.success(t("studio.toast.recordStarted"));
     },
     onError: (err) => {
-      const msg = err instanceof ApiError ? err.detail : "开始录制失败";
+      const msg = err instanceof ApiError ? err.detail : t("studio.error.startRecordFailed");
       toast.error(msg);
       setActionError(msg);
     },
@@ -222,16 +217,18 @@ export function StudioPage() {
       if (res.tail_clip) {
         upsertClipLocal(res.tail_clip);
         toast.success(
-          `已停止录制，最后一段已自动保存为切片 #${String(res.tail_clip.seq_no).padStart(3, "0")}`
+          t("studio.toast.recordStoppedWithTail", {
+            seq: String(res.tail_clip.seq_no).padStart(3, "0"),
+          })
         );
       } else {
-        toast.info("已停止录制，本场切片在右侧列表");
+        toast.info(t("studio.toast.recordStopped"));
       }
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       void queryClient.invalidateQueries({ queryKey: ["session-detail", res.session_id] });
     },
     onError: (err) => {
-      const msg = err instanceof ApiError ? err.detail : "停止录制失败";
+      const msg = err instanceof ApiError ? err.detail : t("studio.error.stopRecordFailed");
       toast.error(msg);
       setActionError(msg);
     },
@@ -240,7 +237,7 @@ export function StudioPage() {
   const openStorageSettingsMutation = useMutation({
     mutationFn: () => api.settings.openStorageSettings(),
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "无法打开系统储存空间设置");
+      toast.error(err instanceof ApiError ? err.detail : t("common.error.openStorageSettings"));
     },
   });
 
@@ -254,7 +251,7 @@ export function StudioPage() {
       if (err instanceof ApiError && err.status === 400) {
         toast.warning(err.detail);
       } else {
-        toast.error(err instanceof ApiError ? err.detail : "立即切片失败");
+        toast.error(err instanceof ApiError ? err.detail : t("studio.error.cutFailed"));
       }
     },
     onSettled: () => {
@@ -266,10 +263,10 @@ export function StudioPage() {
     mutationFn: () => api.session.resetCursor(),
     onSuccess: (res) => {
       applyMarkAdded({ mark: res.mark, cursor_ms: res.cursor_ms });
-      toast.info(`已重置起点，下一个切片从 ${formatDurationMs(res.cursor_ms)} 开始`);
+      toast.info(t("studio.toast.resetCursor", { time: formatDurationMs(res.cursor_ms) }));
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "重置起点失败");
+      toast.error(err instanceof ApiError ? err.detail : t("studio.error.resetCursorFailed"));
     },
     onSettled: () => {
       resetInFlightRef.current = false;
@@ -279,10 +276,10 @@ export function StudioPage() {
   const openDirMutation = useMutation({
     mutationFn: (sid: string) => api.sessions.openDir(sid),
     onSuccess: () => {
-      toast.success("已在 Finder 中打开本场文件夹");
+      toast.success(t("studio.toast.openedSessionDir"));
     },
     onError: (err) => {
-      toast.error(err instanceof ApiError ? err.detail : "打开本场文件夹失败");
+      toast.error(err instanceof ApiError ? err.detail : t("studio.error.openSessionDirFailed"));
     },
   });
 
@@ -292,10 +289,10 @@ export function StudioPage() {
       setActionError(null);
     },
     onSuccess: () => {
-      toast.warning("已触发 5 秒模拟断流，观察自动续录");
+      toast.warning(t("studio.toast.simDropTriggered"));
     },
     onError: (err) => {
-      setActionError(err instanceof ApiError ? err.detail : "触发模拟断流失败");
+      setActionError(err instanceof ApiError ? err.detail : t("studio.error.simDropFailed"));
     },
   });
 
@@ -406,9 +403,9 @@ export function StudioPage() {
       const updated = await api.clips.update(clip.id, { title, rename_file: true });
       upsertClipLocal(updated);
       void queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] });
-      toast.success("已更新切片标题并同步重命名文件");
+      toast.success(t("clip.toast.renamed"));
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.detail : "更新切片标题失败");
+      toast.error(err instanceof ApiError ? err.detail : t("clip.error.renameFailed"));
       throw err;
     }
   };
@@ -417,18 +414,20 @@ export function StudioPage() {
     try {
       const updated = await api.clips.retry(clip.id);
       upsertClipLocal(updated);
-      toast.info(`已重新排队导出 #${String(clip.seq_no).padStart(3, "0")}`);
+      toast.info(
+        t("studio.toast.retryClip", { seq: String(clip.seq_no).padStart(3, "0") })
+      );
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.detail : "重试切片失败");
+      toast.error(err instanceof ApiError ? err.detail : t("clip.error.retryFailed"));
     }
   };
 
   const handleRevealClip = async (clip: Clip) => {
     try {
       await api.clips.reveal(clip.id);
-      toast.success("已在 Finder 中定位该切片文件");
+      toast.success(t("studio.toast.revealClip"));
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.detail : "Finder 定位失败");
+      toast.error(err instanceof ApiError ? err.detail : t("studio.error.revealClipFailed"));
     }
   };
 
@@ -438,9 +437,11 @@ export function StudioPage() {
       upsertClipLocal(updated);
       void queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] });
       void queryClient.invalidateQueries({ queryKey: ["subtitles", "clip", clip.id] });
-      toast.info(`已加入字幕识别队列 #${String(clip.seq_no).padStart(3, "0")}`);
+      toast.info(
+        t("studio.toast.transcribeClip", { seq: String(clip.seq_no).padStart(3, "0") })
+      );
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.detail : "触发切片字幕识别失败");
+      toast.error(err instanceof ApiError ? err.detail : t("studio.error.transcribeClipFailed"));
     }
   };
 
@@ -453,9 +454,9 @@ export function StudioPage() {
       }
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       void queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] });
-      toast.success(`已删除切片 #${String(clip.seq_no).padStart(3, "0")}`);
+      toast.success(t("clip.toast.deleted", { seq: String(clip.seq_no).padStart(3, "0") }));
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.detail : "删除切片失败");
+      toast.error(err instanceof ApiError ? err.detail : t("clip.error.deleteFailed"));
     }
   };
 
@@ -477,12 +478,21 @@ export function StudioPage() {
   const quickRooms = allRooms.slice(0, 6);
   const extraRooms = allRooms.slice(6);
 
+  const formatQualityLabel = (label: string | null | undefined): string | null => {
+    if (!label) return null;
+    const key = label.trim().toUpperCase();
+    if (!key) return null;
+    const i18nKey = QUALITY_LABEL_KEY_MAP[key];
+    return i18nKey ? t(i18nKey) : label.trim();
+  };
+
   const liveBitrate = bitrateBps > 0 ? bitrateBps : stream?.bitrate_bps ?? 0;
+  const fpsVal = stream ? formatFpsValue(stream.fps) : null;
   const qualitySummary = stream
     ? [
-        stream.orientation === "portrait" ? "竖屏" : "横屏",
+        stream.orientation === "portrait" ? t("common.portrait") : t("common.landscape"),
         formatResolutionTier(stream.display_width, stream.display_height),
-        formatFpsCn(stream.fps),
+        fpsVal ? t("studio.fps", { fps: fpsVal }) : null,
         formatQualityLabel(stream.quality_label),
       ]
         .filter((part): part is string => Boolean(part))
@@ -490,9 +500,16 @@ export function StudioPage() {
     : "";
   const qualityTooltip = stream
     ? [
-        `分辨率 ${stream.display_width}×${stream.display_height}`,
-        `编码 ${(stream.video_codec || "未知").toUpperCase()}`,
-        liveBitrate > 0 ? `码率 ${formatBitrate(liveBitrate)}` : null,
+        t("studio.qualityTooltip.resolution", {
+          width: stream.display_width,
+          height: stream.display_height,
+        }),
+        t("studio.qualityTooltip.codec", {
+          codec: (stream.video_codec || t("common.unknown")).toUpperCase(),
+        }),
+        liveBitrate > 0
+          ? t("studio.qualityTooltip.bitrate", { bitrate: formatBitrate(liveBitrate) })
+          : null,
       ]
         .filter((part): part is string => Boolean(part))
         .join(" · ")
@@ -519,9 +536,7 @@ export function StudioPage() {
                 onChange={(e) => setRoomInput(e.target.value)}
                 disabled={busyConnecting}
                 placeholder={
-                  mode === "sim"
-                    ? "输入 sim:portrait / sim:landscape 或抖音直播间链接"
-                    : "粘贴抖音直播间链接、分享口令或输入房间号…"
+                  mode === "sim" ? t("studio.placeholder.sim") : t("studio.placeholder.real")
                 }
                 className="h-9 w-full rounded-lg border border-line bg-surface-elevated pl-8 pr-3 text-[13px] text-ink placeholder:text-ink-muted outline-none transition-colors hover:border-line-strong focus:border-accent focus:bg-white disabled:opacity-60"
               />
@@ -537,12 +552,12 @@ export function StudioPage() {
               {busyConnecting ? (
                 <>
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  <span>正在连接…</span>
+                  <span>{t("studio.connecting")}</span>
                 </>
               ) : (
                 <>
                   <PlugZap className="h-3.5 w-3.5" />
-                  <span>连接直播间</span>
+                  <span>{t("studio.connect")}</span>
                 </>
               )}
             </button>
@@ -556,7 +571,7 @@ export function StudioPage() {
                   disabled={busyConnecting}
                   onClick={() => handleQuickSimConnect("sim:portrait")}
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-amber-300/80 bg-amber-50 px-2.5 text-[12px] font-medium text-amber-900 transition-colors hover:bg-amber-100 disabled:opacity-50"
-                  title="一键连接竖屏模拟源 (1080×1920@60fps)"
+                  title={t("studio.simPortraitTitle")}
                 >
                   <Smartphone className="h-3.5 w-3.5" />
                   <span>sim:portrait</span>
@@ -567,7 +582,7 @@ export function StudioPage() {
                   disabled={busyConnecting}
                   onClick={() => handleQuickSimConnect("sim:landscape")}
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-amber-300/80 bg-amber-50 px-2.5 text-[12px] font-medium text-amber-900 transition-colors hover:bg-amber-100 disabled:opacity-50"
-                  title="一键连接横屏模拟源 (1920×1080@60fps)"
+                  title={t("studio.simLandscapeTitle")}
                 >
                   <Monitor className="h-3.5 w-3.5" />
                   <span>sim:landscape</span>
@@ -585,14 +600,14 @@ export function StudioPage() {
                       ? "border-amber-300 bg-amber-50 text-amber-800"
                       : "border-line bg-surface-elevated text-ink-secondary"
                   )}
-                  title={diskWarning ? "磁盘剩余空间较低，请及时清理" : "录像保存位置剩余空间"}
+                  title={diskWarning ? t("studio.diskLowTitle") : t("studio.diskNormalTitle")}
                 >
                   {diskWarning ? (
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
                   ) : (
                     <HardDrive className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
                   )}
-                  <span>剩余 {diskFreeGb.toFixed(1)} GB</span>
+                  <span>{t("common.diskFree", { gb: diskFreeGb.toFixed(1) })}</span>
                 </div>
                 {diskWarning ? (
                   <button
@@ -602,7 +617,7 @@ export function StudioPage() {
                     onClick={() => openStorageSettingsMutation.mutate()}
                     className="inline-flex h-7 items-center rounded-lg border border-amber-300 bg-white px-2.5 text-[11.5px] font-medium text-amber-900 transition-colors hover:bg-amber-50 disabled:opacity-50"
                   >
-                    清理空间
+                    {t("common.cleanUpStorage")}
                   </button>
                 ) : null}
               </div>
@@ -615,7 +630,9 @@ export function StudioPage() {
                 data-testid="quick-rooms-bar"
                 className="flex flex-wrap items-center gap-1.5"
               >
-                <span className="text-[11.5px] font-medium text-ink-muted">最近：</span>
+                <span className="text-[11.5px] font-medium text-ink-muted">
+                  {t("studio.recentRooms")}
+                </span>
                 {quickRooms.map((room) => (
                   <button
                     key={room.room_id}
@@ -623,7 +640,7 @@ export function StudioPage() {
                     data-testid={`btn-quick-room-${room.room_id}`}
                     disabled={busyConnecting}
                     onClick={() => handleQuickSavedRoomConnect(room)}
-                    title={`连接 ${room.name || room.room_id}`}
+                    title={t("studio.connectRoomTitle", { name: room.name || room.room_id })}
                     className="inline-flex h-6 max-w-[180px] items-center gap-1 rounded-full border border-line bg-surface-elevated px-2.5 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-zinc-400 hover:bg-white hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <PlugZap className="h-3 w-3 shrink-0 text-ink-muted" />
@@ -639,7 +656,7 @@ export function StudioPage() {
                       onClick={() => setMoreRoomsOpen((v) => !v)}
                       className="inline-flex h-6 items-center gap-1 rounded-full border border-line bg-surface-elevated px-2.5 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-zinc-400 hover:bg-white hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      <span>更多…</span>
+                      <span>{t("studio.moreRooms")}</span>
                       <ChevronDown className="h-3 w-3 shrink-0 text-ink-muted" />
                     </button>
                     {moreRoomsOpen ? (
@@ -683,7 +700,7 @@ export function StudioPage() {
                   )}
                 />
                 <h1 className="max-w-[260px] truncate text-[14px] font-semibold text-ink">
-                  {roomTitle || roomId || "直播间"}
+                  {roomTitle || roomId || t("studio.liveRoomFallback")}
                 </h1>
                 {roomId ? (
                   <span className="rounded bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">
@@ -713,14 +730,14 @@ export function StudioPage() {
                     ? "border-amber-300 bg-amber-50 text-amber-800"
                     : "border-line bg-surface-elevated text-ink-secondary"
                 )}
-                title={diskWarning ? "磁盘剩余空间较低，请及时清理" : "录像保存位置剩余空间"}
+                title={diskWarning ? t("studio.diskLowTitle") : t("studio.diskNormalTitle")}
               >
                 {diskWarning ? (
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
                 ) : (
                   <HardDrive className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
                 )}
-                <span>剩余 {diskFreeGb.toFixed(1)} GB</span>
+                <span>{t("common.diskFree", { gb: diskFreeGb.toFixed(1) })}</span>
               </div>
               {diskWarning ? (
                 <button
@@ -730,7 +747,7 @@ export function StudioPage() {
                   onClick={() => openStorageSettingsMutation.mutate()}
                   className="inline-flex h-8 items-center rounded-lg border border-amber-300 bg-white px-2.5 text-[12px] font-medium text-amber-900 transition-colors hover:bg-amber-50 disabled:opacity-50"
                 >
-                  清理空间
+                  {t("common.cleanUpStorage")}
                 </button>
               ) : null}
 
@@ -743,7 +760,11 @@ export function StudioPage() {
                   className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 text-[12px] font-medium text-amber-900 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <WifiOff className="h-3.5 w-3.5" />
-                  <span>{connectionState === "reconnecting" ? "断流重连中…" : "模拟断流"}</span>
+                  <span>
+                    {connectionState === "reconnecting"
+                      ? t("studio.simDropReconnecting")
+                      : t("studio.simDrop")}
+                  </span>
                 </button>
               ) : null}
 
@@ -764,7 +785,7 @@ export function StudioPage() {
                 ) : (
                   <Unplug className="h-3.5 w-3.5" />
                 )}
-                <span>{isRecording ? "停止录制并断开" : "断开连接"}</span>
+                <span>{isRecording ? t("studio.stopAndDisconnect") : t("studio.disconnect")}</span>
               </button>
             </div>
           </div>
@@ -846,7 +867,9 @@ export function StudioPage() {
                     )}
                   />
                   <div>
-                    <div className="text-[11px] font-medium text-ink-muted">录制状态</div>
+                    <div className="text-[11px] font-medium text-ink-muted">
+                      {t("studio.deck.recordStatus")}
+                    </div>
                     <div
                       data-testid="record-status-text"
                       className={cn(
@@ -855,12 +878,14 @@ export function StudioPage() {
                       )}
                     >
                       {isRecording
-                        ? `● 录制中 ${formatDurationMs(elapsedMs)}`
+                        ? t("studio.deck.recording", { duration: formatDurationMs(elapsedMs) })
                         : connectionState === "reconnecting"
-                          ? "断流重连中"
+                          ? t("player.status.reconnecting")
                           : sessionId && elapsedMs > 0
-                            ? `已停录 ${formatDurationMs(elapsedMs)}`
-                            : "未录制"}
+                            ? t("studio.deck.stoppedWithDuration", {
+                                duration: formatDurationMs(elapsedMs),
+                              })
+                            : t("studio.deck.idle")}
                     </div>
                   </div>
                 </div>
@@ -868,7 +893,9 @@ export function StudioPage() {
                 <div className="h-7 w-px bg-line" />
 
                 <div>
-                  <div className="text-[11px] font-medium text-ink-muted">当前待切</div>
+                  <div className="text-[11px] font-medium text-ink-muted">
+                    {t("studio.deck.currentSegment")}
+                  </div>
                   <div
                     data-testid="current-segment-text"
                     className={cn(
@@ -890,10 +917,10 @@ export function StudioPage() {
                   onClick={handleToggleRecord}
                   title={
                     isRecording
-                      ? "停止当前录制，已录内容和最后一段会自动保存"
+                      ? t("studio.deck.stopTooltip")
                       : isConnected
-                        ? "开始录制当前直播（画面不会中断）"
-                        : "请先连接直播间后再开始录制"
+                        ? t("studio.deck.startTooltip")
+                        : t("studio.deck.connectFirstTooltip")
                   }
                   className={cn(
                     "inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-[12.5px] font-medium shadow-sm transition-colors disabled:cursor-not-allowed disabled:opacity-45",
@@ -911,12 +938,12 @@ export function StudioPage() {
                   )}
                   <span>
                     {startRecordMutation.isPending
-                      ? "正在开录…"
+                      ? t("studio.deck.starting")
                       : stopRecordMutation.isPending
-                        ? "正在停录…"
+                        ? t("studio.deck.stopping")
                         : isRecording
-                          ? "停止录制"
-                          : "开始录制"}
+                          ? t("studio.deck.stopRecord")
+                          : t("studio.deck.startRecord")}
                   </span>
                 </button>
 
@@ -925,7 +952,7 @@ export function StudioPage() {
                   data-testid="btn-cut-clip"
                   disabled={!isRecording}
                   onClick={triggerCut}
-                  title="把从上一个起点到现在的内容存成一个切片（C 或空格）"
+                  title={t("studio.deck.cutTooltip")}
                   className={cn(
                     "inline-flex h-9 items-center gap-1.5 rounded-lg px-4 text-[12.5px] font-semibold transition-all disabled:cursor-not-allowed disabled:opacity-45",
                     isRecording
@@ -938,7 +965,7 @@ export function StudioPage() {
                   ) : (
                     <Scissors className="h-3.5 w-3.5" />
                   )}
-                  <span>立即切片</span>
+                  <span>{t("studio.deck.cut")}</span>
                   <kbd
                     className={cn(
                       "rounded border px-1.5 py-0.5 font-mono text-[10px] leading-none",
@@ -947,7 +974,7 @@ export function StudioPage() {
                         : "border-line bg-white text-ink-muted"
                     )}
                   >
-                    C / 空格
+                    {t("studio.deck.cutKbd")}
                   </kbd>
                 </button>
 
@@ -956,7 +983,7 @@ export function StudioPage() {
                   data-testid="btn-reset-cursor"
                   disabled={!isRecording || resetCursorMutation.isPending}
                   onClick={triggerResetCursor}
-                  title="重置当前切片起点，下一个切片从此刻开始"
+                  title={t("studio.deck.resetStartTooltip")}
                   className={cn(
                     "inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-[12.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45",
                     isRecording
@@ -969,7 +996,7 @@ export function StudioPage() {
                   ) : (
                     <Flag className="h-3.5 w-3.5" />
                   )}
-                  <span>重置起点</span>
+                  <span>{t("studio.deck.resetStart")}</span>
                   <kbd className="rounded border border-amber-300/70 bg-white/80 px-1 py-0.5 font-mono text-[10px] leading-none text-amber-800">
                     R
                   </kbd>
@@ -990,7 +1017,7 @@ export function StudioPage() {
                     <div
                       className="absolute inset-y-0 left-0 rounded-l-full bg-zinc-400/35"
                       style={{ width: `${cursorPct}%` }}
-                      title={`已推进至 ${formatDurationMs(cursorMs)}`}
+                      title={t("studio.timeline.processedTo", { time: formatDurationMs(cursorMs) })}
                     />
                   ) : null}
 
@@ -1006,7 +1033,10 @@ export function StudioPage() {
                         left: `${cursorPct}%`,
                         width: `${pendingWidthPct}%`,
                       }}
-                      title={`当前待切区间 ${formatDurationMs(cursorMs)} → ${formatDurationMs(elapsedMs)}`}
+                      title={t("studio.timeline.pendingRange", {
+                        start: formatDurationMs(cursorMs),
+                        end: formatDurationMs(elapsedMs),
+                      })}
                     />
                   ) : null}
 
@@ -1020,7 +1050,11 @@ export function StudioPage() {
                             key={`${gap.start_ms}-${gap.end_ms}-${idx}`}
                             data-testid="timeline-gap"
                             style={{ left: `${left}%`, width: `${Math.min(100 - left, width)}%` }}
-                            title={`断流空档 ${formatDurationMs(gap.start_ms)} → ${formatDurationMs(gap.end_ms)}（${Math.max(1, Math.round(gap.duration_ms / 1000))} 秒）`}
+                            title={t("studio.timeline.gapTitle", {
+                              start: formatDurationMs(gap.start_ms),
+                              end: formatDurationMs(gap.end_ms),
+                              sec: Math.max(1, Math.round(gap.duration_ms / 1000)),
+                            })}
                             className="absolute inset-y-0 bg-red-500/75"
                           />
                         );
@@ -1039,8 +1073,12 @@ export function StudioPage() {
                             style={{ left: `${leftPct}%` }}
                             title={
                               isCut
-                                ? `切点 ${formatDurationMs(m.ts_ms)}`
-                                : `重置起点 ${formatDurationMs(m.ts_ms)}`
+                                ? t("studio.timeline.cutMarkTitle", {
+                                    time: formatDurationMs(m.ts_ms),
+                                  })
+                                : t("studio.timeline.resetMarkTitle", {
+                                    time: formatDurationMs(m.ts_ms),
+                                  })
                             }
                             className="group/mark absolute top-1/2 z-10 -translate-x-1/2 -translate-y-1/2 cursor-default"
                           >
@@ -1059,7 +1097,7 @@ export function StudioPage() {
                   {totalTimelineMs > 0 ? (
                     <span
                       style={{ left: `${cursorPct}%` }}
-                      title={`当前待切起点 ${formatDurationMs(cursorMs)}`}
+                      title={t("studio.timeline.cursorTitle", { time: formatDurationMs(cursorMs) })}
                       className="pointer-events-none absolute top-1/2 z-20 h-4 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent ring-2 ring-white"
                     />
                   ) : null}
@@ -1075,30 +1113,34 @@ export function StudioPage() {
                 <div className="flex flex-wrap items-center gap-3">
                   <span className="inline-flex items-center gap-1">
                     <span className="h-2 w-2 rounded-full bg-accent" />
-                    待切段
+                    {t("studio.timeline.legendPending")}
                   </span>
                   <span className="inline-flex items-center gap-1">
                     <span className="h-2 w-2 rounded-full bg-emerald-600" />
-                    切点 ({marks.filter((m) => m.kind === "cut").length})
+                    {t("studio.timeline.legendCuts", {
+                      count: marks.filter((m) => m.kind === "cut").length,
+                    })}
                   </span>
                   <span className="inline-flex items-center gap-1">
                     <span className="h-2 w-2 rounded-full bg-amber-500" />
-                    重置起点 ({marks.filter((m) => m.kind === "skip").length})
+                    {t("studio.timeline.legendResets", {
+                      count: marks.filter((m) => m.kind === "skip").length,
+                    })}
                   </span>
                   {gaps.length > 0 ? (
                     <span className="inline-flex items-center gap-1 text-red-600">
                       <span className="h-2 w-2 rounded-full bg-red-500" />
-                      断流 ({gaps.length})
+                      {t("studio.timeline.legendGaps", { count: gaps.length })}
                     </span>
                   ) : null}
                 </div>
 
                 <span>
                   {isRecording
-                    ? "快捷键：C 或空格 立即切片 · R 重置起点"
+                    ? t("studio.timeline.hintRecording")
                     : isConnected
-                      ? "点击「开始录制」即可开始录制，画面不会中断"
-                      : "连接直播间后即可预览画面并实时切片"}
+                      ? t("studio.timeline.hintConnected")
+                      : t("studio.timeline.hintIdle")}
                 </span>
               </div>
             </div>
@@ -1113,7 +1155,11 @@ export function StudioPage() {
           <div className="flex h-[46px] shrink-0 items-center justify-between border-b border-line px-3.5">
             <div className="flex items-center gap-2">
               <Film className="h-4 w-4 text-ink-secondary" />
-              <h2 className="text-[13px] font-semibold text-ink">本场已切 {clips.length} 段</h2>
+              <h2 className="text-[13px] font-semibold text-ink">
+                {clips.length === 1
+                  ? t("studio.drawer.titleOne", { count: clips.length })
+                  : t("studio.drawer.title", { count: clips.length })}
+              </h2>
             </div>
             <button
               type="button"
@@ -1124,8 +1170,8 @@ export function StudioPage() {
               }}
               title={
                 sessionId
-                  ? "在 macOS Finder 中打开本场录像与切片目录"
-                  : "开始录制生成场次目录后可一键在 Finder 中打开"
+                  ? t("studio.drawer.openDirTitleReady")
+                  : t("studio.drawer.openDirTitleDisabled")
               }
               className="inline-flex h-7 items-center gap-1 rounded-md border border-line bg-surface-elevated px-2 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-white hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -1134,7 +1180,7 @@ export function StudioPage() {
               ) : (
                 <FolderOpen className="h-3.5 w-3.5" />
               )}
-              <span>打开本场文件夹</span>
+              <span>{t("studio.drawer.openDir")}</span>
             </button>
           </div>
 
@@ -1162,11 +1208,11 @@ export function StudioPage() {
                 <div className="mb-2.5 flex h-10 w-10 items-center justify-center rounded-xl bg-surface-muted text-ink-muted">
                   <Scissors className="h-5 w-5" />
                 </div>
-                <p className="text-[13px] font-medium text-ink">还没有切片</p>
+                <p className="text-[13px] font-medium text-ink">{t("studio.drawer.emptyTitle")}</p>
                 <p className="mt-1.5 text-[12px] leading-relaxed text-ink-muted">
                   {isRecording
-                    ? "录制中随时按 C 或空格切片，切好的片段会出现在这里。"
-                    : "点击画面下方的「开始录制」，录制中随时按 C 或空格切片，切好的片段会出现在这里。"}
+                    ? t("studio.drawer.emptyDescRecording")
+                    : t("studio.drawer.emptyDescIdle")}
                 </p>
               </div>
             )}
@@ -1197,10 +1243,10 @@ export function StudioPage() {
                   id="confirm-disconnect-title"
                   className="text-[14.5px] font-semibold text-ink"
                 >
-                  正在录制中，确定要断开吗？
+                  {t("studio.confirmDisconnect.title")}
                 </h2>
                 <p className="mt-1.5 text-[12.5px] leading-relaxed text-ink-secondary">
-                  断开会停止本场录制，已录内容和最后一段会自动保存。
+                  {t("studio.confirmDisconnect.desc")}
                 </p>
               </div>
             </div>
@@ -1213,7 +1259,7 @@ export function StudioPage() {
                 onClick={() => setConfirmDisconnectOpen(false)}
                 className="inline-flex h-8 items-center rounded-lg border border-line-strong bg-white px-3.5 text-[12.5px] font-medium text-ink transition-colors hover:bg-surface-elevated"
               >
-                继续录制
+                {t("studio.confirmDisconnect.keepRecording")}
               </button>
               <button
                 type="button"
@@ -1225,7 +1271,7 @@ export function StudioPage() {
                 {disconnectMutation.isPending ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : null}
-                <span>停止并断开</span>
+                <span>{t("studio.confirmDisconnect.confirm")}</span>
               </button>
             </div>
           </div>

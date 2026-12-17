@@ -7,6 +7,8 @@ import {
   Settings,
 } from "lucide-react";
 
+import { BrandLogo } from "@/components/ui/BrandLogo";
+import { useI18n, type I18nKey } from "@/i18n";
 import { cn, formatDurationMs } from "@/lib/format";
 import { useRecorderStore } from "@/store/useRecorderStore";
 
@@ -28,12 +30,12 @@ interface SidebarProps {
 
 const PRIMARY_ITEMS: ReadonlyArray<{
   id: NavTab;
-  label: string;
+  labelKey: I18nKey;
   shortcut: string;
   icon: typeof Clapperboard;
 }> = [
-  { id: "studio", label: "录制", shortcut: "⌘1", icon: Clapperboard },
-  { id: "library", label: "素材库", shortcut: "⌘2", icon: FolderKanban },
+  { id: "studio", labelKey: "sidebar.nav.studio", shortcut: "⌘1", icon: Clapperboard },
+  { id: "library", labelKey: "sidebar.nav.library", shortcut: "⌘2", icon: FolderKanban },
 ];
 
 export function Sidebar({
@@ -44,6 +46,7 @@ export function Sidebar({
   updateBadge,
   onOpenUpdateModal,
 }: SidebarProps) {
+  const { t } = useI18n();
   const mode = useRecorderStore((s) => s.mode);
   const connectionState = useRecorderStore((s) => s.connection_state);
   const recordState = useRecorderStore((s) => s.record_state);
@@ -67,9 +70,7 @@ export function Sidebar({
       >
         {!collapsed ? (
           <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-zinc-900 text-white shadow-sm">
-              <Clapperboard className="h-4 w-4" />
-            </div>
+            <BrandLogo className="h-7 w-7" />
             <div className="flex min-w-0 items-center gap-1.5">
               <span className="truncate text-[14px] font-semibold tracking-tight text-ink">
                 LiveCut
@@ -86,7 +87,7 @@ export function Sidebar({
           type="button"
           onClick={onToggleCollapse}
           data-testid="btn-sidebar-toggle"
-          title={collapsed ? "展开侧栏 (⌘B)" : "收起侧栏 (⌘B)"}
+          title={collapsed ? t("sidebar.expand") : t("sidebar.collapse")}
           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink"
         >
           {collapsed ? (
@@ -98,16 +99,20 @@ export function Sidebar({
       </div>
 
       {/* Main navigation */}
-      <nav className="flex-1 space-y-1 p-2" aria-label="主导航">
+      <nav className="flex-1 space-y-1 p-2" aria-label={t("sidebar.navAriaLabel")}>
         {PRIMARY_ITEMS.map((item) => {
           const Icon = item.icon;
+          const label = t(item.labelKey);
           const active = activeTab === item.id;
           const showRecordingStatus = item.id === "studio" && isRecording;
           const showLiveDot =
             item.id === "studio" && !isRecording && connectionState === "previewing";
           const itemTitle = showRecordingStatus
-            ? `${item.label}中 ${formatDurationMs(elapsedMs)} (${item.shortcut})`
-            : `${item.label} (${item.shortcut})`;
+            ? t("sidebar.recordingTooltip", {
+                duration: formatDurationMs(elapsedMs),
+                shortcut: item.shortcut,
+              })
+            : `${label} (${item.shortcut})`;
 
           return (
             <button
@@ -125,7 +130,7 @@ export function Sidebar({
               )}
             >
               <Icon className="h-[16px] w-[16px] shrink-0" />
-              {!collapsed ? <span className="truncate">{item.label}</span> : null}
+              {!collapsed ? <span className="truncate">{label}</span> : null}
               {showRecordingStatus ? (
                 collapsed ? (
                   <span
@@ -178,7 +183,7 @@ export function Sidebar({
             <ArrowUpCircle className="h-[16px] w-[16px] shrink-0" />
             {!collapsed ? (
               <>
-                <span className="truncate">立即更新</span>
+                <span className="truncate">{t("update.updateNow")}</span>
                 <span
                   className={cn(
                     "ml-auto inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium",
@@ -197,10 +202,10 @@ export function Sidebar({
                   />
                   <span>
                     {updateBadge.kind === "ready"
-                      ? "待重启"
+                      ? t("sidebar.update.ready")
                       : updateBadge.kind === "downloading"
-                        ? "下载中"
-                        : "新版本"}
+                        ? t("sidebar.update.downloading")
+                        : t("sidebar.update.new")}
                   </span>
                 </span>
               </>
@@ -221,7 +226,7 @@ export function Sidebar({
           type="button"
           data-testid="nav-settings"
           onClick={() => onSelectTab("settings")}
-          title="设置 (⌘3)"
+          title={`${t("sidebar.nav.settings")} (⌘3)`}
           className={cn(
             "relative flex w-full items-center rounded-lg text-[13px] font-medium transition-colors",
             collapsed ? "h-9 justify-center px-0" : "h-9 gap-2.5 px-2.5",
@@ -231,7 +236,7 @@ export function Sidebar({
           )}
         >
           <Settings className="h-[16px] w-[16px] shrink-0" />
-          {!collapsed ? <span className="truncate">设置</span> : null}
+          {!collapsed ? <span className="truncate">{t("sidebar.nav.settings")}</span> : null}
         </button>
       </div>
     </aside>

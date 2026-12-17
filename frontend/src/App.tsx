@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Clapperboard, Loader2, RefreshCw } from "lucide-react";
+import { AlertTriangle, Loader2, RefreshCw } from "lucide-react";
 
 import { Sidebar, type NavTab, type SidebarUpdateBadge } from "@/components/layout/Sidebar";
+import { BrandLogo } from "@/components/ui/BrandLogo";
 import { ToastViewport } from "@/components/ui/ToastViewport";
 import { ACTIVE_UPDATE_STATES, UpdateModal } from "@/components/update/UpdateModal";
+import { translate, useI18n } from "@/i18n";
 import { api } from "@/lib/api";
 import { consoleWs } from "@/lib/ws";
 import { LibraryPage } from "@/pages/Library/LibraryPage";
@@ -18,6 +20,7 @@ import type { SetupStatus } from "@/types/api";
 const SIDEBAR_COLLAPSED_KEY = "livecut.sidebarCollapsed";
 
 export function App() {
+  const { t, syncFromServerLanguage } = useI18n();
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<NavTab>("studio");
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
@@ -107,6 +110,9 @@ export function App() {
       .then((settings) => {
         if (!cancelled) {
           useRecorderStore.getState().setDiskWarnGb(settings.disk_warn_gb);
+          if (settings.ui_language) {
+            syncFromServerLanguage(settings.ui_language);
+          }
         }
       })
       .catch(() => undefined);
@@ -116,12 +122,12 @@ export function App() {
       void queryClient.invalidateQueries({ queryKey: ["session-detail", ev.session_id] });
 
       if (ev.master_export_status === "ready") {
-        toast.success("整场录像已导出，可在「素材库」播放");
+        toast.success(translate("app.toast.masterReady"));
       } else if (ev.master_export_status === "failed") {
         toast.error(
           ev.master_export_error
-            ? `整场录像导出失败：${ev.master_export_error}`
-            : "整场录像导出失败"
+            ? translate("app.toast.masterFailedWithReason", { error: ev.master_export_error })
+            : translate("app.toast.masterFailed")
         );
       }
     });
@@ -133,15 +139,28 @@ export function App() {
         queryKey: ["subtitles", ev.target_kind, ev.target_id],
       });
 
-      const targetLabel = ev.target_kind === "session" ? "整场字幕" : "切片字幕";
       if (ev.subtitle_status === "ready") {
-        toast.success(ev.target_kind === "session" ? "整场字幕已生成" : "切片字幕已生成");
-      } else if (ev.subtitle_status === "failed") {
-        toast.error(
-          ev.subtitle_error
-            ? `${targetLabel}生成失败：${ev.subtitle_error}`
-            : `${targetLabel}生成失败`
+        toast.success(
+          ev.target_kind === "session"
+            ? translate("app.toast.sessionSubtitlesReady")
+            : translate("app.toast.clipSubtitlesReady")
         );
+      } else if (ev.subtitle_status === "failed") {
+        if (ev.target_kind === "session") {
+          toast.error(
+            ev.subtitle_error
+              ? translate("app.toast.sessionSubtitlesFailedWithReason", {
+                  error: ev.subtitle_error,
+                })
+              : translate("app.toast.sessionSubtitlesFailed")
+          );
+        } else {
+          toast.error(
+            ev.subtitle_error
+              ? translate("app.toast.clipSubtitlesFailedWithReason", { error: ev.subtitle_error })
+              : translate("app.toast.clipSubtitlesFailed")
+          );
+        }
       }
     });
 
@@ -154,12 +173,14 @@ export function App() {
       if (ev.download_state === "ready") {
         void queryClient.invalidateQueries({ queryKey: ["self-check"] });
         void queryClient.invalidateQueries({ queryKey: ["setup-status"] });
-        toast.success("自动字幕组件已就绪");
+        toast.success(translate("app.toast.asrReady"));
       } else if (ev.download_state === "failed") {
         void queryClient.invalidateQueries({ queryKey: ["self-check"] });
         void queryClient.invalidateQueries({ queryKey: ["setup-status"] });
         toast.error(
-          ev.error ? `自动字幕组件下载失败：${ev.error}` : "自动字幕组件下载失败"
+          ev.error
+            ? translate("app.toast.asrDownloadFailedWithReason", { error: ev.error })
+            : translate("app.toast.asrDownloadFailed")
         );
       }
     });
@@ -182,14 +203,16 @@ export function App() {
         void queryClient.invalidateQueries({ queryKey: ["setup-status"] });
         toast.success(
           ev.browser_name
-            ? `已就绪，将使用 ${ev.browser_name} 读取直播间`
-            : "直播间读取组件已就绪"
+            ? translate("app.toast.browserReadyWithName", { name: ev.browser_name })
+            : translate("app.toast.browserReady")
         );
       } else if (ev.install_state === "failed") {
         void queryClient.invalidateQueries({ queryKey: ["self-check"] });
         void queryClient.invalidateQueries({ queryKey: ["setup-status"] });
         toast.error(
-          ev.error ? `直播间读取组件安装失败：${ev.error}` : "直播间读取组件安装失败"
+          ev.error
+            ? translate("app.toast.browserInstallFailedWithReason", { error: ev.error })
+            : translate("app.toast.browserInstallFailed")
         );
       } else if (ev.install_state === "cancelled") {
         void queryClient.invalidateQueries({ queryKey: ["self-check"] });
@@ -210,7 +233,7 @@ export function App() {
       unsubscribeAppUpdate();
       consoleWs.stop();
     };
-  }, [queryClient]);
+  }, [queryClient, syncFromServerLanguage]);
 
   // Standard macOS desktop shortcuts:
   // Cmd+W close standalone window (keeps backend running in menu bar),
@@ -231,6 +254,10 @@ export function App() {
 
       if (key === "w") {
         e.preventDefault();
+        if (window.livecutDesktop?.hideWindow) {
+          window.livecutDesktop.hideWindow();
+          return;
+        }
         window.close();
         // Fallback for Chrome --app windows where window.close() may be ignored:
         // asks local LiveCut desktop launcher to close its dedicated UI window only.
@@ -287,12 +314,10 @@ export function App() {
         className="flex h-screen w-screen flex-col items-center justify-center bg-surface-app px-6 text-ink"
       >
         <div className="flex flex-col items-center gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-zinc-900 text-white shadow-sm">
-            <Clapperboard className="h-5 w-5" />
-          </div>
+          <BrandLogo className="h-11 w-11" />
           <div className="flex items-center gap-2 text-[13.5px] font-medium text-ink-secondary">
             <Loader2 className="h-4 w-4 animate-spin text-ink" />
-            <span>正在检测运行环境…</span>
+            <span>{t("app.envChecking")}</span>
           </div>
         </div>
         <ToastViewport />
@@ -310,9 +335,11 @@ export function App() {
           <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl bg-amber-100 text-amber-700">
             <AlertTriangle className="h-5 w-5" />
           </div>
-          <h1 className="mt-3 text-[15px] font-semibold text-ink">运行环境检测失败</h1>
+          <h1 className="mt-3 text-[15px] font-semibold text-ink">{t("app.envErrorTitle")}</h1>
           <p className="mt-1 text-[12.5px] text-ink-muted">
-            {setupQuery.error instanceof Error ? setupQuery.error.message : "无法连接到本地服务"}
+            {setupQuery.error instanceof Error
+              ? setupQuery.error.message
+              : t("app.envErrorFallback")}
           </p>
           <button
             type="button"
@@ -320,7 +347,7 @@ export function App() {
             className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-lg bg-zinc-900 px-4 text-[12.5px] font-medium text-white shadow-sm transition-colors hover:bg-zinc-800"
           >
             <RefreshCw className="h-3.5 w-3.5" />
-            <span>重新检测</span>
+            <span>{t("common.recheck")}</span>
           </button>
         </div>
         <ToastViewport />
@@ -346,17 +373,21 @@ export function App() {
     updateStatus?.state === "ready_to_restart"
       ? {
           kind: "ready",
-          title: "新版本已就绪，点击查看并重启生效",
+          title: t("app.updateBadge.readyTitle"),
         }
       : updateStatus?.state === "downloading" || updateStatus?.state === "verifying"
         ? {
             kind: "downloading",
-            title: "正在后台下载新版本，点击查看进度",
+            title: t("app.updateBadge.downloadingTitle"),
           }
         : updateStatus?.latest_check?.has_update
           ? {
               kind: "available",
-              title: `发现新版本 ${updateStatus.latest_check.latest_version ?? ""}，点击立即更新`,
+              title: updateStatus.latest_check.latest_version
+                ? t("app.updateBadge.availableTitle", {
+                    version: updateStatus.latest_check.latest_version,
+                  })
+                : t("app.updateBadge.availableTitleGeneric"),
             }
           : null;
 

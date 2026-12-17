@@ -28,6 +28,7 @@ from app.services.updater import (
     check_github_release,
     detect_updatable_app_bundle,
     render_apply_update_script,
+    resolve_host_app_pid,
     validate_update_download_url,
 )
 
@@ -515,8 +516,9 @@ def test_close_ui_windows_targets_only_dedicated_profile(
     assert killed == [(55001, signal.SIGTERM)]
 
 
-def test_app_version_bumped_to_0_1_4() -> None:
-    assert AppConfig().app_version == "0.1.5"
+def test_app_version_bumped_to_0_2_0() -> None:
+    assert AppConfig().app_version == "0.2.0"
+    assert desktop_entry.BUNDLED_APP_VERSION == "0.2.0"
 
 
 def test_macos_dock_reopen_hook_triggers_callback() -> None:
@@ -749,3 +751,237 @@ def test_overlay_pruning_keeps_only_latest_after_healthy_boot(tmp_path: Path) ->
     # Once v0.1.7 boots healthy, rollback v0.1.6 is also pruned -> ONLY v0.1.7 remains
     overlay_bootstrap.mark_overlay_healthy(tmp_path)
     assert sorted(p.name for p in overlay_root.iterdir() if p.is_dir()) == ["v0.1.7"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Electron sidecar LIVE_CUT_HOST_PID support & PyInstaller onedir discovery
+# ---------------------------------------------------------------------------
+
+
+async def test_resolve_host_app_pid_and_apply_update_targets_host_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tarfile
+
+    from app.services.updater import compute_file_sha256
+
+    self_pid = os.getpid()
+    assert resolve_host_app_pid({}) == self_pid
+    assert resolve_host_app_pid({"LIVE_CUT_HOST_PID": ""}) == self_pid
+    assert resolve_host_app_pid({"LIVE_CUT_HOST_PID": "0"}) == self_pid
+    assert resolve_host_app_pid({"LIVE_CUT_HOST_PID": "1"}) == self_pid
+    assert resolve_host_app_pid({"LIVE_CUT_HOST_PID": "-99"}) == self_pid
+    assert resolve_host_app_pid({"LIVE_CUT_HOST_PID": "abc"}) == self_pid
+    assert resolve_host_app_pid({"LIVE_CUT_HOST_PID": "²"}) == self_pid
+    assert resolve_host_app_pid({"LIVE_CUT_HOST_PID": " 54321 "}) == 54321
+
+    # Verify apply_update passes LIVE_CUT_HOST_PID to both DMG & patch helper scripts
+    # and _trigger_delayed_quit(None) signals host_pid with SIGTERM.
+    fake_host_pid = 54321 if self_pid != 54321 else 54322
+    monkeypatch.setenv("LIVE_CUT_HOST_PID", str(fake_host_pid))
+
+    fake_app = tmp_path / "Applications" / "LiveCut.app"
+    fake_app.mkdir(parents=True)
+
+    # Case A: DMG apply_update + delayed quit signaling host_pid
+    dmg_scripts: list[Path] = []
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr("app.services.updater.os.kill", lambda pid, sig: killed.append((pid, sig)))
+
+    async def fake_dmg_download(
+        _url: str, part_path: Path, on_progress: DownloadProgressFn, _cancel: asyncio.Event
+    ) -> None:
+        part_path.parent.mkdir(parents=True, exist_ok=True)
+        part_path.write_bytes(b"FAKE-DMG")
+        on_progress(8, 8, 1000.0)
+
+    async def fake_dmg_verify(_dmg: Path, _cancel: asyncio.Event) -> None:
+        return None
+
+    dmg_updater = AppUpdater(
+        detect_bundle_fn=lambda: (fake_app, True, None),
+        download_fn=fake_dmg_download,
+        verify_fn=fake_dmg_verify,
+        spawn_helper_fn=lambda p: dmg_scripts.append(p),
+        restart_delay_sec=0.01,
+    )
+    dmg_root = tmp_path / "dmg-data"
+    await dmg_updater.start_install(
+        dmg_root,
+        download_url=TRUSTED_DMG_URL,
+        target_version="0.2.1",
+        asset_name="LiveCut-v0.2.1-arm64.dmg",
+    )
+    await dmg_updater.wait_idle(timeout_sec=5.0)
+    await dmg_updater.apply_update(dmg_root, request_quit=None)
+
+    assert len(dmg_scripts) == 1
+    assert f"APP_PID={fake_host_pid}" in dmg_scripts[0].read_text(encoding="utf-8")
+
+    await asyncio.sleep(0.05)
+    assert killed == [(fake_host_pid, signal.SIGTERM)]
+
+    # Case B: Patch apply_update also waits on LIVE_CUT_HOST_PID
+    patch_root = tmp_path / "patch-data"
+    staged_patch = patch_root / "updates" / "LiveCut-v0.2.1-patch.tar.gz"
+    staged_patch.parent.mkdir(parents=True)
+    with tarfile.open(staged_patch, "w:gz") as tf:
+        for rel, content in (
+            ("backend/app/__init__.py", b"# patch\n"),
+            ("frontend_dist/index.html", b"<html>ok</html>"),
+        ):
+            src = tmp_path / f"_src_{rel.replace('/', '_')}"
+            src.write_bytes(content)
+            tf.add(src, arcname=rel)
+    patch_sha = compute_file_sha256(staged_patch)
+
+    patch_scripts: list[Path] = []
+    patch_updater = AppUpdater(
+        detect_bundle_fn=lambda: (fake_app, True, None),
+        spawn_helper_fn=lambda p: patch_scripts.append(p),
+        restart_delay_sec=0.01,
+    )
+    await patch_updater.start_install(
+        patch_root,
+        download_url="https://github.com/superwiko/live-stream-cut/releases/download/v0.2.1/LiveCut-v0.2.1-patch.tar.gz",
+        target_version="0.2.1",
+        asset_name="LiveCut-v0.2.1-patch.tar.gz",
+        update_kind="patch",
+        expected_sha256=patch_sha,
+    )
+    await patch_updater.wait_idle(timeout_sec=5.0)
+    await patch_updater.apply_update(patch_root, request_quit=lambda: None)
+    assert len(patch_scripts) == 1
+    assert f"APP_PID={fake_host_pid}" in patch_scripts[0].read_text(encoding="utf-8")
+
+    # Case C: Without LIVE_CUT_HOST_PID, _trigger_delayed_quit(None) signals os.getpid()
+    killed.clear()
+    monkeypatch.delenv("LIVE_CUT_HOST_PID", raising=False)
+    await dmg_updater._trigger_delayed_quit(None)
+    assert killed == [(self_pid, signal.SIGTERM)]
+
+
+def test_headless_request_quit_signals_host_pid_and_onedir_env_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    # 1. PyInstaller 6 onedir layout: Resources/backend/LiveCutBackend + _internal/
+    backend_dir = tmp_path / "LiveCut.app" / "Contents" / "Resources" / "backend"
+    internal_dir = backend_dir / "_internal"
+    (internal_dir / "frontend_dist").mkdir(parents=True)
+    (internal_dir / "frontend_dist" / "index.html").write_text("<html>ok</html>", encoding="utf-8")
+    (internal_dir / "bin").mkdir(parents=True)
+    (internal_dir / "bin" / "ffmpeg").write_bytes(b"#!/bin/sh\n")
+    fake_exe = backend_dir / "LiveCutBackend"
+    fake_exe.write_bytes(b"")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(fake_exe))
+    monkeypatch.setattr(sys, "_MEIPASS", str(internal_dir), raising=False)
+    # Set to empty string via monkeypatch so pytest restores/deletes keys after test teardown
+    monkeypatch.setenv("LIVE_CUT_FRONTEND_DIST", "")
+    monkeypatch.setenv("LIVE_CUT_BUNDLED_BIN_DIR", "")
+    monkeypatch.setenv("LIVE_CUT_MODE", "real")
+    monkeypatch.setenv("LIVE_CUT_HOST", "127.0.0.1")
+    monkeypatch.setenv("LIVE_CUT_PORT", "8790")
+
+    desktop_entry.configure_runtime_env()
+    assert os.environ["LIVE_CUT_FRONTEND_DIST"] == str((internal_dir / "frontend_dist").resolve())
+    assert os.environ["LIVE_CUT_BUNDLED_BIN_DIR"] == str((internal_dir / "bin").resolve())
+
+    # 2. _run_headless registers request_app_quit which signals LIVE_CUT_HOST_PID and exits server
+    fake_host_pid = 65432 if os.getpid() != 65432 else 65433
+    monkeypatch.setenv("LIVE_CUT_HOST_PID", str(fake_host_pid))
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr("desktop_entry.os.kill", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr("desktop_entry.signal.signal", lambda _sig, _handler: None)
+
+    class FakeServer:
+        should_exit = False
+
+    class FakeApp:
+        def __init__(self) -> None:
+            self.state = type("State", (), {})()
+
+    server = FakeServer()
+    fake_app = FakeApp()
+
+    def _trigger_after_register() -> None:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            fn = getattr(fake_app.state, "request_app_quit", None)
+            if callable(fn):
+                fn()
+                return
+            time.sleep(0.01)
+
+    worker = threading.Thread(target=_trigger_after_register, daemon=True)
+    worker.start()
+
+    rc = desktop_entry._run_headless(server, worker, fastapi_app=fake_app, data_root=None)
+    assert rc == 0
+    assert server.should_exit is True
+    assert killed == [(fake_host_pid, signal.SIGTERM)]
+
+
+# ---------------------------------------------------------------------------
+# 8. Bilingual ui_language setting persistence & validation
+# ---------------------------------------------------------------------------
+
+
+async def test_ui_language_setting_persistence_normalization_and_validation(tmp_path: Path) -> None:
+    from app.db.database import DatabaseManager
+    from app.repositories import params_repo
+
+    # Direct repository normalization & validation
+    db = DatabaseManager(data_root=tmp_path / "repo")
+    await db.migrate()
+    try:
+        initial = await params_repo.get_all_params(db.conn, data_root=tmp_path / "repo")
+        assert initial["ui_language"] == "auto"
+
+        for raw_val, expected in (
+            ("zh", "zh-CN"),
+            ("zh-cn", "zh-CN"),
+            ("zh-CN", "zh-CN"),
+            ("en", "en-US"),
+            ("en-us", "en-US"),
+            ("en-US", "en-US"),
+            ("auto", "auto"),
+        ):
+            updated = await params_repo.set_params(
+                db.conn,
+                {"ui_language": raw_val},
+                data_root=tmp_path / "repo",
+            )
+            assert updated["ui_language"] == expected
+
+        for bad_val in ("fr-FR", "", "ja", 123, None):
+            with pytest.raises(ValueError, match="ui_language"):
+                await params_repo.set_params(
+                    db.conn,
+                    {"ui_language": bad_val},
+                    data_root=tmp_path / "repo",
+                )
+    finally:
+        await db.close()
+
+    # REST API PUT/GET /api/settings persistence & 422 rejection
+    app = create_app(config=AppConfig(mode="sim", data_root=tmp_path / "api"))
+    with TestClient(app) as client:
+        r0 = client.get("/api/settings")
+        assert r0.status_code == 200
+        assert r0.json()["ui_language"] == "auto"
+
+        for lang in ("en-US", "zh-CN", "auto"):
+            r_put = client.put("/api/settings", json={"ui_language": lang})
+            assert r_put.status_code == 200
+            assert r_put.json()["ui_language"] == lang
+
+            r_get = client.get("/api/settings")
+            assert r_get.status_code == 200
+            assert r_get.json()["ui_language"] == lang
+
+        r_bad = client.put("/api/settings", json={"ui_language": "fr-FR"})
+        assert r_bad.status_code == 422

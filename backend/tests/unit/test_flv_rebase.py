@@ -174,3 +174,94 @@ async def test_stream_hub_keyframe_sync_and_metadata_filtering() -> None:
     assert meta_ignorable not in received[0]
     assert received[1] == kf1
     assert received[2] == audio1
+
+
+async def test_stream_hub_disconnects_clients_only_when_seq_header_changes() -> None:
+    """Close clients and zero cached init ts on codec switch; keep open on identical repeats."""
+    hdr = make_flv_header()
+    v_seq_a = b"\x17\x00seqA"
+    v_seq_b = b"\x17\x00seqB"
+    a_seq_1 = b"\xaf\x00\x12\x10"
+    a_seq_2 = b"\xaf\x00\x11\x90"
+
+    hub = StreamHub(now=lambda: 0.0)
+    hub.feed(hdr + make_flv_tag(9, v_seq_a, 0) + make_flv_tag(8, a_seq_1, 0))
+
+    chunks: list[bytes] = []
+
+    async def _reader() -> None:
+        async for chunk in hub.subscribe():
+            chunks.append(chunk)
+
+    task = asyncio.create_task(_reader())
+    await asyncio.sleep(0.02)
+
+    # 1. Identical video & audio sequence headers repeated at later ts -> client stays connected
+    hub.feed(
+        make_flv_tag(9, v_seq_a, 5000)
+        + make_flv_tag(8, a_seq_1, 5005)
+        + make_flv_tag(9, b"\x17\x01kf1", 5010)
+    )
+    await asyncio.sleep(0.02)
+    assert not task.done()
+    assert len(chunks) >= 2
+
+    # 2. Different video sequence header (camera switch) at non-zero ts -> closes active client
+    hub.feed(make_flv_tag(9, v_seq_b, 9000))
+    await asyncio.wait_for(task, timeout=1.0)
+    assert task.done()
+
+    # 3. Reconnecting client receives updated seqB with timestamp zeroed to 0 ms (not 9000 ms)
+    chunks2: list[bytes] = []
+
+    async def _reader2() -> None:
+        async for chunk in hub.subscribe():
+            chunks2.append(chunk)
+
+    task2 = asyncio.create_task(_reader2())
+    await asyncio.sleep(0.02)
+    assert len(chunks2) == 1
+    init_tags = FlvParser().feed(chunks2[0])
+    video_inits = [t for t in init_tags if t.is_video and t.is_sequence_header]
+    assert len(video_inits) == 1
+    assert video_inits[0].data == v_seq_b
+    assert video_inits[0].timestamp_ms == 0
+    assert v_seq_a not in chunks2[0]
+
+    # 4. Different audio sequence header at non-zero ts -> closes client & zeros timestamp
+    hub.feed(make_flv_tag(8, a_seq_2, 12_345))
+    await asyncio.wait_for(task2, timeout=1.0)
+    assert task2.done()
+
+    chunks3: list[bytes] = []
+
+    async def _reader3() -> None:
+        async for chunk in hub.subscribe():
+            chunks3.append(chunk)
+            break
+
+    await asyncio.wait_for(_reader3(), timeout=1.0)
+    init_tags_3 = FlvParser().feed(chunks3[0])
+    audio_inits = [t for t in init_tags_3 if t.is_audio and t.is_sequence_header]
+    assert len(audio_inits) == 1
+    assert audio_inits[0].data == a_seq_2
+    assert audio_inits[0].timestamp_ms == 0
+
+    # 5. reset() clears _init_data so a fresh stream never false-closes on initial header
+    hub.reset()
+    hub.feed(hdr + make_flv_tag(9, v_seq_a, 100))
+    chunks4: list[bytes] = []
+
+    async def _reader4() -> None:
+        async for chunk in hub.subscribe():
+            chunks4.append(chunk)
+
+    task4 = asyncio.create_task(_reader4())
+    await asyncio.sleep(0.02)
+    hub.feed(make_flv_tag(9, v_seq_a, 2000) + make_flv_tag(9, b"\x17\x01kf2", 2010))
+    await asyncio.sleep(0.02)
+    assert not task4.done()
+    assert len(chunks4) >= 2
+    task4.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task4

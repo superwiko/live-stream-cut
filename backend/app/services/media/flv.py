@@ -160,6 +160,7 @@ class StreamHub:
         self._parser = FlvParser()
         self._header: bytes | None = None
         self._init_tags: dict[str, bytes] = {}
+        self._init_data: dict[str, bytes] = {}
         self._clients: set[_Client] = set()
         self._max_buffer = max_buffer_sec
         self._now = now
@@ -169,6 +170,10 @@ class StreamHub:
         self._parser = FlvParser()
         self._header = None
         self._init_tags.clear()
+        self._init_data.clear()
+        self._close_active_clients()
+
+    def _close_active_clients(self) -> None:
         for client in tuple(self._clients):
             client.queue.clear()
             client.synced = False
@@ -209,7 +214,16 @@ class StreamHub:
             if tag.is_script and "script" not in self._init_tags:
                 self._init_tags["script"] = tag.raw
             elif tag.is_sequence_header:
-                self._init_tags["video_seq" if tag.is_video else "audio_seq"] = tag.raw
+                seq_key = "video_seq" if tag.is_video else "audio_seq"
+                prev_data = self._init_data.get(seq_key)
+                self._init_data[seq_key] = tag.data
+                self._init_tags[seq_key] = tag.with_timestamp(0).raw
+                # Mid-stream encoder/camera switch (different SPS/PPS/AudioSpecificConfig):
+                # close active clients cleanly so mpegts.js rebuilds MSE SourceBuffer with
+                # the updated codec config instead of freezing on the last pre-switch frame.
+                if prev_data is not None and prev_data != tag.data:
+                    self._close_active_clients()
+                    continue
             for client in tuple(self._clients):
                 self._deliver(client, tag)
 

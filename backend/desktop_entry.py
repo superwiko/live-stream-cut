@@ -21,7 +21,7 @@ from typing import Any
 
 log = logging.getLogger("desktop_entry")
 
-BUNDLED_APP_VERSION = "0.1.5"
+BUNDLED_APP_VERSION = "0.2.0"
 
 # Prevent huggingface_hub Xet protocol from bypassing domestic mirrors (hf-mirror.com).
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
@@ -61,6 +61,8 @@ def _bundle_search_roots() -> list[Path]:
     if getattr(sys, "frozen", False):
         exe_parent = Path(sys.executable).resolve().parent
         roots.append(exe_parent)
+        roots.append((exe_parent / "_internal").resolve())
+        roots.append(exe_parent.parent.resolve())
         roots.append((exe_parent.parent / "Resources").resolve())
         roots.append((exe_parent.parent / "Frameworks").resolve())
     else:
@@ -438,6 +440,16 @@ def _stop_uvicorn(server: Any, thread: threading.Thread, *, timeout_sec: float =
     thread.join(timeout=timeout_sec)
 
 
+def _resolve_host_pid() -> int | None:
+    """Return valid outer host app PID from ``LIVE_CUT_HOST_PID`` (> 1 and != self), or None."""
+    raw = os.environ.get("LIVE_CUT_HOST_PID", "").strip()
+    if raw and raw.isascii() and raw.isdigit():
+        pid = int(raw)
+        if pid > 1 and pid != os.getpid():
+            return pid
+    return None
+
+
 def _run_headless(
     server: Any,
     thread: threading.Thread,
@@ -452,6 +464,11 @@ def _run_headless(
         log.info("Headless shutdown requested; stopping uvicorn")
         stop_event.set()
         server.should_exit = True
+        host_pid = _resolve_host_pid()
+        if host_pid is not None:
+            log.info("Signaling outer host app PID %d with SIGTERM", host_pid)
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.kill(host_pid, signal.SIGTERM)
 
     def _on_signal(signum: int, _frame: Any) -> None:
         log.info("Received signal %d in headless mode; initiating graceful shutdown", signum)

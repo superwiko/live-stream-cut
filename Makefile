@@ -1,5 +1,5 @@
 SHELL := /bin/zsh
-.PHONY: install install-asr dev dev-sim test dmg dmg-fast
+.PHONY: install install-desktop install-asr dev dev-sim dev-electron test dmg dmg-fast
 
 VENV := backend/.venv
 PYTHON := $(VENV)/bin/python
@@ -21,6 +21,10 @@ install:
 		$(PYTHON) -m pip install -r backend/requirements.txt $(DEV_PKGS); \
 	fi
 	cd frontend && npm install
+	cd desktop && npm install
+
+install-desktop:
+	cd desktop && npm install
 
 install-asr:
 	@echo "installing optional local ASR deps from backend/requirements-asr.txt"
@@ -43,6 +47,17 @@ dev-sim:
 	(cd backend && LIVE_CUT_MODE=sim LIVE_CUT_PORT=8791 LIVE_CUT_DATA_DIR=~/.live-stream-cut-sim LIVE_CUT_UPDATE_REPO=superwiko/live-stream-cut ../${UVICORN} app.main:app --host 127.0.0.1 --port 8791 --reload --reload-dir app --timeout-graceful-shutdown 3) & \
 	(cd frontend && LIVE_CUT_API_PORT=8791 npx vite --host 127.0.0.1 --port 5175) & \
 	wait
+
+dev-electron:
+	@if [ ! -x desktop/node_modules/.bin/electron ]; then \
+		echo "ERROR: desktop dependencies missing. Run 'make install-desktop' first." >&2; \
+		exit 1; \
+	fi
+	@pids=$$(lsof -tiTCP:8791 -tiTCP:5175 -sTCP:LISTEN,CLOSED 2>/dev/null); if [ -n "$$pids" ]; then kill -9 $$pids 2>/dev/null || true; sleep 0.3; fi
+	@trap 'trap - INT TERM EXIT; kill 0 2>/dev/null || true; wait 2>/dev/null || true' INT TERM EXIT; \
+	(cd backend && LIVE_CUT_MODE=real LIVE_CUT_PORT=8791 LIVE_CUT_DATA_DIR=~/.live-stream-cut-dev LIVE_CUT_UPDATE_REPO=superwiko/live-stream-cut ../${UVICORN} app.main:app --host 127.0.0.1 --port 8791 --reload --reload-dir app --timeout-graceful-shutdown 3) & \
+	(cd frontend && LIVE_CUT_API_PORT=8791 npx vite --host 127.0.0.1 --port 5175) & \
+	(cd desktop && LIVE_CUT_DEV_URL=http://127.0.0.1:5175 LIVE_CUT_API_URL=http://127.0.0.1:8791 LIVE_CUT_DATA_DIR=~/.live-stream-cut-dev ./node_modules/.bin/electron .)
 
 test:
 	cd backend && ../${RUFF} check app tests

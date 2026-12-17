@@ -11,6 +11,7 @@ import {
   Sparkles,
 } from "lucide-react";
 
+import { translate, useI18n } from "@/i18n";
 import { api, ApiError } from "@/lib/api";
 import { cn } from "@/lib/format";
 import { toast } from "@/store/useToastStore";
@@ -118,7 +119,7 @@ async function copyTextToClipboard(text: string): Promise<void> {
   const ok = document.execCommand("copy");
   document.body.removeChild(textarea);
   if (!ok) {
-    throw new Error("复制失败");
+    throw new Error(translate("subtitles.copyFailed"));
   }
 }
 
@@ -137,6 +138,7 @@ export function SubtitlePanel({
   onSeek,
   className,
 }: SubtitlePanelProps) {
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const [triggering, setTriggering] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -181,14 +183,14 @@ export function SubtitlePanel({
         await target.onTriggerTranscribe();
       } else if (target.kind === "clip") {
         await api.clips.transcribe(target.id);
-        toast.info("正在生成切片字幕，完成后会自动显示");
+        toast.info(t("subtitles.toast.clipGenerating"));
       } else {
         await api.sessions.transcribe(target.id);
-        toast.info("正在生成整场字幕，完成后会自动显示");
+        toast.info(t("subtitles.toast.sessionGenerating"));
       }
       await queryClient.invalidateQueries({ queryKey: ["subtitles", target.kind, target.id] });
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.detail : "生成字幕失败");
+      toast.error(err instanceof ApiError ? err.detail : t("subtitles.error.generateFailed"));
     } finally {
       setTriggering(false);
     }
@@ -200,11 +202,11 @@ export function SubtitlePanel({
     try {
       await copyTextToClipboard(fullText);
       setCopied(true);
-      toast.success("已复制字幕全文到剪贴板");
+      toast.success(t("subtitles.toast.copied"));
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
     } catch {
-      toast.error("复制到剪贴板失败");
+      toast.error(t("subtitles.error.copyFailed"));
     }
   };
 
@@ -222,23 +224,29 @@ export function SubtitlePanel({
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             <Captions className="h-3.5 w-3.5 text-emerald-400" />
-            <span className="text-[12.5px] font-semibold text-white">字幕</span>
+            <span className="text-[12.5px] font-semibold text-white">{t("subtitles.title")}</span>
             {isReady ? (
               <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-emerald-300">
-                {segments.length} 句
+                {segments.length === 1
+                  ? t("subtitles.countOne", { count: segments.length })
+                  : t("subtitles.count", { count: segments.length })}
               </span>
             ) : isBusy ? (
               <span className="inline-flex items-center gap-1 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-200">
                 <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                <span>{effectiveStatus === "queued" ? "排队中" : "生成中"}</span>
+                <span>
+                  {effectiveStatus === "queued"
+                    ? t("subtitles.status.queued")
+                    : t("subtitles.status.running")}
+                </span>
               </span>
             ) : isFailed ? (
               <span className="rounded bg-red-500/20 px-1.5 py-0.5 text-[10.5px] font-medium text-red-200">
-                失败
+                {t("subtitles.status.failed")}
               </span>
             ) : (
               <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10.5px] text-zinc-400">
-                未生成
+                {t("subtitles.status.none")}
               </span>
             )}
           </div>
@@ -265,7 +273,9 @@ export function SubtitlePanel({
             ) : (
               <Sparkles className="h-3 w-3" />
             )}
-            <span>{isReady || isFailed ? "重新生成" : "生成字幕"}</span>
+            <span>
+              {isReady || isFailed ? t("subtitles.regenerate") : t("subtitles.generate")}
+            </span>
           </button>
 
           <button
@@ -280,7 +290,7 @@ export function SubtitlePanel({
             ) : (
               <Copy className="h-3 w-3" />
             )}
-            <span>{copied ? "已复制" : "复制全文"}</span>
+            <span>{copied ? t("subtitles.copied") : t("subtitles.copyAll")}</span>
           </button>
 
           {isReady ? (
@@ -313,7 +323,7 @@ export function SubtitlePanel({
         {detailQuery.isLoading && !detail ? (
           <div className="flex h-full min-h-[180px] flex-col items-center justify-center gap-2 text-center text-[12px] text-zinc-400">
             <Loader2 className="h-5 w-5 animate-spin text-zinc-300" />
-            <span>正在读取字幕信息…</span>
+            <span>{t("subtitles.loading")}</span>
           </div>
         ) : isBusy ? (
           <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-3 px-4 text-center">
@@ -322,10 +332,12 @@ export function SubtitlePanel({
             </div>
             <div>
               <p className="text-[13px] font-medium text-white">
-                {effectiveStatus === "queued" ? "已加入队列，等待生成字幕…" : "正在生成字幕…"}
+                {effectiveStatus === "queued"
+                  ? t("subtitles.queuedTitle")
+                  : t("subtitles.runningTitle")}
               </p>
               <p className="mt-1 text-[11.5px] leading-relaxed text-zinc-400">
-                正在生成字幕，完成后会自动显示。点击任意一句可跳到对应位置。
+                {t("subtitles.runningHint")}
               </p>
             </div>
           </div>
@@ -335,14 +347,14 @@ export function SubtitlePanel({
               <AlertCircle className="h-5 w-5" />
             </div>
             <div className="max-w-xs space-y-1">
-              <p className="text-[13px] font-medium text-red-200">字幕生成失败</p>
+              <p className="text-[13px] font-medium text-red-200">{t("subtitles.failedTitle")}</p>
               {effectiveError ? (
                 <p className="break-words text-[11.5px] leading-relaxed text-zinc-300">
                   {effectiveError}
                 </p>
               ) : null}
               <p className="text-[11.5px] leading-relaxed text-zinc-400">
-                字幕没能生成，可以点「重新生成」再试一次；如果仍然失败，请到「设置 → 自动字幕」检查字幕组件状态。
+                {t("subtitles.failedHint")}
               </p>
             </div>
             <button
@@ -356,7 +368,7 @@ export function SubtitlePanel({
               ) : (
                 <RotateCcw className="h-3.5 w-3.5" />
               )}
-              <span>重新生成</span>
+              <span>{t("subtitles.regenerate")}</span>
             </button>
           </div>
         ) : !isReady ? (
@@ -365,9 +377,9 @@ export function SubtitlePanel({
               <Captions className="h-5 w-5" />
             </div>
             <div className="max-w-xs space-y-1">
-              <p className="text-[13px] font-medium text-white">还没有字幕</p>
+              <p className="text-[13px] font-medium text-white">{t("subtitles.emptyTitle")}</p>
               <p className="text-[11.5px] leading-relaxed text-zinc-400">
-                识别视频里的说话内容，生成带时间轴的字幕（在本机完成）
+                {t("subtitles.emptyDesc")}
               </p>
             </div>
             <button
@@ -382,19 +394,19 @@ export function SubtitlePanel({
               ) : (
                 <Sparkles className="h-3.5 w-3.5" />
               )}
-              <span>生成字幕</span>
+              <span>{t("subtitles.generate")}</span>
             </button>
           </div>
         ) : !hasSegments ? (
           <div className="flex h-full min-h-[180px] flex-col items-center justify-center gap-2 px-4 text-center text-[12px] text-zinc-400">
-            <p className="font-medium text-zinc-200">没有检测到清晰的说话内容</p>
-            <p className="text-[11.5px]">这段视频可能只有背景音乐或静音，可以稍后点「重新生成」重试。</p>
+            <p className="font-medium text-zinc-200">{t("subtitles.noSpeechTitle")}</p>
+            <p className="text-[11.5px]">{t("subtitles.noSpeechDesc")}</p>
           </div>
         ) : (
           <div className="space-y-1.5" data-testid="subtitle-segments-list">
             {onSeek ? (
               <p className="px-1 pb-1 text-[11px] text-zinc-500">
-                点击任意字幕句即可跳转视频至对应时间点播放
+                {t("subtitles.clickToSeekHint")}
               </p>
             ) : null}
             {segments.map((seg) => {

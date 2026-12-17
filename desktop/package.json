@@ -1,0 +1,14 @@
+{
+  "name": "livecut-desktop",
+  "version": "0.2.0",
+  "description": "LiveCut native macOS Electron desktop shell",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "@electron/packager": "^18.3.0",
+    "electron": "^35.0.0"
+  }
+}

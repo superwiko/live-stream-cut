@@ -22,6 +22,7 @@ DEFAULT_ASR_MODEL_NAME = "Qwen3-ASR-1.7B-6bit"
 MAX_ASR_HOTWORDS = 150
 DEFAULT_ASR_HOTWORDS: tuple[str, ...] = ()
 VALID_ASR_PROVIDERS: tuple[str, ...] = ("local_qwen", "cloud_api")
+VALID_UI_LANGUAGES: tuple[str, ...] = ("auto", "zh-CN", "en-US")
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 DEFAULT_PARAMS: dict[str, Any] = {
@@ -42,6 +43,7 @@ DEFAULT_PARAMS: dict[str, Any] = {
     "setup_completed": False,
     "update_repo": "",
     "auto_download_updates": True,
+    "ui_language": "auto",
 }
 
 
@@ -223,6 +225,17 @@ def _validate_param(key: str, value: Any) -> Any:
         if not isinstance(value, bool):
             raise ValueError("auto_download_updates must be a boolean")
         return value
+    if key == "ui_language":
+        if not isinstance(value, str):
+            raise ValueError("ui_language must be one of 'auto', 'zh-CN', 'en-US'")
+        lower = value.strip().lower()
+        if lower == "auto":
+            return "auto"
+        if lower in ("zh", "zh-cn"):
+            return "zh-CN"
+        if lower in ("en", "en-us"):
+            return "en-US"
+        raise ValueError("ui_language must be one of 'auto', 'zh-CN', 'en-US'")
     raise ValueError(f"Unknown parameter key: {key!r}")
 
 
@@ -254,6 +267,8 @@ async def get_all_params(
         result["asr_hotwords"] = list(DEFAULT_ASR_HOTWORDS)
     if result.get("asr_provider") not in VALID_ASR_PROVIDERS:
         result["asr_provider"] = "local_qwen"
+    if result.get("ui_language") not in VALID_UI_LANGUAGES:
+        result["ui_language"] = "auto"
     result["setup_completed"] = bool(result.get("setup_completed", False))
     result["auto_download_updates"] = bool(result.get("auto_download_updates", True))
     raw_repo = str(result.get("update_repo") or "").strip()

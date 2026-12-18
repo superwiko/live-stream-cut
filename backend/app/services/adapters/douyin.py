@@ -402,9 +402,9 @@ def parse_enter_response(
             anchor_name = str(user.get("nickname") or "").strip()
 
     room_id = str(
-        room_obj.get("id_str")
-        or room_obj.get("web_rid")
+        room_obj.get("web_rid")
         or data.get("web_rid")
+        or room_obj.get("id_str")
         or room_obj.get("id")
         or ""
     ).strip()
@@ -1038,6 +1038,7 @@ class DouyinAdapter:
             room_id=canonical_id,
             room_ref=room_ref.strip(),
             room_title=room_title,
+            anchor_name=self._enter_anchor.strip(),
             meta=locked_meta,
             source=source,
             candidates_count=len(ranked),

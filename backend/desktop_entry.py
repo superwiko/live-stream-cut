@@ -21,7 +21,7 @@ from typing import Any
 
 log = logging.getLogger("desktop_entry")
 
-BUNDLED_APP_VERSION = "0.2.0"
+BUNDLED_APP_VERSION = "0.2.1"
 
 # Prevent huggingface_hub Xet protocol from bypassing domestic mirrors (hf-mirror.com).
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")

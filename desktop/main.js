@@ -773,13 +773,20 @@ function stopStatusPolling() {
 // ---------------------------------------------------------------------------
 
 function createMainWindow() {
+  const isMac = process.platform === "darwin";
   const win = new BrowserWindow({
     width: 1360,
     height: 860,
     minWidth: 1024,
     minHeight: 680,
     title: "LiveCut",
-    backgroundColor: "#f8fafc",
+    backgroundColor: "#ffffff",
+    ...(isMac
+      ? {
+          titleBarStyle: "hiddenInset",
+          trafficLightPosition: { x: 14, y: 13 },
+        }
+      : {}),
     show: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
@@ -791,6 +798,19 @@ function createMainWindow() {
   });
 
   uiLoaded = false;
+
+  if (isMac) {
+    win.on("enter-full-screen", () => {
+      if (!win.isDestroyed()) {
+        win.webContents.send("livecut:fullscreen-change", true);
+      }
+    });
+    win.on("leave-full-screen", () => {
+      if (!win.isDestroyed()) {
+        win.webContents.send("livecut:fullscreen-change", false);
+      }
+    });
+  }
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     const safeUrl = validateExternalHttpUrl(url);
@@ -920,6 +940,10 @@ function registerIpcHandlers() {
     }
     await shell.openExternal(safeUrl);
     return true;
+  });
+
+  ipcMain.handle("livecut:get-fullscreen", () => {
+    return Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen());
   });
 }
 

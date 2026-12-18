@@ -1,15 +1,16 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Loader2, RefreshCw } from "lucide-react";
+import { AlertTriangle, ArrowRight, Check, Loader2, RefreshCw } from "lucide-react";
 
-import { Sidebar, type NavTab, type SidebarUpdateBadge } from "@/components/layout/Sidebar";
+import { Sidebar, type NavTab } from "@/components/layout/Sidebar";
 import { BrandLogo } from "@/components/ui/BrandLogo";
 import { ToastViewport } from "@/components/ui/ToastViewport";
-import { ACTIVE_UPDATE_STATES, UpdateModal } from "@/components/update/UpdateModal";
+import { ACTIVE_UPDATE_STATES, formatVersionTag, UpdateModal } from "@/components/update/UpdateModal";
 import { translate, useI18n } from "@/i18n";
 import { api } from "@/lib/api";
+import { cn, formatDurationMs } from "@/lib/format";
 import { consoleWs } from "@/lib/ws";
-import { LibraryPage } from "@/pages/Library/LibraryPage";
+import { LibraryPage, type LibraryTitlebarContext } from "@/pages/Library/LibraryPage";
 import { SettingsPage } from "@/pages/Settings/SettingsPage";
 import { SetupWizard } from "@/pages/Setup/SetupWizard";
 import { StudioPage } from "@/pages/Studio/StudioPage";
@@ -18,6 +19,7 @@ import { toast } from "@/store/useToastStore";
 import type { SetupStatus } from "@/types/api";
 
 const SIDEBAR_COLLAPSED_KEY = "livecut.sidebarCollapsed";
+const CLIP_DRAWER_OPEN_KEY = "livecut.clipDrawerOpen";
 
 export function App() {
   const { t, syncFromServerLanguage } = useI18n();
@@ -30,8 +32,65 @@ export function App() {
       return false;
     }
   });
+  const [clipDrawerOpen, setClipDrawerOpen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(CLIP_DRAWER_OPEN_KEY) !== "false";
+    } catch {
+      return true;
+    }
+  });
   const [manualWizardOpen, setManualWizardOpen] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [isFullScreen, setIsFullScreen] = useState(false);
+  const [settingsSavedFlash, setSettingsSavedFlash] = useState(false);
+  const [libraryContext, setLibraryContext] = useState<LibraryTitlebarContext>({
+    sessionsTotal: 0,
+    selectedTitle: null,
+  });
+
+  const mode = useRecorderStore((s) => s.mode);
+  const connectionState = useRecorderStore((s) => s.connection_state);
+  const recordState = useRecorderStore((s) => s.record_state);
+  const elapsedMs = useRecorderStore((s) => s.elapsed_ms);
+  const roomTitle = useRecorderStore((s) => s.room_title);
+  const roomId = useRecorderStore((s) => s.room_id);
+  const clipCount = useRecorderStore((s) => s.clips.length);
+  const isRecording = recordState === "recording";
+
+  const hasCustomTitlebar = Boolean(window.livecutDesktop?.hasCustomTitlebar);
+  const hasTrafficLights = hasCustomTitlebar && !isFullScreen;
+
+  const handleLibraryContextChange = useCallback((ctx: LibraryTitlebarContext) => {
+    setLibraryContext((prev) =>
+      prev.sessionsTotal === ctx.sessionsTotal && prev.selectedTitle === ctx.selectedTitle
+        ? prev
+        : ctx
+    );
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(CLIP_DRAWER_OPEN_KEY, String(clipDrawerOpen));
+    } catch {
+      // ignore storage errors
+    }
+  }, [clipDrawerOpen]);
+
+  useEffect(() => {
+    const desktop = window.livecutDesktop;
+    if (!desktop?.hasCustomTitlebar) return;
+    let active = true;
+    void desktop.isFullScreen?.().then((val) => {
+      if (active) setIsFullScreen(Boolean(val));
+    });
+    const unsubscribe = desktop.onFullScreenChange?.((val) => {
+      setIsFullScreen(Boolean(val));
+    });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -248,9 +307,18 @@ export function App() {
 
     const handleDesktopShortcut = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (!e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (!e.metaKey || e.ctrlKey || e.shiftKey) return;
 
       const key = e.key.toLowerCase();
+
+      // Option+Cmd+B toggles right clips drawer on Studio tab
+      if (e.altKey) {
+        if ((key === "b" || e.code === "KeyB") && !isEditable(e.target)) {
+          e.preventDefault();
+          setClipDrawerOpen((prev) => !prev);
+        }
+        return;
+      }
 
       if (key === "w") {
         e.preventDefault();
@@ -357,59 +425,314 @@ export function App() {
 
   if (setupQuery.data?.needs_setup || manualWizardOpen) {
     return (
-      <>
-        <SetupWizard
-          initialStatus={setupQuery.data}
-          manualOpen={manualWizardOpen}
-          onDone={() => setManualWizardOpen(false)}
-        />
+      <div className="flex h-screen w-screen flex-col overflow-hidden bg-surface-app text-ink">
+        {hasCustomTitlebar ? (
+          <div className="app-drag-region h-[38px] shrink-0 bg-surface-app" />
+        ) : null}
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <SetupWizard
+            initialStatus={setupQuery.data}
+            manualOpen={manualWizardOpen}
+            onDone={() => setManualWizardOpen(false)}
+          />
+        </div>
         <ToastViewport />
-      </>
+      </div>
     );
   }
 
   const updateStatus = updateStatusQuery.data;
-  const updateBadge: SidebarUpdateBadge | null =
+  const updatePill =
     updateStatus?.state === "ready_to_restart"
       ? {
-          kind: "ready",
+          kind: "ready" as const,
+          label: t("titlebar.update.ready"),
           title: t("app.updateBadge.readyTitle"),
         }
-      : updateStatus?.state === "downloading" || updateStatus?.state === "verifying"
+      : updateStatus?.state === "verifying"
         ? {
-            kind: "downloading",
+            kind: "verifying" as const,
+            label: t("titlebar.update.verifying"),
             title: t("app.updateBadge.downloadingTitle"),
           }
-        : updateStatus?.latest_check?.has_update
+        : updateStatus?.state === "downloading"
           ? {
-              kind: "available",
-              title: updateStatus.latest_check.latest_version
-                ? t("app.updateBadge.availableTitle", {
-                    version: updateStatus.latest_check.latest_version,
-                  })
-                : t("app.updateBadge.availableTitleGeneric"),
+              kind: "downloading" as const,
+              label: t("titlebar.update.downloading", {
+                percent: Math.round(updateStatus.percent ?? 0),
+              }),
+              title: t("app.updateBadge.downloadingTitle"),
             }
-          : null;
+          : updateStatus?.latest_check?.has_update
+            ? {
+                kind: "available" as const,
+                label: updateStatus.latest_check.latest_version
+                  ? t("titlebar.update.available", {
+                      version: formatVersionTag(updateStatus.latest_check.latest_version),
+                    })
+                  : t("titlebar.update.availableGeneric"),
+                title: updateStatus.latest_check.latest_version
+                  ? t("app.updateBadge.availableTitle", {
+                      version: updateStatus.latest_check.latest_version,
+                    })
+                  : t("app.updateBadge.availableTitleGeneric"),
+              }
+            : null;
+
+  const activeRoomLabel = (roomTitle || roomId || "").trim();
+  const isStudioConnected =
+    connectionState === "previewing" || connectionState === "reconnecting";
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-surface-app text-ink">
-      <Sidebar
-        activeTab={activeTab}
-        onSelectTab={setActiveTab}
-        collapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
-        updateBadge={updateBadge}
-        onOpenUpdateModal={() => setUpdateModalOpen(true)}
-      />
-
-      <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
-        {activeTab === "studio" ? (
-          <StudioPage />
-        ) : activeTab === "library" ? (
-          <LibraryPage />
-        ) : (
-          <SettingsPage onOpenUpdateModal={() => setUpdateModalOpen(true)} />
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-surface-app text-ink">
+      {/* Unified 3-zone native macOS titlebar */}
+      <header
+        data-testid="app-titlebar"
+        className={cn(
+          "app-drag-region grid h-[38px] shrink-0 select-none grid-cols-[1fr_auto_1fr] items-center gap-3 border-b border-line bg-surface-panel pr-2.5",
+          hasTrafficLights ? "pl-[78px]" : "pl-2.5"
         )}
+      >
+        {/* Left Zone: Sidebar Toggle + SIM badge */}
+        <div className="app-no-drag flex min-w-0 items-center gap-2 justify-self-start">
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed((v) => !v)}
+            data-testid="btn-sidebar-toggle"
+            title={sidebarCollapsed ? t("sidebar.expand") : t("sidebar.collapse")}
+            aria-label={sidebarCollapsed ? t("sidebar.expand") : t("sidebar.collapse")}
+            aria-pressed={!sidebarCollapsed}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink active:scale-95"
+          >
+            <svg
+              viewBox="0 0 18 18"
+              fill="none"
+              aria-hidden="true"
+              className="h-[15px] w-[15px]"
+            >
+              <rect
+                x="1.75"
+                y="2.75"
+                width="14.5"
+                height="12.5"
+                rx="2.5"
+                stroke="currentColor"
+                strokeWidth="1.5"
+              />
+              {!sidebarCollapsed ? (
+                <path
+                  d="M4.25 3.5H6.5V14.5H4.25C3.28 14.5 2.5 13.72 2.5 12.75V5.25C2.5 4.28 3.28 3.5 4.25 3.5Z"
+                  fill="currentColor"
+                />
+              ) : null}
+              <line
+                x1="6.5"
+                y1="2.75"
+                x2="6.5"
+                y2="15.25"
+                stroke="currentColor"
+                strokeWidth="1.5"
+              />
+            </svg>
+          </button>
+
+          {mode === "sim" ? (
+            <span className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase text-amber-800">
+              SIM
+            </span>
+          ) : null}
+        </div>
+
+        {/* Center Zone: Cross-tab Recording Pill or Contextual Breadcrumb */}
+        <div className="flex min-w-0 max-w-[46vw] items-center justify-center justify-self-center">
+          {isRecording && activeTab !== "studio" ? (
+            <button
+              type="button"
+              data-testid="titlebar-recording-pill"
+              onClick={() => setActiveTab("studio")}
+              title={t("titlebar.returnToStudio")}
+              className="app-no-drag inline-flex max-w-full items-center gap-1.5 rounded-full border border-red-200 bg-red-50 px-2.5 py-0.5 text-[11.5px] font-medium text-red-700 transition-colors hover:bg-red-100"
+            >
+              <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-red-500" />
+              <span className="shrink-0 font-mono font-semibold tabular-nums">
+                REC {formatDurationMs(elapsedMs)}
+              </span>
+              {activeRoomLabel ? (
+                <>
+                  <span className="text-red-300">·</span>
+                  <span className="truncate text-red-800">{activeRoomLabel}</span>
+                </>
+              ) : null}
+            </button>
+          ) : activeTab === "studio" ? (
+            <div className="flex min-w-0 items-center gap-1.5 text-[12px]">
+              {isRecording ? (
+                <>
+                  <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-red-500" />
+                  <span className="shrink-0 font-mono font-semibold tabular-nums text-red-600">
+                    REC {formatDurationMs(elapsedMs)}
+                  </span>
+                </>
+              ) : (
+                <span className="shrink-0 font-medium text-ink-secondary">
+                  {t("sidebar.nav.studio")}
+                </span>
+              )}
+              {(isRecording || isStudioConnected) && activeRoomLabel ? (
+                <>
+                  <span className="shrink-0 text-ink-muted/60">/</span>
+                  <span className="truncate font-medium text-ink" title={activeRoomLabel}>
+                    {activeRoomLabel}
+                  </span>
+                </>
+              ) : null}
+            </div>
+          ) : activeTab === "library" ? (
+            <div className="flex min-w-0 items-center gap-1.5 text-[12px]">
+              <span className="shrink-0 font-medium text-ink-secondary">
+                {t("library.title")}
+              </span>
+              {libraryContext.selectedTitle ? (
+                <>
+                  <span className="shrink-0 text-ink-muted/60">/</span>
+                  <span
+                    className="truncate font-medium text-ink"
+                    title={libraryContext.selectedTitle}
+                  >
+                    {libraryContext.selectedTitle}
+                  </span>
+                </>
+              ) : libraryContext.sessionsTotal > 0 ? (
+                <span className="shrink-0 rounded bg-surface-muted px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-ink-muted">
+                  {libraryContext.sessionsTotal === 1
+                    ? t("library.sessionsCountOne", { count: libraryContext.sessionsTotal })
+                    : t("library.sessionsCount", { count: libraryContext.sessionsTotal })}
+                </span>
+              ) : null}
+            </div>
+          ) : (
+            <div className="flex min-w-0 items-center gap-2 text-[12px]">
+              <span className="font-medium text-ink">{t("settings.title")}</span>
+              {settingsSavedFlash ? (
+                <span
+                  data-testid="indicator-settings-saved"
+                  className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700"
+                >
+                  <Check className="h-3 w-3" />
+                  <span>{t("settings.saved")}</span>
+                </span>
+              ) : null}
+            </div>
+          )}
+        </div>
+
+        {/* Right Zone: Update Pill + Studio Right Clip Drawer Toggle */}
+        <div className="app-no-drag flex min-w-0 items-center gap-1.5 justify-self-end">
+          {updatePill ? (
+            <button
+              type="button"
+              data-testid="titlebar-update-pill"
+              onClick={() => setUpdateModalOpen(true)}
+              title={updatePill.title}
+              className={cn(
+                "inline-flex h-6 shrink-0 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors",
+                updatePill.kind === "ready"
+                  ? "bg-accent text-white shadow-sm hover:bg-accent-hover"
+                  : updatePill.kind === "downloading" || updatePill.kind === "verifying"
+                    ? "bg-sky-50 text-sky-700 ring-1 ring-inset ring-sky-200 hover:bg-sky-100"
+                    : "bg-accent/10 text-accent ring-1 ring-inset ring-accent/25 hover:bg-accent/15"
+              )}
+            >
+              {updatePill.kind === "downloading" || updatePill.kind === "verifying" ? (
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+              ) : null}
+              <span className="whitespace-nowrap">{updatePill.label}</span>
+              {updatePill.kind === "ready" || updatePill.kind === "available" ? (
+                <ArrowRight className="h-3 w-3 shrink-0" />
+              ) : null}
+            </button>
+          ) : null}
+
+          {activeTab === "studio" ? (
+            <button
+              type="button"
+              onClick={() => setClipDrawerOpen((v) => !v)}
+              data-testid="btn-clip-drawer-toggle"
+              title={
+                clipDrawerOpen
+                  ? t("titlebar.toggleClipDrawer.close")
+                  : t("titlebar.toggleClipDrawer.open")
+              }
+              aria-label={
+                clipDrawerOpen
+                  ? t("titlebar.toggleClipDrawer.close")
+                  : t("titlebar.toggleClipDrawer.open")
+              }
+              aria-pressed={clipDrawerOpen}
+              className={cn(
+                "inline-flex h-7 items-center justify-center rounded-full text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink active:scale-95",
+                !clipDrawerOpen && clipCount > 0 ? "gap-1 px-2" : "w-7"
+              )}
+            >
+              {!clipDrawerOpen && clipCount > 0 ? (
+                <span className="font-mono text-[10.5px] font-semibold tabular-nums text-ink-secondary">
+                  {clipCount}
+                </span>
+              ) : null}
+              <svg
+                viewBox="0 0 18 18"
+                fill="none"
+                aria-hidden="true"
+                className="h-[15px] w-[15px] shrink-0"
+              >
+                <rect
+                  x="1.75"
+                  y="2.75"
+                  width="14.5"
+                  height="12.5"
+                  rx="2.5"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                />
+                {clipDrawerOpen ? (
+                  <path
+                    d="M11.5 3.5H13.75C14.72 3.5 15.5 4.28 15.5 5.25V12.75C15.5 13.72 14.72 14.5 13.75 14.5H11.5V3.5Z"
+                    fill="currentColor"
+                  />
+                ) : null}
+                <line
+                  x1="11.5"
+                  y1="2.75"
+                  x2="11.5"
+                  y2="15.25"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                />
+              </svg>
+            </button>
+          ) : null}
+        </div>
+      </header>
+
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <Sidebar
+          activeTab={activeTab}
+          onSelectTab={setActiveTab}
+          collapsed={sidebarCollapsed}
+        />
+
+        <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
+          {activeTab === "studio" ? (
+            <StudioPage clipDrawerOpen={clipDrawerOpen} />
+          ) : activeTab === "library" ? (
+            <LibraryPage onContextChange={handleLibraryContextChange} />
+          ) : (
+            <SettingsPage
+              onOpenUpdateModal={() => setUpdateModalOpen(true)}
+              onSavedFlashChange={setSettingsSavedFlash}
+            />
+          )}
+        </div>
       </div>
 
       <UpdateModal

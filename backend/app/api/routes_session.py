@@ -7,13 +7,14 @@ import logging
 import platform
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from app.repositories import clips_repo, sessions_repo
 from app.schemas.models import (
     ClipModel,
     ConnectRequest,
     ConnectResponse,
+    MarkModel,
     OkResponse,
     PurgeRawResponse,
     RawPartModel,
@@ -22,12 +23,16 @@ from app.schemas.models import (
     RecordStopResponse,
     ResetCursorResponse,
     SessionDetailModel,
+    SessionFilmstripResponseModel,
+    SessionMarkCreateRequest,
+    SessionPreviewInfoModel,
     SessionSnapshotModel,
     SessionSummaryModel,
     SubtitleDetailModel,
     SubtitleFormat,
 )
 from app.services.adapters.base import LiveEndedError, StreamDiscoveryError
+from app.services.media.preview import PreviewMediaError
 from app.services.recorder.runtime import (
     ClipTooShortError,
     InsufficientDiskSpaceError,
@@ -113,6 +118,21 @@ async def reset_cursor(request: Request) -> ResetCursorResponse:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@router.post("/session/mark", response_model=MarkModel)
+async def create_active_session_mark(
+    request: Request,
+    body: SessionMarkCreateRequest | None = Body(default=None),
+) -> MarkModel:
+    rt: RecordRuntime = request.app.state.runtime
+    ts_ms = body.ts_ms if body is not None else None
+    try:
+        return await rt.add_mark(session_id=None, ts_ms=ts_ms)
+    except (ClipTooShortError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RecorderStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.get("/sessions", response_model=list[SessionSummaryModel])
 async def list_sessions(
     request: Request,
@@ -129,15 +149,147 @@ async def list_sessions(
 @router.get("/sessions/{session_id}", response_model=SessionDetailModel)
 async def get_session_detail(session_id: str, request: Request) -> SessionDetailModel:
     conn = request.app.state.db.conn
+    rt: RecordRuntime = request.app.state.runtime
     session = await sessions_repo.get_session(conn, session_id)
     if session is None:
         raise HTTPException(status_code=404, detail=f"未找到录制场次 {session_id}")
     parts = await sessions_repo.list_raw_parts(conn, session_id)
     clips = await clips_repo.list_clips(conn, session_id)
+    marks = await rt.list_session_marks(session_id)
     return SessionDetailModel(
         **session,
         raw_parts=[RawPartModel.model_validate(p) for p in parts],
         clips=[ClipModel.model_validate(c) for c in clips],
+        marks=marks,
+    )
+
+
+@router.post("/sessions/{session_id}/marks", response_model=MarkModel)
+async def create_session_mark(
+    session_id: str,
+    request: Request,
+    body: SessionMarkCreateRequest | None = Body(default=None),
+) -> MarkModel:
+    rt: RecordRuntime = request.app.state.runtime
+    ts_ms = body.ts_ms if body is not None else None
+    try:
+        return await rt.add_mark(session_id=session_id, ts_ms=ts_ms)
+    except (ClipTooShortError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RecorderStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.delete("/sessions/{session_id}/marks/{mark_id}", response_model=OkResponse)
+async def delete_session_mark(
+    session_id: str,
+    mark_id: str,
+    request: Request,
+) -> OkResponse:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        await rt.delete_mark(session_id, mark_id)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RecorderStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return OkResponse(ok=True)
+
+
+@router.post("/sessions/{session_id}/preview/prepare", response_model=SessionPreviewInfoModel)
+async def prepare_session_preview(
+    session_id: str,
+    request: Request,
+) -> SessionPreviewInfoModel:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        return await rt.prepare_session_preview(session_id)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except PreviewMediaError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.get("/sessions/{session_id}/preview/media")
+async def get_session_preview_media(session_id: str, request: Request) -> FileResponse:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        mp4_path = await rt.resolve_session_preview_media(session_id)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except PreviewMediaError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    return FileResponse(path=mp4_path, media_type="video/mp4")
+
+
+@router.get(
+    "/sessions/{session_id}/preview/filmstrip",
+    response_model=SessionFilmstripResponseModel,
+)
+async def get_session_preview_filmstrip(
+    session_id: str,
+    request: Request,
+    count: int = Query(default=16, ge=4, le=32),
+) -> SessionFilmstripResponseModel:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        return await rt.get_session_filmstrip(session_id, count=count)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except PreviewMediaError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.get("/sessions/{session_id}/preview/thumbs/{file_name}")
+async def get_session_preview_thumb(
+    session_id: str,
+    file_name: str,
+    request: Request,
+) -> FileResponse:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        thumb_path = await rt.resolve_session_preview_thumb(session_id, file_name)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    return FileResponse(
+        path=thumb_path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@router.get("/sessions/{session_id}/preview/frame")
+async def get_session_preview_frame(
+    session_id: str,
+    request: Request,
+    ts_ms: int = Query(ge=0),
+) -> Response:
+    rt: RecordRuntime = request.app.state.runtime
+    try:
+        jpeg_bytes = await rt.extract_session_preview_frame(session_id, ts_ms=ts_ms)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PathSecurityError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except PreviewMediaError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    return Response(
+        content=jpeg_bytes,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store"},
     )
 
 

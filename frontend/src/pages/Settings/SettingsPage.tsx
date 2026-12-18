@@ -11,7 +11,6 @@ import {
   AlertTriangle,
   ArrowUpCircle,
   Captions,
-  Check,
   CheckCircle2,
   ChevronDown,
   Download,
@@ -22,7 +21,6 @@ import {
   Loader2,
   RefreshCw,
   RotateCcw,
-  Settings as SettingsIcon,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -149,8 +147,10 @@ function buildFormFromSettings(d: Settings): SettingsFormState {
 
 export function SettingsPage({
   onOpenUpdateModal,
+  onSavedFlashChange,
 }: {
   onOpenUpdateModal?: () => void;
+  onSavedFlashChange?: (visible: boolean) => void;
 } = {}) {
   const { t, languageSetting, setLanguageSetting, syncFromServerLanguage } = useI18n();
   const queryClient = useQueryClient();
@@ -670,36 +670,13 @@ export function SettingsPage({
     }
   }, [isModelDownloading, hasInstalledAsrArtifacts]);
 
-  const showSimBadge = selfCheck?.mode === "sim";
+  useEffect(() => {
+    onSavedFlashChange?.(savedFlash);
+    return () => onSavedFlashChange?.(false);
+  }, [savedFlash, onSavedFlashChange]);
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface-app">
-      {/* Header */}
-      <header className="flex h-[52px] shrink-0 items-center justify-between border-b border-line bg-surface-panel px-5">
-        <div className="flex items-center gap-2.5">
-          <SettingsIcon className="h-4 w-4 text-ink-secondary" />
-          <h1 className="text-[14.5px] font-semibold text-ink">{t("settings.title")}</h1>
-        </div>
-
-        <div className="flex items-center gap-2">
-          {savedFlash ? (
-            <span
-              data-testid="indicator-settings-saved"
-              className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11.5px] font-medium text-emerald-700 transition-opacity"
-            >
-              <Check className="h-3 w-3" />
-              <span>{t("settings.saved")}</span>
-            </span>
-          ) : null}
-
-          {showSimBadge ? (
-            <span className="inline-flex items-center rounded-full bg-surface-muted px-2.5 py-0.5 text-[11.5px] font-medium text-ink-secondary">
-              {t("settings.simMode")}
-            </span>
-          ) : null}
-        </div>
-      </header>
-
       {/* Main Scroll Area */}
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         <div className="mx-auto max-w-4xl space-y-5">

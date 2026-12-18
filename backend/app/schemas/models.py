@@ -33,7 +33,8 @@ UpdateInstallState = Literal[
 ]
 UpdateKind = Literal["patch", "dmg"]
 AsrProvider = Literal["local_qwen", "cloud_api"]
-MarkKind = Literal["cut", "skip"]
+MarkKind = Literal["cut", "skip", "mark"]
+PreviewStatus = Literal["ready", "recording_live", "unavailable"]
 UiLanguage = Literal["auto", "zh-CN", "en-US"]
 
 
@@ -165,6 +166,37 @@ class SessionSummaryModel(BaseModel):
 class SessionDetailModel(SessionSummaryModel):
     raw_parts: list[RawPartModel] = Field(default_factory=list)
     clips: list[ClipModel] = Field(default_factory=list)
+    marks: list[MarkModel] = Field(default_factory=list)
+
+
+class SessionMarkCreateRequest(BaseModel):
+    ts_ms: int | None = Field(default=None, ge=0)
+
+
+class SessionPreviewInfoModel(BaseModel):
+    session_id: str
+    duration_ms: int
+    orientation: Orientation
+    width: int
+    height: int
+    is_recording: bool
+    raw_purged: bool
+    has_preview_video: bool
+    preview_video_url: str | None = None
+    preview_status: PreviewStatus
+
+
+class FilmstripThumbModel(BaseModel):
+    index: int
+    ts_ms: int
+    url: str
+
+
+class SessionFilmstripResponseModel(BaseModel):
+    session_id: str
+    duration_ms: int
+    count: int
+    thumbs: list[FilmstripThumbModel] = Field(default_factory=list)
 
 
 class ConnectRequest(BaseModel):

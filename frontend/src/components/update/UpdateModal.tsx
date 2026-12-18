@@ -24,7 +24,7 @@ import type {
   UpdateInstallStatusModel,
 } from "@/types/api";
 
-export const FALLBACK_APP_VERSION = "0.2.0";
+export const FALLBACK_APP_VERSION = "0.2.1";
 
 export const ACTIVE_UPDATE_STATES = new Set<UpdateInstallState>([
   "downloading",
@@ -280,7 +280,7 @@ export function UpdateModal({ open, updateStatus, onClose }: UpdateModalProps) {
             </div>
             <div
               data-testid="update-release-notes"
-              className="mt-1.5 max-h-52 overflow-y-auto whitespace-pre-wrap rounded-xl border border-line bg-surface-elevated/70 p-3.5 text-[12px] leading-relaxed text-ink-secondary"
+              className="mt-1.5 max-h-52 overflow-y-auto whitespace-pre-wrap break-words rounded-xl border border-line bg-surface-elevated/70 p-3.5 text-[12px] leading-relaxed text-ink-secondary"
             >
               {latestCheck?.release_notes?.trim() || t("update.defaultNotes")}
             </div>

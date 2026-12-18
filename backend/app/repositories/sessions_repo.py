@@ -122,6 +122,17 @@ def _part_row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
     }
 
 
+def _mark_row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
+    return {
+        "id": str(row["id"]),
+        "session_id": str(row["session_id"]),
+        "kind": str(row["kind"]),
+        "ts_ms": int(row["ts_ms"]),
+        "clip_id": str(row["clip_id"]) if row["clip_id"] is not None else None,
+        "created_at": str(row["created_at"]),
+    }
+
+
 async def create_session(
     conn: aiosqlite.Connection,
     *,
@@ -422,9 +433,78 @@ async def update_raw_part(
 
 
 async def delete_session(conn: aiosqlite.Connection, session_id: str) -> bool:
-    """Delete a ``record_sessions`` row (cascades to ``raw_parts`` and ``clips``)."""
+    """Delete a ``record_sessions`` row (cascades to raw parts, clips, and marks)."""
     async with transaction(conn):
         cur = await conn.execute("DELETE FROM record_sessions WHERE id = ?", (session_id,))
+        return cur.rowcount > 0
+
+
+async def list_session_marks(
+    conn: aiosqlite.Connection,
+    session_id: str,
+) -> list[dict[str, Any]]:
+    """List persisted marks for ``session_id`` ordered by ``ts_ms ASC, created_at ASC``."""
+    async with conn.execute(
+        """
+        SELECT * FROM session_marks
+        WHERE session_id = ?
+        ORDER BY ts_ms ASC, created_at ASC, id ASC
+        """,
+        (session_id,),
+    ) as cursor:
+        rows = await cursor.fetchall()
+    return [_mark_row_to_dict(r) for r in rows]
+
+
+async def get_session_mark(
+    conn: aiosqlite.Connection,
+    mark_id: str,
+) -> dict[str, Any] | None:
+    """Fetch a single persisted session mark by ID."""
+    async with conn.execute("SELECT * FROM session_marks WHERE id = ?", (mark_id,)) as cursor:
+        row = await cursor.fetchone()
+    return _mark_row_to_dict(row) if row is not None else None
+
+
+async def create_session_mark(
+    conn: aiosqlite.Connection,
+    *,
+    session_id: str,
+    kind: str,
+    ts_ms: int,
+    clip_id: str | None = None,
+    mark_id: str | None = None,
+    clock: Clock | None = None,
+) -> dict[str, Any]:
+    """Insert a persisted ``session_marks`` row."""
+    mid = mark_id or new_id("mrk")
+    now_iso = format_utc_iso((clock or get_clock()).now(), with_ms=True)
+    clamped_ts = max(0, int(ts_ms))
+    async with transaction(conn):
+        await conn.execute(
+            """
+            INSERT INTO session_marks (
+              id, session_id, kind, ts_ms, clip_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (mid, session_id, kind, clamped_ts, clip_id, now_iso),
+        )
+    mark = await get_session_mark(conn, mid)
+    assert mark is not None
+    return mark
+
+
+async def delete_session_mark(
+    conn: aiosqlite.Connection,
+    session_id: str,
+    mark_id: str,
+) -> bool:
+    """Delete a ``session_marks`` row scoped to ``session_id``."""
+    async with transaction(conn):
+        cur = await conn.execute(
+            "DELETE FROM session_marks WHERE id = ? AND session_id = ?",
+            (mark_id, session_id),
+        )
         return cur.rowcount > 0
 
 

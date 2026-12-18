@@ -516,9 +516,9 @@ def test_close_ui_windows_targets_only_dedicated_profile(
     assert killed == [(55001, signal.SIGTERM)]
 
 
-def test_app_version_bumped_to_0_2_0() -> None:
-    assert AppConfig().app_version == "0.2.0"
-    assert desktop_entry.BUNDLED_APP_VERSION == "0.2.0"
+def test_app_version_bumped_to_0_2_1() -> None:
+    assert AppConfig().app_version == "0.2.1"
+    assert desktop_entry.BUNDLED_APP_VERSION == "0.2.1"
 
 
 def test_macos_dock_reopen_hook_triggers_callback() -> None:

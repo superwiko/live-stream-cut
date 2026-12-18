@@ -25,7 +25,7 @@ FFMPEG_BUNDLE_DIR = SPEC_DIR / "build" / "ffmpeg_bundle"
 LICENSE_PATH = REPO_ROOT / "LICENSE"
 THIRD_PARTY_NOTICES_PATH = REPO_ROOT / "THIRD_PARTY_NOTICES.md"
 
-APP_VERSION = os.environ.get("LIVE_CUT_VERSION", "0.2.0").strip() or "0.2.0"
+APP_VERSION = os.environ.get("LIVE_CUT_VERSION", "0.2.1").strip() or "0.2.1"
 
 if not (FRONTEND_DIST / "index.html").is_file():
     raise SystemExit(f"ERROR: frontend dist missing at {FRONTEND_DIST} (run npm run build first)")

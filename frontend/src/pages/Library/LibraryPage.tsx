@@ -63,7 +63,16 @@ const QUALITY_LABEL_KEYS: Record<string, I18nKey> = {
   SNIFFED: "quality.sniffed",
 };
 
-export function LibraryPage() {
+export interface LibraryTitlebarContext {
+  sessionsTotal: number;
+  selectedTitle: string | null;
+}
+
+export function LibraryPage({
+  onContextChange,
+}: {
+  onContextChange?: (ctx: LibraryTitlebarContext) => void;
+} = {}) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
 
@@ -398,6 +407,21 @@ export function LibraryPage() {
   };
   const detailQualityLabel = formatQualityLabel(detail?.quality_label);
   const sessionsTotal = sessionsQuery.data?.length ?? 0;
+  const selectedSessionSummary = useMemo(
+    () => (sessionsQuery.data ?? []).find((s) => s.id === selectedSessionId) ?? null,
+    [sessionsQuery.data, selectedSessionId]
+  );
+  const selectedTitle =
+    detail?.room_title ||
+    detail?.room_id ||
+    selectedSessionSummary?.room_title ||
+    selectedSessionSummary?.room_id ||
+    null;
+
+  useEffect(() => {
+    onContextChange?.({ sessionsTotal, selectedTitle });
+  }, [onContextChange, sessionsTotal, selectedTitle]);
+
   const fullSessionDirPath =
     detail && detail.base_dir
       ? `${detail.base_dir.replace(/\/+$/, "")}/${detail.dir_rel_path}`
@@ -408,19 +432,6 @@ export function LibraryPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface-app">
-      {/* Header */}
-      <header className="flex h-[52px] shrink-0 items-center justify-between border-b border-line bg-surface-panel px-5">
-        <div className="flex items-center gap-2.5">
-          <FolderKanban className="h-4 w-4 text-ink-secondary" />
-          <h1 className="text-[14.5px] font-semibold text-ink">{t("library.title")}</h1>
-          <span className="rounded-md bg-surface-muted px-2 py-0.5 font-mono text-[11.5px] tabular-nums text-ink-secondary">
-            {sessionsTotal === 1
-              ? t("library.sessionsCountOne", { count: sessionsTotal })
-              : t("library.sessionsCount", { count: sessionsTotal })}
-          </span>
-        </div>
-      </header>
-
       {/* Split Content */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left: Sessions List */}
@@ -1345,8 +1356,16 @@ export function LibraryPage() {
       <RecutModal
         clip={recuttingClip}
         sessionDurationMs={detail?.duration_ms ?? 0}
+        orientation={detail?.orientation ?? "landscape"}
+        sessionMarks={detail?.marks}
+        isRecording={detail?.status === "recording"}
         onClose={() => setRecuttingClipId(null)}
         onSuccess={handleRecutSuccess}
+        onMarksChanged={() => {
+          if (detail) {
+            void queryClient.invalidateQueries({ queryKey: ["session-detail", detail.id] });
+          }
+        }}
       />
     </div>
   );

@@ -8,6 +8,7 @@ import type {
   ClipUpdateRequest,
   ConnectRequest,
   ConnectResponse,
+  Mark,
   OkResponse,
   OpenExternalRequest,
   PickDirectoryRequest,
@@ -20,6 +21,8 @@ import type {
   SavedRoom,
   SelfCheckResponse,
   SessionDetail,
+  SessionFilmstripResponse,
+  SessionPreviewInfo,
   SessionSnapshot,
   SessionSummary,
   Settings,
@@ -136,6 +139,12 @@ export const api = {
         method: "POST",
       });
     },
+    addMark(tsMs?: number): Promise<Mark> {
+      return request<Mark>("/api/session/mark", {
+        method: "POST",
+        ...(tsMs !== undefined ? { body: JSON.stringify({ ts_ms: Math.round(tsMs) }) } : {}),
+      });
+    },
   },
 
   sessions: {
@@ -194,6 +203,45 @@ export const api = {
       return request<OkResponse>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
         method: "DELETE",
       });
+    },
+    addMark(sessionId: string, tsMs: number): Promise<Mark> {
+      return request<Mark>(`/api/sessions/${encodeURIComponent(sessionId)}/marks`, {
+        method: "POST",
+        body: JSON.stringify({ ts_ms: Math.round(tsMs) }),
+      });
+    },
+    deleteMark(sessionId: string, markId: string): Promise<OkResponse> {
+      return request<OkResponse>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/marks/${encodeURIComponent(markId)}`,
+        {
+          method: "DELETE",
+        }
+      );
+    },
+    preparePreview(sessionId: string): Promise<SessionPreviewInfo> {
+      return request<SessionPreviewInfo>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/preview/prepare`,
+        {
+          method: "POST",
+        }
+      );
+    },
+    getFilmstrip(sessionId: string, count = 16): Promise<SessionFilmstripResponse> {
+      const qs = new URLSearchParams({ count: String(Math.round(count)) });
+      return request<SessionFilmstripResponse>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/preview/filmstrip?${qs.toString()}`
+      );
+    },
+    previewMediaUrl(sessionId: string, version?: string | number): string {
+      const base = `/api/sessions/${encodeURIComponent(sessionId)}/preview/media`;
+      if (version !== undefined && version !== "") {
+        return `${base}?v=${encodeURIComponent(String(version))}`;
+      }
+      return base;
+    },
+    previewFrameUrl(sessionId: string, tsMs: number): string {
+      const safeTs = Math.max(0, Math.round(tsMs));
+      return `/api/sessions/${encodeURIComponent(sessionId)}/preview/frame?ts_ms=${safeTs}`;
     },
   },
 

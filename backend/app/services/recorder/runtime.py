@@ -39,14 +39,18 @@ from app.schemas.models import (
     ClipModel,
     ConnectionState,
     ConnectResponse,
+    FilmstripThumbModel,
     GapModel,
     MarkModel,
     MasterExportStatus,
+    Orientation,
     PurgeRawResponse,
     RecordStartResponse,
     RecordState,
     RecordStopResponse,
     ResetCursorResponse,
+    SessionFilmstripResponseModel,
+    SessionPreviewInfoModel,
     SessionSnapshotModel,
     SessionSummaryModel,
     SliceMode,
@@ -71,6 +75,13 @@ from app.services.media.flv import FlvParser, FlvTag, StreamHub
 from app.services.media.ingest_pipe import IngestPipe
 from app.services.media.master_writer import FlvMasterWriter
 from app.services.media.model_downloader import AsrModelDownloader
+from app.services.media.preview import (
+    FILMSTRIP_DIR_NAME,
+    PREVIEW_CACHE_DIR_NAME,
+    ensure_preview_mp4,
+    extract_frame_jpeg,
+    generate_filmstrip,
+)
 from app.services.media.slicer import (
     ClipSlicer,
     RawPartSliceInput,
@@ -254,6 +265,8 @@ class RecordRuntime:
 
         self._op_lock = asyncio.Lock()
         self._session_json_lock = asyncio.Lock()
+        self._preview_mp4_locks: dict[str, asyncio.Lock] = {}
+        self._filmstrip_locks: dict[str, asyncio.Lock] = {}
         self._tag_sinks: list[TagSink] = []
         self.add_tag_sink(self.master_writer.on_parsed_tags)
 
@@ -453,6 +466,24 @@ class RecordRuntime:
         ev = ws_console.MarkAddedEvent(mark=mark, cursor_ms=self._cursor_ms)
         self.events.publish("mark_added", ws_console.frame_data(ev))
 
+    def _publish_mark_removed(self, session_id: str, mark_id: str) -> None:
+        ev = ws_console.MarkRemovedEvent(session_id=session_id, mark_id=mark_id)
+        self.events.publish("mark_removed", ws_console.frame_data(ev))
+
+    def _get_preview_mp4_lock(self, session_id: str) -> asyncio.Lock:
+        lock = self._preview_mp4_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._preview_mp4_locks[session_id] = lock
+        return lock
+
+    def _get_filmstrip_lock(self, session_id: str) -> asyncio.Lock:
+        lock = self._filmstrip_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._filmstrip_locks[session_id] = lock
+        return lock
+
     def _publish_clip_updated(self, clip: ClipModel) -> None:
         ev = ws_console.ClipUpdatedEvent(clip=clip)
         self.events.publish("clip_updated", ws_console.frame_data(ev))
@@ -526,7 +557,12 @@ class RecordRuntime:
             last_error=self._last_error,
         )
 
-    async def _write_session_json(self, session_id: str) -> None:
+    async def _write_session_json(
+        self,
+        session_id: str,
+        *,
+        marks_authoritative: bool = False,
+    ) -> None:
         async with self._session_json_lock:
             session = await sessions_repo.get_session(self.conn, session_id)
             if session is None:
@@ -541,16 +577,29 @@ class RecordRuntime:
 
             raw_parts = await sessions_repo.list_raw_parts(self.conn, session_id)
             clips = await clips_repo.list_clips(self.conn, session_id)
+            db_marks = await sessions_repo.list_session_marks(self.conn, session_id)
             json_path = session_dir / "session.json"
 
-            if session_id == self._session_id:
+            existing: dict[str, Any] | None = None
+            if db_marks:
+                marks_data: list[Any] = [
+                    MarkModel.model_validate(m).model_dump(mode="json") for m in db_marks
+                ]
+            elif session_id == self._session_id:
                 marks_data = [m.model_dump(mode="json") for m in self._marks]
-                gaps_data = [g.model_dump(mode="json") for g in self._gaps]
+            elif marks_authoritative:
+                marks_data = []
             else:
                 existing = await asyncio.to_thread(_read_existing_session_json, json_path)
                 raw_marks = existing.get("marks")
-                raw_gaps = existing.get("gaps")
                 marks_data = raw_marks if isinstance(raw_marks, list) else []
+
+            if session_id == self._session_id:
+                gaps_data: list[Any] = [g.model_dump(mode="json") for g in self._gaps]
+            else:
+                if existing is None:
+                    existing = await asyncio.to_thread(_read_existing_session_json, json_path)
+                raw_gaps = existing.get("gaps")
                 gaps_data = raw_gaps if isinstance(raw_gaps, list) else []
 
             payload: dict[str, Any] = {
@@ -734,13 +783,17 @@ class RecordRuntime:
 
         mark: MarkModel | None = None
         if add_mark:
-            mark = MarkModel(
-                id=new_id("mrk"),
+            mark_row = await sessions_repo.create_session_mark(
+                self.conn,
+                session_id=self._session_id,
                 kind="cut",
                 ts_ms=end_ms,
                 clip_id=clip_model.id,
+                clock=self.clock,
             )
+            mark = MarkModel.model_validate(mark_row)
             self._marks.append(mark)
+            self._marks.sort(key=lambda m: (m.ts_ms, m.id))
 
         self._cursor_ms = end_ms
         await self._write_session_json(self._session_id)
@@ -1472,14 +1525,19 @@ class RecordRuntime:
                 self._publish_session_state()
                 raise
 
-            display_name = (room_name or "").strip() or discovered.room_title
+            saved_display_name = (
+                (room_name or "").strip()
+                or discovered.anchor_name.strip()
+                or discovered.room_title.split(" - ", 1)[0].strip()
+                or discovered.room_title
+            )
             saved = await rooms_repo.upsert_room(
                 self.conn,
                 room_id=discovered.room_id,
                 room_ref=discovered.room_ref,
-                name=display_name,
+                name=saved_display_name,
                 platform=discovered.platform,
-                overwrite_name=bool(room_name and room_name.strip()),
+                overwrite_name=bool((room_name or "").strip() or discovered.anchor_name.strip()),
                 clock=self.clock,
             )
 
@@ -1659,18 +1717,154 @@ class RecordRuntime:
             now_ms = self._current_record_ms()
             self._elapsed_ms = max(self._elapsed_ms, now_ms)
 
-            mark = MarkModel(
-                id=new_id("mrk"),
+            mark_row = await sessions_repo.create_session_mark(
+                self.conn,
+                session_id=self._session_id,
                 kind="skip",
                 ts_ms=now_ms,
                 clip_id=None,
+                clock=self.clock,
             )
+            mark = MarkModel.model_validate(mark_row)
             self._marks.append(mark)
+            self._marks.sort(key=lambda m: (m.ts_ms, m.id))
             self._cursor_ms = now_ms
 
             await self._write_session_json(self._session_id)
             self._publish_mark_added(mark)
             return ResetCursorResponse(mark=mark, cursor_ms=self._cursor_ms)
+
+    async def list_session_marks(self, session_id: str) -> list[MarkModel]:
+        """List timeline marks for ``session_id`` with legacy ``session.json`` fallback."""
+        rows = await sessions_repo.list_session_marks(self.conn, session_id)
+        if rows:
+            return [MarkModel.model_validate(r) for r in rows]
+
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            return []
+        try:
+            session_dir = self._resolve_session_dir(session)
+        except PathSecurityError:
+            return []
+        existing = await asyncio.to_thread(
+            _read_existing_session_json, session_dir / "session.json"
+        )
+        raw_marks = existing.get("marks")
+        if not isinstance(raw_marks, list):
+            return []
+        parsed: list[MarkModel] = []
+        for item in raw_marks:
+            with contextlib.suppress(Exception):
+                parsed.append(MarkModel.model_validate(item))
+        parsed.sort(key=lambda m: (m.ts_ms, m.id))
+        return parsed
+
+    @staticmethod
+    def _find_duplicate_manual_mark(
+        rows: Sequence[Mapping[str, Any]],
+        target_ts_ms: int,
+    ) -> MarkModel | None:
+        for row in rows:
+            if str(row["kind"]) == "mark" and abs(int(row["ts_ms"]) - target_ts_ms) <= 200:
+                return MarkModel.model_validate(row)
+        return None
+
+    async def _add_active_mark_unlocked(self, ts_ms: int | None) -> MarkModel:
+        assert self._session_id is not None
+        target_session_id = self._session_id
+        now_ms = self._current_record_ms()
+        self._elapsed_ms = max(self._elapsed_ms, now_ms)
+        max_ts = max(self._elapsed_ms, now_ms)
+        target_ts_ms = now_ms if ts_ms is None else max(0, min(int(ts_ms), max_ts))
+
+        existing_rows = await sessions_repo.list_session_marks(self.conn, target_session_id)
+        dup = self._find_duplicate_manual_mark(existing_rows, target_ts_ms)
+        if dup is not None:
+            return dup
+
+        created = await sessions_repo.create_session_mark(
+            self.conn,
+            session_id=target_session_id,
+            kind="mark",
+            ts_ms=target_ts_ms,
+            clip_id=None,
+            clock=self.clock,
+        )
+        mark = MarkModel.model_validate(created)
+        self._marks.append(mark)
+        self._marks.sort(key=lambda m: (m.ts_ms, m.id))
+        await self._write_session_json(target_session_id)
+        self._publish_mark_added(mark)
+        return mark
+
+    async def add_mark(
+        self,
+        *,
+        session_id: str | None = None,
+        ts_ms: int | None = None,
+    ) -> MarkModel:
+        """Add a manual bookmark mark without moving ``cursor_ms`` (deduplicated within 200ms)."""
+        if session_id is None:
+            async with self._op_lock:
+                if self._record_state != "recording" or self._session_id is None:
+                    raise RecorderStateError("当前未在录制中，无法打点标记")
+                return await self._add_active_mark_unlocked(ts_ms)
+
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
+
+        if self._record_state == "recording" and self._session_id == session_id:
+            async with self._op_lock:
+                if self._record_state == "recording" and self._session_id == session_id:
+                    return await self._add_active_mark_unlocked(ts_ms)
+            session = await sessions_repo.get_session(self.conn, session_id)
+            if session is None:
+                raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
+
+        if ts_ms is None:
+            raise ClipTooShortError("已结束场次打点需要指定时间位置")
+
+        max_ts = max(0, int(session["duration_ms"]))
+        target_ts_ms = max(0, min(int(ts_ms), max_ts))
+        existing_rows = await sessions_repo.list_session_marks(self.conn, session_id)
+        dup = self._find_duplicate_manual_mark(existing_rows, target_ts_ms)
+        if dup is not None:
+            return dup
+
+        created = await sessions_repo.create_session_mark(
+            self.conn,
+            session_id=session_id,
+            kind="mark",
+            ts_ms=target_ts_ms,
+            clip_id=None,
+            clock=self.clock,
+        )
+        mark = MarkModel.model_validate(created)
+        if session_id == self._session_id:
+            self._marks.append(mark)
+            self._marks.sort(key=lambda m: (m.ts_ms, m.id))
+            self._publish_mark_added(mark)
+        await self._write_session_json(session_id)
+        return mark
+
+    async def delete_mark(self, session_id: str, mark_id: str) -> None:
+        """Delete a manual ``mark`` belonging to ``session_id`` (cut/skip marks are protected)."""
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
+        mark = await sessions_repo.get_session_mark(self.conn, mark_id)
+        if mark is None or str(mark["session_id"]) != session_id:
+            raise ResourceNotFoundError(f"未找到标记 {mark_id}")
+        if str(mark["kind"]) != "mark":
+            raise RecorderStateError("仅支持删除手动打点标记")
+
+        await sessions_repo.delete_session_mark(self.conn, session_id, mark_id)
+        if session_id == self._session_id:
+            self._marks = [m for m in self._marks if m.id != mark_id]
+            self._publish_mark_removed(session_id, mark_id)
+        await self._write_session_json(session_id, marks_authoritative=True)
 
     async def stop_record(
         self,
@@ -2350,6 +2544,15 @@ class RecordRuntime:
                         resolved.unlink()
                         removed_files += 1
 
+        preview_cache_dir = session_dir / PREVIEW_CACHE_DIR_NAME
+        async with self._get_preview_mp4_lock(session_id), self._get_filmstrip_lock(session_id):
+            if preview_cache_dir.is_dir():
+                for cache_item in preview_cache_dir.rglob("*"):
+                    if cache_item.is_file():
+                        with contextlib.suppress(OSError):
+                            freed_bytes += cache_item.stat().st_size
+                await asyncio.to_thread(shutil.rmtree, preview_cache_dir, True)
+
         parts = await sessions_repo.list_raw_parts(self.conn, session_id)
         for part in parts:
             await sessions_repo.update_raw_part(self.conn, str(part["id"]), size_bytes=0)
@@ -2506,6 +2709,305 @@ class RecordRuntime:
             raise ResourceNotFoundError(f"整场录像文件不存在：{target.name}")
         return session, target
 
+    async def _flush_active_part_if_recording(self, session_id: str) -> int | None:
+        """Flush ``master_writer`` and sync active raw part stats if ``session_id`` is live."""
+        if self._record_state != "recording" or self._session_id != session_id:
+            return None
+        await self.master_writer.flush()
+        now_ms = self._current_record_ms()
+        self._elapsed_ms = max(self._elapsed_ms, now_ms)
+        if self._active_part_id is not None:
+            flushed_dur = max(
+                self.master_writer.duration_ms,
+                now_ms - self._active_part_logical_start_ms,
+            )
+            await sessions_repo.update_raw_part(
+                self.conn,
+                self._active_part_id,
+                logical_end_ms=self._active_part_logical_start_ms + flushed_dur,
+                duration_ms=flushed_dur,
+                size_bytes=self.master_writer.size_bytes,
+                keyframes_ms=self.master_writer.keyframes_ms,
+            )
+        return now_ms
+
+    def _find_ready_master_mp4(self, session: Mapping[str, Any], session_dir: Path) -> Path | None:
+        mp4_name = session.get("master_mp4_name")
+        if session.get("master_export_status") != "ready" or not mp4_name:
+            return None
+        try:
+            candidate = resolve_safe_subpath(session_dir, str(mp4_name))
+        except PathSecurityError:
+            return None
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        except OSError:
+            return None
+        return None
+
+    async def _resolve_preview_parts(
+        self,
+        session: Mapping[str, Any],
+        session_dir: Path,
+        *,
+        duration_ms: int,
+    ) -> tuple[RawPartSliceInput, ...]:
+        session_id = str(session["id"])
+        if session["raw_purged"]:
+            master_mp4 = self._find_ready_master_mp4(session, session_dir)
+            if master_mp4 is not None:
+                return (
+                    RawPartSliceInput(
+                        part_index=1,
+                        file_path=master_mp4,
+                        logical_start_ms=0,
+                        logical_end_ms=max(0, int(duration_ms)),
+                        keyframes_ms=(),
+                    ),
+                )
+            return ()
+
+        parts = await self._build_slice_parts(session_id, session_dir)
+        valid_parts = tuple(
+            p for p in parts if p.file_path.is_file() and p.file_path.stat().st_size > 0
+        )
+        if valid_parts:
+            return valid_parts
+
+        master_mp4 = self._find_ready_master_mp4(session, session_dir)
+        if master_mp4 is not None:
+            return (
+                RawPartSliceInput(
+                    part_index=1,
+                    file_path=master_mp4,
+                    logical_start_ms=0,
+                    logical_end_ms=max(0, int(duration_ms)),
+                    keyframes_ms=(),
+                ),
+            )
+        return ()
+
+    async def prepare_session_preview(self, session_id: str) -> SessionPreviewInfoModel:
+        """Prepare whole-track MP4 preview (or report live/unavailable status) for a session."""
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
+
+        await self.refresh_settings_cache()
+        session_dir = self._resolve_session_dir(session)
+        is_recording = self._record_state == "recording" and self._session_id == session_id
+        live_now = await self._flush_active_part_if_recording(session_id) if is_recording else None
+        duration_ms = max(0, int(session["duration_ms"]), live_now or 0)
+        orientation: Orientation = (
+            "portrait" if str(session["orientation"]) == "portrait" else "landscape"
+        )
+        width = int(session["width"])
+        height = int(session["height"])
+        raw_purged = bool(session["raw_purged"])
+
+        if is_recording:
+            return SessionPreviewInfoModel(
+                session_id=session_id,
+                duration_ms=duration_ms,
+                orientation=orientation,
+                width=width,
+                height=height,
+                is_recording=True,
+                raw_purged=raw_purged,
+                has_preview_video=False,
+                preview_video_url=None,
+                preview_status="recording_live",
+            )
+
+        master_mp4 = self._find_ready_master_mp4(session, session_dir)
+        if master_mp4 is not None:
+            mtime = int(master_mp4.stat().st_mtime_ns)
+            return SessionPreviewInfoModel(
+                session_id=session_id,
+                duration_ms=duration_ms,
+                orientation=orientation,
+                width=width,
+                height=height,
+                is_recording=False,
+                raw_purged=raw_purged,
+                has_preview_video=True,
+                preview_video_url=f"/api/sessions/{session_id}/preview/media?v={mtime}",
+                preview_status="ready",
+            )
+
+        if raw_purged or not session_dir.is_dir():
+            return SessionPreviewInfoModel(
+                session_id=session_id,
+                duration_ms=duration_ms,
+                orientation=orientation,
+                width=width,
+                height=height,
+                is_recording=False,
+                raw_purged=raw_purged,
+                has_preview_video=False,
+                preview_video_url=None,
+                preview_status="unavailable",
+            )
+
+        parts = await self._build_slice_parts(session_id, session_dir)
+        valid_parts = tuple(
+            p for p in parts if p.file_path.is_file() and p.file_path.stat().st_size > 0
+        )
+        if not valid_parts:
+            return SessionPreviewInfoModel(
+                session_id=session_id,
+                duration_ms=duration_ms,
+                orientation=orientation,
+                width=width,
+                height=height,
+                is_recording=False,
+                raw_purged=raw_purged,
+                has_preview_video=False,
+                preview_video_url=None,
+                preview_status="unavailable",
+            )
+
+        async with self._get_preview_mp4_lock(session_id):
+            preview_mp4 = await ensure_preview_mp4(
+                session_dir=session_dir,
+                parts=valid_parts,
+                video_codec=str(session["video_codec"]),
+                temp_tag=session_id,
+            )
+            mtime = int(preview_mp4.stat().st_mtime_ns)
+
+        return SessionPreviewInfoModel(
+            session_id=session_id,
+            duration_ms=duration_ms,
+            orientation=orientation,
+            width=width,
+            height=height,
+            is_recording=False,
+            raw_purged=raw_purged,
+            has_preview_video=True,
+            preview_video_url=f"/api/sessions/{session_id}/preview/media?v={mtime}",
+            preview_status="ready",
+        )
+
+    async def resolve_session_preview_media(self, session_id: str) -> Path:
+        """Resolve whole-track preview MP4 path (master MP4 or cached ``preview_master.mp4``)."""
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
+
+        await self.refresh_settings_cache()
+        session_dir = self._resolve_session_dir(session)
+
+        master_mp4 = self._find_ready_master_mp4(session, session_dir)
+        if master_mp4 is not None:
+            return master_mp4
+
+        if self._record_state == "recording" and self._session_id == session_id:
+            raise ResourceNotFoundError("录制进行中暂不提供整场预览视频")
+        if session["raw_purged"]:
+            raise ResourceNotFoundError("该场次原始录制文件已清理，无法加载预览视频")
+        if not session_dir.is_dir():
+            raise ResourceNotFoundError(f"场次目录不存在：{session_dir.name}")
+
+        parts = await self._build_slice_parts(session_id, session_dir)
+        valid_parts = tuple(
+            p for p in parts if p.file_path.is_file() and p.file_path.stat().st_size > 0
+        )
+        if not valid_parts:
+            raise ResourceNotFoundError("未找到可用的原始录制文件")
+
+        async with self._get_preview_mp4_lock(session_id):
+            return await ensure_preview_mp4(
+                session_dir=session_dir,
+                parts=valid_parts,
+                video_codec=str(session["video_codec"]),
+                temp_tag=session_id,
+            )
+
+    async def get_session_filmstrip(
+        self,
+        session_id: str,
+        *,
+        count: int = 16,
+    ) -> SessionFilmstripResponseModel:
+        """Return cached or freshly extracted filmstrip thumbnail descriptors for ``session_id``."""
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
+
+        clamped_count = max(4, min(32, int(count)))
+        await self.refresh_settings_cache()
+        session_dir = self._resolve_session_dir(session)
+        live_now = await self._flush_active_part_if_recording(session_id)
+        duration_ms = max(0, int(session["duration_ms"]), live_now or 0)
+
+        parts = await self._resolve_preview_parts(session, session_dir, duration_ms=duration_ms)
+        if not parts:
+            return SessionFilmstripResponseModel(
+                session_id=session_id,
+                duration_ms=duration_ms,
+                count=0,
+                thumbs=[],
+            )
+
+        async with self._get_filmstrip_lock(session_id):
+            entries = await generate_filmstrip(
+                session_dir=session_dir,
+                parts=parts,
+                duration_ms=duration_ms,
+                count=clamped_count,
+            )
+            filmstrip_dir = session_dir / PREVIEW_CACHE_DIR_NAME / FILMSTRIP_DIR_NAME
+            thumbs: list[FilmstripThumbModel] = []
+            for idx, ts_ms, fname in entries:
+                thumb_file = filmstrip_dir / fname
+                try:
+                    mtime = int(thumb_file.stat().st_mtime_ns) if thumb_file.is_file() else 0
+                except OSError:
+                    mtime = 0
+                thumbs.append(
+                    FilmstripThumbModel(
+                        index=idx,
+                        ts_ms=ts_ms,
+                        url=f"/api/sessions/{session_id}/preview/thumbs/{fname}?v={mtime}",
+                    )
+                )
+
+        return SessionFilmstripResponseModel(
+            session_id=session_id,
+            duration_ms=duration_ms,
+            count=len(thumbs),
+            thumbs=thumbs,
+        )
+
+    async def resolve_session_preview_thumb(self, session_id: str, file_name: str) -> Path:
+        """Strictly resolve a filmstrip JPEG file inside ``.preview_cache/filmstrip``."""
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
+        await self.refresh_settings_cache()
+        session_dir = self._resolve_session_dir(session)
+        filmstrip_dir = session_dir / PREVIEW_CACHE_DIR_NAME / FILMSTRIP_DIR_NAME
+        target = resolve_safe_subpath(filmstrip_dir, file_name)
+        if target.suffix.lower() not in (".jpg", ".jpeg") or not target.is_file():
+            raise ResourceNotFoundError(f"缩略图文件不存在：{file_name}")
+        return target
+
+    async def extract_session_preview_frame(self, session_id: str, *, ts_ms: int) -> bytes:
+        """Extract a live or historical JPEG preview frame at logical ``ts_ms``."""
+        session = await sessions_repo.get_session(self.conn, session_id)
+        if session is None:
+            raise ResourceNotFoundError(f"未找到录制场次 {session_id}")
+        await self.refresh_settings_cache()
+        session_dir = self._resolve_session_dir(session)
+        live_now = await self._flush_active_part_if_recording(session_id)
+        duration_ms = max(0, int(session["duration_ms"]), live_now or 0)
+        parts = await self._resolve_preview_parts(session, session_dir, duration_ms=duration_ms)
+        if not parts:
+            raise ResourceNotFoundError("未找到可用的视频文件，无法提取预览帧")
+        return await extract_frame_jpeg(parts=parts, ts_ms=ts_ms)
+
     async def delete_session(self, session_id: str) -> None:
         """Delete a completed session's DB rows (cascade) and its entire on-disk directory."""
         if self._record_state == "recording" and self._session_id == session_id:
@@ -2528,6 +3030,8 @@ class RecordRuntime:
             await asyncio.to_thread(shutil.rmtree, session_dir, True)
 
         await sessions_repo.delete_session(self.conn, session_id)
+        self._preview_mp4_locks.pop(session_id, None)
+        self._filmstrip_locks.pop(session_id, None)
         if self._session_id == session_id:
             self._session_id = None
             self._session_dir = None

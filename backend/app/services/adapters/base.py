@@ -93,6 +93,7 @@ class DiscoveredStream:
     room_title: str
     meta: StreamMeta
     source: IngestSource
+    anchor_name: str = ""
     candidates_count: int = 1
     live_ended: bool = False
 

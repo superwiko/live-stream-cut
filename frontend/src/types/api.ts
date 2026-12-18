@@ -30,15 +30,19 @@ export type UpdateInstallState =
   | "cancelled";
 export type AsrProvider = "local_qwen" | "cloud_api";
 export type UiLanguage = "auto" | "zh-CN" | "en-US";
-export type MarkKind = "cut" | "skip";
+export type MarkKind = "cut" | "skip" | "mark";
+export type PreviewStatus = "ready" | "recording_live" | "unavailable";
 export type AlertLevel = "info" | "warning" | "error";
 
 export interface LiveCutDesktopBridge {
   isElectron: boolean;
   platform: string;
+  hasCustomTitlebar?: boolean;
   setLanguage: (lang: UiLanguage) => void;
   hideWindow: () => void;
   openExternal: (url: string) => Promise<void>;
+  isFullScreen?: () => Promise<boolean>;
+  onFullScreenChange?: (callback: (isFullScreen: boolean) => void) => () => void;
 }
 
 declare global {
@@ -173,6 +177,33 @@ export interface SessionSummary {
 export interface SessionDetail extends SessionSummary {
   raw_parts: RawPart[];
   clips: Clip[];
+  marks: Mark[];
+}
+
+export interface SessionPreviewInfo {
+  session_id: string;
+  duration_ms: number;
+  orientation: Orientation;
+  width: number;
+  height: number;
+  is_recording: boolean;
+  raw_purged: boolean;
+  has_preview_video: boolean;
+  preview_video_url: string | null;
+  preview_status: PreviewStatus;
+}
+
+export interface FilmstripThumb {
+  index: number;
+  ts_ms: number;
+  url: string;
+}
+
+export interface SessionFilmstripResponse {
+  session_id: string;
+  duration_ms: number;
+  count: number;
+  thumbs: FilmstripThumb[];
 }
 
 export interface ConnectRequest {
@@ -491,6 +522,11 @@ export interface MarkAddedEvent {
   cursor_ms: number;
 }
 
+export interface MarkRemovedEvent {
+  session_id: string;
+  mark_id: string;
+}
+
 export interface ClipUpdatedEvent {
   clip: Clip;
 }
@@ -526,6 +562,7 @@ export type WsConsoleFrame =
   | { type: "session_state"; seq: number; ts: string; data: SessionStateEvent }
   | { type: "record_tick"; seq: number; ts: string; data: RecordTickEvent }
   | { type: "mark_added"; seq: number; ts: string; data: MarkAddedEvent }
+  | { type: "mark_removed"; seq: number; ts: string; data: MarkRemovedEvent }
   | { type: "clip_updated"; seq: number; ts: string; data: ClipUpdatedEvent }
   | { type: "session_master_updated"; seq: number; ts: string; data: SessionMasterUpdatedEvent }
   | { type: "subtitle_updated"; seq: number; ts: string; data: SubtitleUpdatedEvent }

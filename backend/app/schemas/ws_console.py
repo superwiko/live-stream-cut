@@ -45,6 +45,11 @@ class MarkAddedEvent(BaseModel):
     cursor_ms: int
 
 
+class MarkRemovedEvent(BaseModel):
+    session_id: str
+    mark_id: str
+
+
 class ClipUpdatedEvent(BaseModel):
     clip: ClipModel
 

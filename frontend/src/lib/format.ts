@@ -15,6 +15,47 @@ export function formatDurationMs(ms: number): string {
   return [hours, minutes, seconds].map((n) => String(n).padStart(2, "0")).join(":");
 }
 
+/** Format milliseconds into HH:MM:SS.d with stable 0.1s precision. */
+export function formatTimecodeTenths(ms: number): string {
+  const safeMs = Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : 0;
+  const totalTenths = Math.floor(safeMs / 100);
+  const tenths = totalTenths % 10;
+  const totalSec = Math.floor(totalTenths / 10);
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  const hhmmss = [hours, minutes, seconds].map((n) => String(n).padStart(2, "0")).join(":");
+  return `${hhmmss}.${tenths}`;
+}
+
+/** Format duration milliseconds into MM:SS.d (or HH:MM:SS.d when >= 1 hour). */
+export function formatShortDurationTenths(ms: number): string {
+  const safeMs = Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : 0;
+  const totalTenths = Math.floor(safeMs / 100);
+  const tenths = totalTenths % 10;
+  const totalSec = Math.floor(totalTenths / 10);
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  if (hours > 0) {
+    return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${tenths}`;
+  }
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${tenths}`;
+}
+
+/** Format timeline ruler tick cleanly (MM:SS or HH:MM:SS). */
+export function formatRulerTickMs(ms: number, showHours: boolean): string {
+  const safeMs = Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : 0;
+  const totalSec = Math.floor(safeMs / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  if (showHours || hours > 0) {
+    return [hours, minutes, seconds].map((n) => String(n).padStart(2, "0")).join(":");
+  }
+  return [minutes, seconds].map((n) => String(n).padStart(2, "0")).join(":");
+}
+
 /** Format bits-per-second into human-readable Mbps / kbps. */
 export function formatBitrate(bps: number): string {
   if (!Number.isFinite(bps) || bps <= 0) return "0 kbps";

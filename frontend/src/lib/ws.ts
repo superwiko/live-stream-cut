@@ -187,6 +187,9 @@ class ConsoleWsClient {
       case "mark_added":
         store.applyMarkAdded(frame.data, frame.seq);
         break;
+      case "mark_removed":
+        store.applyMarkRemoved(frame.data, frame.seq);
+        break;
       case "clip_updated":
         store.applyClipUpdated(frame.data, frame.seq);
         break;

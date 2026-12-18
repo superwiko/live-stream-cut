@@ -40,6 +40,14 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
+.app-drag-region {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
 /* Subtle desktop-grade scrollbars */
 ::-webkit-scrollbar {
   width: 6px;

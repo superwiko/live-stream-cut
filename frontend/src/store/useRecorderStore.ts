@@ -8,6 +8,7 @@ import type {
   Gap,
   Mark,
   MarkAddedEvent,
+  MarkRemovedEvent,
   RecordState,
   RecordTickEvent,
   RunMode,
@@ -62,6 +63,9 @@ export interface RecorderStoreState {
   applySessionState: (ev: SessionStateEvent, seq?: number) => void;
   applyRecordTick: (ev: RecordTickEvent, seq?: number) => void;
   applyMarkAdded: (ev: MarkAddedEvent, seq?: number) => void;
+  applyMarkRemoved: (ev: MarkRemovedEvent, seq?: number) => void;
+  upsertMarkLocal: (mark: Mark) => void;
+  removeMarkLocal: (markId: string) => void;
   applyClipUpdated: (ev: ClipUpdatedEvent, seq?: number) => void;
   applyMasterUpdated: (ev: SessionMasterUpdatedEvent, ts: string, seq?: number) => void;
   applySubtitleUpdated: (ev: SubtitleUpdatedEvent, ts: string, seq?: number) => void;
@@ -79,6 +83,13 @@ function upsertClip(list: Clip[], next: Clip): Clip[] {
   const copy = [...list];
   copy[idx] = next;
   return copy;
+}
+
+function upsertMark(list: Mark[], next: Mark): Mark[] {
+  const idx = list.findIndex((m) => m.id === next.id);
+  const updated =
+    idx === -1 ? [...list, next] : list.map((m, i) => (i === idx ? next : m));
+  return updated.sort((a, b) => a.ts_ms - b.ts_ms);
 }
 
 export const useRecorderStore = create<RecorderStoreState>((set) => ({
@@ -138,7 +149,7 @@ export const useRecorderStore = create<RecorderStoreState>((set) => ({
       bitrate_bps: snapshot.bitrate_bps,
       disk_free_gb: snapshot.disk_free_gb,
       disk_warning: snapshot.disk_warning,
-      marks: snapshot.marks,
+      marks: [...snapshot.marks].sort((a, b) => a.ts_ms - b.ts_ms),
       gaps: snapshot.gaps,
       clips: [...snapshot.clips].sort((a, b) => b.seq_no - a.seq_no),
       last_error: snapshot.last_error,
@@ -196,16 +207,37 @@ export const useRecorderStore = create<RecorderStoreState>((set) => ({
 
   applyMarkAdded: (ev, seq) =>
     set((state) => {
-      const exists = state.marks.some((m) => m.id === ev.mark.id);
       const nextElapsed = Math.max(state.elapsed_ms, ev.cursor_ms, ev.mark.ts_ms);
       return {
         lastSeq: seq !== undefined ? Math.max(state.lastSeq, seq) : state.lastSeq,
         elapsed_ms: nextElapsed,
         cursor_ms: ev.cursor_ms,
         current_segment_ms: Math.max(0, nextElapsed - ev.cursor_ms),
-        marks: exists ? state.marks : [...state.marks, ev.mark],
+        marks: upsertMark(state.marks, ev.mark),
       };
     }),
+
+  applyMarkRemoved: (ev, seq) =>
+    set((state) => {
+      const matchesCurrent = !state.session_id || state.session_id === ev.session_id;
+      return {
+        lastSeq: seq !== undefined ? Math.max(state.lastSeq, seq) : state.lastSeq,
+        marks: matchesCurrent
+          ? state.marks.filter((m) => m.id !== ev.mark_id)
+          : state.marks,
+      };
+    }),
+
+  upsertMarkLocal: (mark) =>
+    set((state) => ({
+      elapsed_ms: Math.max(state.elapsed_ms, mark.ts_ms),
+      marks: upsertMark(state.marks, mark),
+    })),
+
+  removeMarkLocal: (markId) =>
+    set((state) => ({
+      marks: state.marks.filter((m) => m.id !== markId),
+    })),
 
   applyClipUpdated: (ev, seq) =>
     set((state) => {

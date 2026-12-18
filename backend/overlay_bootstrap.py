@@ -19,7 +19,7 @@ from typing import Any
 
 log = logging.getLogger("overlay_bootstrap")
 
-CURRENT_RUNTIME_ABI = "2"
+CURRENT_RUNTIME_ABI = "3"
 _SEMVER_RE = re.compile(r"^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?$")
 
 

@@ -1,17 +1,29 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
-  ChevronDown,
+  Bookmark,
   Circle,
+  Clock,
   Film,
   Flag,
   FolderOpen,
   HardDrive,
   Link2,
   Loader2,
+  Minus,
   Monitor,
   PlugZap,
+  Plus,
   Scissors,
   Smartphone,
   Square,
@@ -21,6 +33,7 @@ import {
 } from "lucide-react";
 
 import { ClipCard } from "@/components/clips/ClipCard";
+import { RecutModal } from "@/components/clips/RecutModal";
 import { AdaptiveLivePlayer } from "@/components/video/AdaptiveLivePlayer";
 import { ClipPlayerModal } from "@/components/video/ClipPlayerModal";
 import { useI18n, type I18nKey } from "@/i18n";
@@ -28,7 +41,7 @@ import { api, ApiError } from "@/lib/api";
 import { cn, formatBitrate, formatDurationMs } from "@/lib/format";
 import { useRecorderStore } from "@/store/useRecorderStore";
 import { toast } from "@/store/useToastStore";
-import type { Clip, SavedRoom } from "@/types/api";
+import type { Clip, Mark, SavedRoom } from "@/types/api";
 
 const QUALITY_LABEL_KEY_MAP: Record<string, I18nKey> = {
   ORIGIN: "quality.origin",
@@ -70,7 +83,15 @@ function isInteractiveButtonOrLink(node: EventTarget | null): boolean {
   return Boolean(node.closest("button, a, [role='button']"));
 }
 
-export function StudioPage() {
+function extractAccountNickname(rawName: string, roomId: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed || trimmed === roomId) return "";
+  const sepIdx = trimmed.indexOf(" - ");
+  const candidate = sepIdx > 0 ? trimmed.slice(0, sepIdx).trim() : trimmed;
+  return candidate === roomId ? "" : candidate;
+}
+
+export function StudioPage({ clipDrawerOpen = true }: { clipDrawerOpen?: boolean } = {}) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
 
@@ -95,19 +116,27 @@ export function StudioPage() {
   const dismissAlert = useRecorderStore((s) => s.dismissAlert);
   const applySnapshot = useRecorderStore((s) => s.applySnapshot);
   const applyMarkAdded = useRecorderStore((s) => s.applyMarkAdded);
+  const removeMarkLocal = useRecorderStore((s) => s.removeMarkLocal);
   const upsertClipLocal = useRecorderStore((s) => s.upsertClipLocal);
   const removeClip = useRecorderStore((s) => s.removeClip);
 
   const [roomInput, setRoomInput] = useState("");
-  const [moreRoomsOpen, setMoreRoomsOpen] = useState(false);
+  const [recentDropdownOpen, setRecentDropdownOpen] = useState(false);
+  const [highlightedRoomIdx, setHighlightedRoomIdx] = useState(-1);
   const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [playingClipId, setPlayingClipId] = useState<string | null>(null);
+  const [recuttingClipId, setRecuttingClipId] = useState<string | null>(null);
+  const [timelineHoverPct, setTimelineHoverPct] = useState<number | null>(null);
+  const [hoveredMarkId, setHoveredMarkId] = useState<string | null>(null);
 
-  const moreRoomsRef = useRef<HTMLDivElement | null>(null);
+  const addressBarWrapRef = useRef<HTMLDivElement | null>(null);
+  const timelineTrackWrapRef = useRef<HTMLDivElement | null>(null);
   const lastCutAtRef = useRef<number>(0);
   const cutInFlightRef = useRef<boolean>(false);
   const resetInFlightRef = useRef<boolean>(false);
+  const lastMarkAtRef = useRef<number>(0);
+  const markInFlightRef = useRef<boolean>(false);
 
   const isConnected = connectionState === "previewing" || connectionState === "reconnecting";
   const isConnecting = connectionState === "connecting";
@@ -120,14 +149,18 @@ export function StudioPage() {
   }, [isRecording, confirmDisconnectOpen]);
 
   useEffect(() => {
-    if (!moreRoomsOpen) return;
+    if (!recentDropdownOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
-      if (moreRoomsRef.current && !moreRoomsRef.current.contains(e.target as Node)) {
-        setMoreRoomsOpen(false);
+      if (addressBarWrapRef.current && !addressBarWrapRef.current.contains(e.target as Node)) {
+        setRecentDropdownOpen(false);
+        setHighlightedRoomIdx(-1);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMoreRoomsOpen(false);
+      if (e.key === "Escape") {
+        setRecentDropdownOpen(false);
+        setHighlightedRoomIdx(-1);
+      }
     };
     window.addEventListener("mousedown", handlePointerDown);
     window.addEventListener("keydown", handleKeyDown);
@@ -135,7 +168,7 @@ export function StudioPage() {
       window.removeEventListener("mousedown", handlePointerDown);
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [moreRoomsOpen]);
+  }, [recentDropdownOpen]);
 
   useEffect(() => {
     if (!confirmDisconnectOpen) return;
@@ -149,6 +182,9 @@ export function StudioPage() {
   }, [confirmDisconnectOpen]);
 
   const playingClip = playingClipId ? clips.find((c) => c.id === playingClipId) ?? null : null;
+  const recuttingClip = recuttingClipId
+    ? clips.find((c) => c.id === recuttingClipId) ?? null
+    : null;
 
   const roomsQuery = useQuery({
     queryKey: ["rooms"],
@@ -180,6 +216,7 @@ export function StudioPage() {
     },
     onSuccess: (snapshot) => {
       setPlayingClipId(null);
+      setRecuttingClipId(null);
       applySnapshot(snapshot);
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       toast.info(t("studio.toast.disconnected"));
@@ -196,6 +233,7 @@ export function StudioPage() {
     },
     onSuccess: (res) => {
       setPlayingClipId(null);
+      setRecuttingClipId(null);
       applySnapshot(res.snapshot);
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       toast.success(t("studio.toast.recordStarted"));
@@ -273,6 +311,36 @@ export function StudioPage() {
     },
   });
 
+  const addMarkMutation = useMutation({
+    mutationFn: (opts?: { sessionId?: string | null; tsMs?: number }) => {
+      const state = useRecorderStore.getState();
+      if (opts?.tsMs !== undefined) {
+        if (state.record_state === "recording") {
+          return api.session.addMark(opts.tsMs);
+        }
+        if (opts.sessionId) {
+          return api.sessions.addMark(opts.sessionId, opts.tsMs);
+        }
+        return api.session.addMark(opts.tsMs);
+      }
+      return api.session.addMark();
+    },
+    onSuccess: (mark) => {
+      const state = useRecorderStore.getState();
+      applyMarkAdded({ mark, cursor_ms: state.cursor_ms });
+      if (state.session_id) {
+        void queryClient.invalidateQueries({ queryKey: ["session-detail", state.session_id] });
+      }
+      toast.success(t("studio.toast.markAdded", { time: formatDurationMs(mark.ts_ms) }));
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.detail : t("studio.error.addMarkFailed"));
+    },
+    onSettled: () => {
+      markInFlightRef.current = false;
+    },
+  });
+
   const openDirMutation = useMutation({
     mutationFn: (sid: string) => api.sessions.openDir(sid),
     onSuccess: () => {
@@ -315,10 +383,60 @@ export function StudioPage() {
     resetCursorMutation.mutate();
   }, [resetCursorMutation]);
 
+  const triggerAddMark = useCallback(() => {
+    const state = useRecorderStore.getState();
+    if (state.record_state !== "recording") return;
+    const now = Date.now();
+    if (markInFlightRef.current || now - lastMarkAtRef.current < 180) return;
+    lastMarkAtRef.current = now;
+    markInFlightRef.current = true;
+    addMarkMutation.mutate(undefined);
+  }, [addMarkMutation]);
+
+  const triggerAddMarkAt = useCallback(
+    (tsMs: number) => {
+      const state = useRecorderStore.getState();
+      if (!state.session_id) return;
+      const now = Date.now();
+      if (markInFlightRef.current || now - lastMarkAtRef.current < 180) return;
+      lastMarkAtRef.current = now;
+      markInFlightRef.current = true;
+      addMarkMutation.mutate({
+        sessionId: state.session_id,
+        tsMs: Math.max(0, Math.round(tsMs)),
+      });
+    },
+    [addMarkMutation]
+  );
+
+  const handleDeleteManualMark = useCallback(
+    async (mark: Mark) => {
+      const sid = useRecorderStore.getState().session_id;
+      if (!sid) return;
+      try {
+        await api.sessions.deleteMark(sid, mark.id);
+        removeMarkLocal(mark.id);
+        setHoveredMarkId((prev) => (prev === mark.id ? null : prev));
+        void queryClient.invalidateQueries({ queryKey: ["session-detail", sid] });
+        toast.info(t("studio.toast.markRemoved"));
+      } catch (err) {
+        toast.error(err instanceof ApiError ? err.detail : t("studio.error.removeMarkFailed"));
+      }
+    },
+    [queryClient, removeMarkLocal, t]
+  );
+
   // Global keyboard shortcuts (SPEC 6 #2):
   // Active ONLY when recording and modals are NOT open.
   useEffect(() => {
-    if (!isRecording || playingClipId !== null || confirmDisconnectOpen) return;
+    if (
+      !isRecording ||
+      playingClipId !== null ||
+      recuttingClipId !== null ||
+      confirmDisconnectOpen
+    ) {
+      return;
+    }
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || e.isComposing || e.keyCode === 229) {
@@ -350,6 +468,12 @@ export function StudioPage() {
         return;
       }
 
+      if (key === "m" || key === "M" || code === "KeyM") {
+        e.preventDefault();
+        triggerAddMark();
+        return;
+      }
+
       if (key === "r" || key === "R" || code === "KeyR") {
         e.preventDefault();
         triggerResetCursor();
@@ -358,24 +482,37 @@ export function StudioPage() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isRecording, playingClipId, confirmDisconnectOpen, triggerCut, triggerResetCursor]);
+  }, [
+    isRecording,
+    playingClipId,
+    recuttingClipId,
+    confirmDisconnectOpen,
+    triggerCut,
+    triggerAddMark,
+    triggerResetCursor,
+  ]);
 
   const handleConnectSubmit = (e: FormEvent) => {
     e.preventDefault();
     const target = roomInput.trim();
     if (!target || connectMutation.isPending || isConnecting) return;
+    setRecentDropdownOpen(false);
+    setHighlightedRoomIdx(-1);
     connectMutation.mutate(target);
   };
 
   const handleQuickSimConnect = (ref: "sim:portrait" | "sim:landscape") => {
     if (connectMutation.isPending || isConnecting) return;
+    setRecentDropdownOpen(false);
+    setHighlightedRoomIdx(-1);
     setRoomInput(ref);
     connectMutation.mutate(ref);
   };
 
   const handleQuickSavedRoomConnect = (room: SavedRoom) => {
     if (connectMutation.isPending || isConnecting) return;
-    setMoreRoomsOpen(false);
+    setRecentDropdownOpen(false);
+    setHighlightedRoomIdx(-1);
     setRoomInput(room.room_ref);
     connectMutation.mutate(room.room_ref);
   };
@@ -452,6 +589,9 @@ export function StudioPage() {
       if (playingClipId === clip.id) {
         setPlayingClipId(null);
       }
+      if (recuttingClipId === clip.id) {
+        setRecuttingClipId(null);
+      }
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       void queryClient.invalidateQueries({ queryKey: ["session-detail", clip.session_id] });
       toast.success(t("clip.toast.deleted", { seq: String(clip.seq_no).padStart(3, "0") }));
@@ -471,12 +611,102 @@ export function StudioPage() {
   const cursorPct = toPct(cursorMs);
   const pendingWidthPct =
     totalTimelineMs > 0 ? Math.max(0, Math.min(100 - cursorPct, toPct(elapsedMs) - cursorPct)) : 0;
+  const manualMarks = marks.filter((m) => m.kind === "mark");
+  const trackMarks = marks.filter((m) => m.kind !== "mark");
+  const canInteractTimeline = Boolean(sessionId && totalTimelineMs > 0);
+  const timelineHoverMs =
+    timelineHoverPct !== null ? Math.round((timelineHoverPct / 100) * totalTimelineMs) : null;
+
+  const handleTimelineMouseMove = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (!canInteractTimeline) return;
+    const wrap = timelineTrackWrapRef.current;
+    if (!wrap) return;
+    const rect = wrap.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = Math.min(100, Math.max(0, ((e.clientX - rect.left) / rect.width) * 100));
+    setTimelineHoverPct(pct);
+  };
+
+  const handleTimelineClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (!canInteractTimeline || hoveredMarkId !== null) return;
+    const wrap = timelineTrackWrapRef.current;
+    if (!wrap) return;
+    const rect = wrap.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = Math.min(100, Math.max(0, ((e.clientX - rect.left) / rect.width) * 100));
+    triggerAddMarkAt(Math.round((pct / 100) * totalTimelineMs));
+  };
 
   const streamResolution = stream ? `${stream.display_width}×${stream.display_height}` : undefined;
   const streamOrientation = stream?.orientation ?? "landscape";
-  const allRooms = roomsQuery.data ?? [];
-  const quickRooms = allRooms.slice(0, 6);
-  const extraRooms = allRooms.slice(6);
+  const allRooms = useMemo(() => {
+    const raw = roomsQuery.data ?? [];
+    const seen = new Set<string>();
+    const deduped: SavedRoom[] = [];
+    for (const room of raw) {
+      if (seen.has(room.room_id)) continue;
+      seen.add(room.room_id);
+      deduped.push(room);
+    }
+    return deduped;
+  }, [roomsQuery.data]);
+  const filteredRecentRooms = useMemo(() => {
+    const q = roomInput.trim().toLowerCase();
+    if (!q) return allRooms;
+    const exactSelected = allRooms.some(
+      (r) => r.room_ref.toLowerCase() === q || r.room_id.toLowerCase() === q
+    );
+    if (exactSelected) return allRooms;
+    return allRooms.filter((r) => {
+      const nickname = extractAccountNickname(r.name, r.room_id).toLowerCase();
+      return (
+        nickname.includes(q) ||
+        r.room_id.toLowerCase().includes(q) ||
+        r.room_ref.toLowerCase().includes(q)
+      );
+    });
+  }, [allRooms, roomInput]);
+
+  const showRecentDropdown =
+    recentDropdownOpen && !busyConnecting && !isConnected && filteredRecentRooms.length > 0;
+
+  const handleRoomInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key === "ArrowDown") {
+      if (filteredRecentRooms.length === 0) return;
+      e.preventDefault();
+      if (!recentDropdownOpen) {
+        setRecentDropdownOpen(true);
+        setHighlightedRoomIdx(0);
+      } else {
+        setHighlightedRoomIdx((prev) => (prev + 1) % filteredRecentRooms.length);
+      }
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      if (!recentDropdownOpen || filteredRecentRooms.length === 0) return;
+      e.preventDefault();
+      setHighlightedRoomIdx((prev) =>
+        prev <= 0 ? filteredRecentRooms.length - 1 : prev - 1
+      );
+      return;
+    }
+    if (e.key === "Escape" && recentDropdownOpen) {
+      e.preventDefault();
+      setRecentDropdownOpen(false);
+      setHighlightedRoomIdx(-1);
+      return;
+    }
+    if (
+      e.key === "Enter" &&
+      showRecentDropdown &&
+      highlightedRoomIdx >= 0 &&
+      highlightedRoomIdx < filteredRecentRooms.length
+    ) {
+      e.preventDefault();
+      handleQuickSavedRoomConnect(filteredRecentRooms[highlightedRoomIdx]);
+    }
+  };
 
   const formatQualityLabel = (label: string | null | undefined): string | null => {
     if (!label) return null;
@@ -516,30 +746,88 @@ export function StudioPage() {
     : undefined;
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-surface-app">
-      {/* Top Connection & Status Bar */}
-      <header className="shrink-0 border-b border-line bg-surface-panel px-4 py-2.5">
+    <div className="flex h-full min-h-0 overflow-hidden bg-surface-app">
+      {/* Main Recording Column (Connection Bar + Live Preview + Control Deck) */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Top Connection & Status Bar */}
+        <header className="min-h-[56px] shrink-0 border-b border-line bg-surface-panel px-4 py-2.5">
         {!isConnected ? (
-          <div className="space-y-2">
-            <form
-              onSubmit={handleConnectSubmit}
-              className="flex flex-wrap items-center gap-2"
-              data-testid="connect-bar"
-            >
-            {/* Room URL / ID input */}
-            <div className="relative min-w-[240px] flex-1">
+          <form
+            onSubmit={handleConnectSubmit}
+            className="flex flex-wrap items-center gap-2"
+            data-testid="connect-bar"
+          >
+            {/* Room URL / ID input with Recent Rooms focus dropdown */}
+            <div ref={addressBarWrapRef} className="relative min-w-[240px] flex-1">
               <Link2 className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
               <input
                 type="text"
                 data-testid="input-room-ref"
                 value={roomInput}
-                onChange={(e) => setRoomInput(e.target.value)}
+                onFocus={() => {
+                  if (allRooms.length > 0) setRecentDropdownOpen(true);
+                }}
+                onClick={() => {
+                  if (allRooms.length > 0) setRecentDropdownOpen(true);
+                }}
+                onChange={(e) => {
+                  setRoomInput(e.target.value);
+                  setHighlightedRoomIdx(-1);
+                  if (allRooms.length > 0) setRecentDropdownOpen(true);
+                }}
+                onKeyDown={handleRoomInputKeyDown}
                 disabled={busyConnecting}
                 placeholder={
                   mode === "sim" ? t("studio.placeholder.sim") : t("studio.placeholder.real")
                 }
+                autoComplete="off"
                 className="h-9 w-full rounded-lg border border-line bg-surface-elevated pl-8 pr-3 text-[13px] text-ink placeholder:text-ink-muted outline-none transition-colors hover:border-line-strong focus:border-accent focus:bg-white disabled:opacity-60"
               />
+
+              {showRecentDropdown ? (
+                <div
+                  data-testid="recent-rooms-dropdown"
+                  role="listbox"
+                  className="absolute left-0 right-0 top-full z-30 mt-1.5 overflow-hidden rounded-xl border border-line bg-surface-panel shadow-xl"
+                >
+                  <div className="max-h-64 overflow-y-auto p-1">
+                    {filteredRecentRooms.map((room, idx) => {
+                      const active = idx === highlightedRoomIdx;
+                      const accountName = extractAccountNickname(room.name, room.room_id);
+                      return (
+                        <button
+                          key={room.room_id}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          data-testid={`btn-quick-room-${room.room_id}`}
+                          disabled={busyConnecting}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onMouseEnter={() => setHighlightedRoomIdx(idx)}
+                          onClick={() => handleQuickSavedRoomConnect(room)}
+                          title={t("studio.connectRoomTitle", { name: accountName || room.room_id })}
+                          className={cn(
+                            "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors disabled:opacity-50",
+                            active
+                              ? "bg-surface-muted text-ink"
+                              : "text-ink-secondary hover:bg-surface-muted/70 hover:text-ink"
+                          )}
+                        >
+                          <Clock className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                          <span className="shrink-0 rounded bg-surface-elevated px-1.5 py-0.5 font-mono text-[11.5px] tabular-nums text-ink-secondary ring-1 ring-inset ring-line">
+                            {room.room_id}
+                          </span>
+                          {accountName ? (
+                            <span className="min-w-0 truncate text-[12.5px] font-medium text-ink">
+                              {accountName}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
             </div>
 
             {/* Connect primary CTA */}
@@ -622,67 +910,7 @@ export function StudioPage() {
                 ) : null}
               </div>
             ) : null}
-            </form>
-
-            {/* Quick one-click saved rooms pills */}
-            {!isConnecting && quickRooms.length > 0 ? (
-              <div
-                data-testid="quick-rooms-bar"
-                className="flex flex-wrap items-center gap-1.5"
-              >
-                <span className="text-[11.5px] font-medium text-ink-muted">
-                  {t("studio.recentRooms")}
-                </span>
-                {quickRooms.map((room) => (
-                  <button
-                    key={room.room_id}
-                    type="button"
-                    data-testid={`btn-quick-room-${room.room_id}`}
-                    disabled={busyConnecting}
-                    onClick={() => handleQuickSavedRoomConnect(room)}
-                    title={t("studio.connectRoomTitle", { name: room.name || room.room_id })}
-                    className="inline-flex h-6 max-w-[180px] items-center gap-1 rounded-full border border-line bg-surface-elevated px-2.5 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-zinc-400 hover:bg-white hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <PlugZap className="h-3 w-3 shrink-0 text-ink-muted" />
-                    <span className="truncate">{room.name || room.room_id}</span>
-                  </button>
-                ))}
-                {extraRooms.length > 0 ? (
-                  <div ref={moreRoomsRef} className="relative">
-                    <button
-                      type="button"
-                      data-testid="btn-more-rooms"
-                      disabled={busyConnecting}
-                      onClick={() => setMoreRoomsOpen((v) => !v)}
-                      className="inline-flex h-6 items-center gap-1 rounded-full border border-line bg-surface-elevated px-2.5 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-zinc-400 hover:bg-white hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      <span>{t("studio.moreRooms")}</span>
-                      <ChevronDown className="h-3 w-3 shrink-0 text-ink-muted" />
-                    </button>
-                    {moreRoomsOpen ? (
-                      <div
-                        data-testid="more-rooms-popover"
-                        className="absolute left-0 top-full z-30 mt-1.5 w-60 max-h-64 overflow-y-auto rounded-xl border border-line bg-surface-panel p-1.5 shadow-lg"
-                      >
-                        {extraRooms.map((room) => (
-                          <button
-                            key={room.room_id}
-                            type="button"
-                            disabled={busyConnecting}
-                            onClick={() => handleQuickSavedRoomConnect(room)}
-                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink"
-                          >
-                            <PlugZap className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
-                            <span className="truncate">{room.name || room.room_id}</span>
-                          </button>
-                        ))}
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
+          </form>
         ) : (
           <div
             className="flex flex-wrap items-center justify-between gap-2.5"
@@ -839,10 +1067,8 @@ export function StudioPage() {
         </div>
       ) : null}
 
-      {/* Main Split Workspace: Left/Center Stage + Right Clip Drawer */}
-      <div className="flex min-h-0 flex-1 gap-3.5 overflow-hidden p-3.5">
-        {/* Left/Center: Adaptive Live Preview Stage + M2 Recording Control Deck */}
-        <section className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
+        {/* Adaptive Live Preview Stage + M2 Recording Control Deck */}
+        <section className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-hidden p-3.5">
           <div className="min-h-0 flex-1">
             <AdaptiveLivePlayer />
           </div>
@@ -980,6 +1206,30 @@ export function StudioPage() {
 
                 <button
                   type="button"
+                  data-testid="btn-add-mark"
+                  disabled={!isRecording || addMarkMutation.isPending}
+                  onClick={triggerAddMark}
+                  title={t("studio.deck.markTooltip")}
+                  className={cn(
+                    "inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-[12.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45",
+                    isRecording
+                      ? "border-indigo-300 bg-indigo-50 text-indigo-900 hover:bg-indigo-100 active:scale-[0.98]"
+                      : "border-line bg-surface-elevated text-ink-secondary"
+                  )}
+                >
+                  {addMarkMutation.isPending ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Bookmark className="h-3.5 w-3.5" />
+                  )}
+                  <span>{t("studio.deck.mark")}</span>
+                  <kbd className="rounded border border-indigo-300/70 bg-white/80 px-1 py-0.5 font-mono text-[10px] leading-none text-indigo-800">
+                    M
+                  </kbd>
+                </button>
+
+                <button
+                  type="button"
                   data-testid="btn-reset-cursor"
                   disabled={!isRecording || resetCursorMutation.isPending}
                   onClick={triggerResetCursor}
@@ -1004,106 +1254,220 @@ export function StudioPage() {
               </div>
             </div>
 
-            {/* Lightweight interactive timeline strip */}
-            <div className="mt-3 space-y-1.5" data-testid="timeline-strip">
-              <div className="flex items-center gap-2.5">
-                <span className="shrink-0 font-mono text-[11px] tabular-nums text-ink-muted">
+            {/* Lightweight interactive timeline strip with upper manual mark lane */}
+            <div className="mt-2.5 space-y-1.5" data-testid="timeline-strip">
+              <div className="flex items-end gap-2.5">
+                <span className="shrink-0 font-mono text-[11px] leading-3 tabular-nums text-ink-muted">
                   00:00:00
                 </span>
 
-                <div className="relative h-3 flex-1 rounded-full bg-surface-muted ring-1 ring-inset ring-line/70">
-                  {/* Already-processed recorded range [0, cursor_ms] */}
-                  {totalTimelineMs > 0 && cursorPct > 0 ? (
-                    <div
-                      className="absolute inset-y-0 left-0 rounded-l-full bg-zinc-400/35"
-                      style={{ width: `${cursorPct}%` }}
-                      title={t("studio.timeline.processedTo", { time: formatDurationMs(cursorMs) })}
-                    />
-                  ) : null}
+                <div
+                  ref={timelineTrackWrapRef}
+                  onMouseMove={handleTimelineMouseMove}
+                  onMouseLeave={() => {
+                    setTimelineHoverPct(null);
+                    setHoveredMarkId(null);
+                  }}
+                  onClick={handleTimelineClick}
+                  className={cn(
+                    "relative flex-1 select-none",
+                    canInteractTimeline && "cursor-crosshair"
+                  )}
+                >
+                  {/* Upper Manual Mark Lane (aligned 1:1 horizontally with track bar below) */}
+                  <div data-testid="timeline-mark-lane" className="relative mb-1 h-6">
+                    {/* Hover '+' add mark button + vertical hairline */}
+                    {canInteractTimeline &&
+                    timelineHoverPct !== null &&
+                    timelineHoverMs !== null &&
+                    hoveredMarkId === null ? (
+                      <>
+                        <span
+                          style={{ left: `${timelineHoverPct}%` }}
+                          className="pointer-events-none absolute bottom-[-16px] top-3.5 z-10 w-px -translate-x-1/2 bg-indigo-400/75"
+                        />
+                        <button
+                          type="button"
+                          data-testid="timeline-hover-add-mark"
+                          style={{
+                            left: `clamp(34px, ${timelineHoverPct}%, calc(100% - 34px))`,
+                          }}
+                          title={t("studio.timeline.hoverAddMarkTitle", {
+                            time: formatDurationMs(timelineHoverMs),
+                          })}
+                          aria-label={t("studio.timeline.hoverAddMarkTitle", {
+                            time: formatDurationMs(timelineHoverMs),
+                          })}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            triggerAddMarkAt(timelineHoverMs);
+                          }}
+                          className="absolute bottom-0.5 z-20 inline-flex h-[18px] -translate-x-1/2 items-center gap-0.5 rounded-full bg-indigo-600 px-1.5 font-mono text-[10px] font-medium text-white shadow-sm ring-2 ring-white transition-transform hover:scale-105 hover:bg-indigo-700"
+                        >
+                          <Plus className="h-2.5 w-2.5 stroke-[3]" />
+                          <span>{formatDurationMs(timelineHoverMs)}</span>
+                        </button>
+                      </>
+                    ) : null}
 
-                  {/* Active pending segment [cursor_ms, elapsed_ms] */}
-                  {totalTimelineMs > 0 && pendingWidthPct > 0 ? (
-                    <div
-                      data-testid="timeline-pending-segment"
-                      className={cn(
-                        "absolute inset-y-0 rounded-r-full transition-[left,width] duration-300",
-                        isRecording ? "bg-accent/75" : "bg-zinc-400/50"
-                      )}
-                      style={{
-                        left: `${cursorPct}%`,
-                        width: `${pendingWidthPct}%`,
-                      }}
-                      title={t("studio.timeline.pendingRange", {
-                        start: formatDurationMs(cursorMs),
-                        end: formatDurationMs(elapsedMs),
-                      })}
-                    />
-                  ) : null}
+                    {/* Manual marks above the track */}
+                    {totalTimelineMs > 0
+                      ? manualMarks.map((m) => {
+                          const leftPct = toPct(m.ts_ms);
+                          const isHovered = hoveredMarkId === m.id;
+                          return (
+                            <div
+                              key={m.id}
+                              data-testid="timeline-mark-mark"
+                              data-mark-id={m.id}
+                              style={{ left: `${leftPct}%` }}
+                              className="absolute bottom-0 top-0 z-20 -translate-x-1/2"
+                            >
+                              <span
+                                className={cn(
+                                  "pointer-events-none absolute bottom-[-14px] left-1/2 top-4 w-[1.5px] -translate-x-1/2 transition-colors",
+                                  isHovered ? "bg-red-400/85" : "bg-indigo-400/80"
+                                )}
+                              />
+                              <button
+                                type="button"
+                                data-testid="btn-remove-mark"
+                                data-mark-id={m.id}
+                                onMouseEnter={() => setHoveredMarkId(m.id)}
+                                onMouseLeave={() =>
+                                  setHoveredMarkId((prev) => (prev === m.id ? null : prev))
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleDeleteManualMark(m);
+                                }}
+                                title={t("studio.timeline.manualMarkRemoveTitle", {
+                                  time: formatDurationMs(m.ts_ms),
+                                })}
+                                aria-label={t("studio.timeline.manualMarkRemoveTitle", {
+                                  time: formatDurationMs(m.ts_ms),
+                                })}
+                                className={cn(
+                                  "absolute bottom-0.5 left-1/2 flex h-[18px] w-[18px] -translate-x-1/2 items-center justify-center rounded-full shadow-sm ring-2 ring-white transition-all",
+                                  isHovered
+                                    ? "scale-110 bg-red-500 text-white"
+                                    : "bg-indigo-500 text-white hover:bg-red-500"
+                                )}
+                              >
+                                {isHovered ? (
+                                  <Minus className="h-2.5 w-2.5 stroke-[3]" />
+                                ) : (
+                                  <Bookmark className="h-2.5 w-2.5 fill-current" />
+                                )}
+                              </button>
+                            </div>
+                          );
+                        })
+                      : null}
+                  </div>
 
-                  {/* Gap intervals */}
-                  {totalTimelineMs > 0
-                    ? gaps.map((gap, idx) => {
-                        const left = toPct(gap.start_ms);
-                        const width = Math.max(0.8, toPct(gap.end_ms) - left);
-                        return (
-                          <div
-                            key={`${gap.start_ms}-${gap.end_ms}-${idx}`}
-                            data-testid="timeline-gap"
-                            style={{ left: `${left}%`, width: `${Math.min(100 - left, width)}%` }}
-                            title={t("studio.timeline.gapTitle", {
-                              start: formatDurationMs(gap.start_ms),
-                              end: formatDurationMs(gap.end_ms),
-                              sec: Math.max(1, Math.round(gap.duration_ms / 1000)),
-                            })}
-                            className="absolute inset-y-0 bg-red-500/75"
-                          />
-                        );
-                      })
-                    : null}
+                  {/* Main Timeline Track Bar */}
+                  <div className="relative h-3 rounded-full bg-surface-muted ring-1 ring-inset ring-line/70">
+                    {/* Already-processed recorded range [0, cursor_ms] */}
+                    {totalTimelineMs > 0 && cursorPct > 0 ? (
+                      <div
+                        className="absolute inset-y-0 left-0 rounded-l-full bg-zinc-400/35"
+                        style={{ width: `${cursorPct}%` }}
+                        title={t("studio.timeline.processedTo", {
+                          time: formatDurationMs(cursorMs),
+                        })}
+                      />
+                    ) : null}
 
-                  {/* Cut & skip marks */}
-                  {totalTimelineMs > 0
-                    ? marks.map((m) => {
-                        const leftPct = toPct(m.ts_ms);
-                        const isCut = m.kind === "cut";
-                        return (
-                          <span
-                            key={m.id}
-                            data-testid={`timeline-mark-${m.kind}`}
-                            style={{ left: `${leftPct}%` }}
-                            title={
-                              isCut
-                                ? t("studio.timeline.cutMarkTitle", {
-                                    time: formatDurationMs(m.ts_ms),
-                                  })
-                                : t("studio.timeline.resetMarkTitle", {
-                                    time: formatDurationMs(m.ts_ms),
-                                  })
-                            }
-                            className="group/mark absolute top-1/2 z-10 -translate-x-1/2 -translate-y-1/2 cursor-default"
-                          >
-                            <span
-                              className={cn(
-                                "block h-3.5 w-1 rounded-full shadow-sm ring-1 ring-white",
-                                isCut ? "bg-emerald-600" : "bg-amber-500"
-                              )}
+                    {/* Active pending segment [cursor_ms, elapsed_ms] */}
+                    {totalTimelineMs > 0 && pendingWidthPct > 0 ? (
+                      <div
+                        data-testid="timeline-pending-segment"
+                        className={cn(
+                          "absolute inset-y-0 rounded-r-full transition-[left,width] duration-300",
+                          isRecording ? "bg-accent/75" : "bg-zinc-400/50"
+                        )}
+                        style={{
+                          left: `${cursorPct}%`,
+                          width: `${pendingWidthPct}%`,
+                        }}
+                        title={t("studio.timeline.pendingRange", {
+                          start: formatDurationMs(cursorMs),
+                          end: formatDurationMs(elapsedMs),
+                        })}
+                      />
+                    ) : null}
+
+                    {/* Gap intervals */}
+                    {totalTimelineMs > 0
+                      ? gaps.map((gap, idx) => {
+                          const left = toPct(gap.start_ms);
+                          const width = Math.max(0.8, toPct(gap.end_ms) - left);
+                          return (
+                            <div
+                              key={`${gap.start_ms}-${gap.end_ms}-${idx}`}
+                              data-testid="timeline-gap"
+                              style={{
+                                left: `${left}%`,
+                                width: `${Math.min(100 - left, width)}%`,
+                              }}
+                              title={t("studio.timeline.gapTitle", {
+                                start: formatDurationMs(gap.start_ms),
+                                end: formatDurationMs(gap.end_ms),
+                                sec: Math.max(1, Math.round(gap.duration_ms / 1000)),
+                              })}
+                              className="absolute inset-y-0 bg-red-500/75"
                             />
-                          </span>
-                        );
-                      })
-                    : null}
+                          );
+                        })
+                      : null}
 
-                  {/* Current cursor handle */}
-                  {totalTimelineMs > 0 ? (
-                    <span
-                      style={{ left: `${cursorPct}%` }}
-                      title={t("studio.timeline.cursorTitle", { time: formatDurationMs(cursorMs) })}
-                      className="pointer-events-none absolute top-1/2 z-20 h-4 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent ring-2 ring-white"
-                    />
-                  ) : null}
+                    {/* Cut & skip marks on the track */}
+                    {totalTimelineMs > 0
+                      ? trackMarks.map((m) => {
+                          const leftPct = toPct(m.ts_ms);
+                          const isCut = m.kind === "cut";
+                          return (
+                            <span
+                              key={m.id}
+                              data-testid={`timeline-mark-${m.kind}`}
+                              style={{ left: `${leftPct}%` }}
+                              title={
+                                isCut
+                                  ? t("studio.timeline.cutMarkTitle", {
+                                      time: formatDurationMs(m.ts_ms),
+                                    })
+                                  : t("studio.timeline.resetMarkTitle", {
+                                      time: formatDurationMs(m.ts_ms),
+                                    })
+                              }
+                              className="group/mark absolute top-1/2 z-10 -translate-x-1/2 -translate-y-1/2 cursor-default"
+                            >
+                              <span
+                                className={cn(
+                                  "block h-3.5 w-1 rounded-full shadow-sm ring-1 ring-white",
+                                  isCut ? "bg-emerald-600" : "bg-amber-500"
+                                )}
+                              />
+                            </span>
+                          );
+                        })
+                      : null}
+
+                    {/* Current cursor handle */}
+                    {totalTimelineMs > 0 ? (
+                      <span
+                        style={{ left: `${cursorPct}%` }}
+                        title={t("studio.timeline.cursorTitle", {
+                          time: formatDurationMs(cursorMs),
+                        })}
+                        className="pointer-events-none absolute top-1/2 z-20 h-4 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent ring-2 ring-white"
+                      />
+                    ) : null}
+                  </div>
                 </div>
 
-                <span className="shrink-0 font-mono text-[11px] tabular-nums text-ink-secondary">
+                <span className="shrink-0 font-mono text-[11px] leading-3 tabular-nums text-ink-secondary">
                   {formatDurationMs(elapsedMs)}
                 </span>
               </div>
@@ -1119,6 +1483,12 @@ export function StudioPage() {
                     <span className="h-2 w-2 rounded-full bg-emerald-600" />
                     {t("studio.timeline.legendCuts", {
                       count: marks.filter((m) => m.kind === "cut").length,
+                    })}
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-indigo-500" />
+                    {t("studio.timeline.legendMarks", {
+                      count: manualMarks.length,
                     })}
                   </span>
                   <span className="inline-flex items-center gap-1">
@@ -1146,13 +1516,15 @@ export function StudioPage() {
             </div>
           </div>
         </section>
+      </div>
 
-        {/* Right Drawer: Real-time Clips Panel (340px ~ 372px) */}
+      {/* Full-Height Right Inspector Pane: Real-time Clips Panel (340px ~ 372px) */}
+      {clipDrawerOpen ? (
         <aside
           data-testid="clip-drawer"
-          className="flex w-[340px] shrink-0 flex-col overflow-hidden rounded-xl border border-line bg-surface-panel shadow-sm xl:w-[372px]"
+          className="flex h-full w-[340px] shrink-0 flex-col overflow-hidden border-l border-line bg-surface-panel xl:w-[372px]"
         >
-          <div className="flex h-[46px] shrink-0 items-center justify-between border-b border-line px-3.5">
+          <div className="flex h-[56px] shrink-0 items-center justify-between border-b border-line px-4">
             <div className="flex items-center gap-2">
               <Film className="h-4 w-4 text-ink-secondary" />
               <h2 className="text-[13px] font-semibold text-ink">
@@ -1198,6 +1570,7 @@ export function StudioPage() {
                     onRetry={handleRetryClip}
                     onReveal={handleRevealClip}
                     onDelete={handleDeleteClip}
+                    onRecut={(c) => setRecuttingClipId(c.id)}
                     onTranscribe={handleTranscribeClip}
                     onOpenSubtitles={(c) => setPlayingClipId(c.id)}
                   />
@@ -1218,7 +1591,7 @@ export function StudioPage() {
             )}
           </div>
         </aside>
-      </div>
+      ) : null}
 
       {/* Confirm disconnect while recording modal */}
       {confirmDisconnectOpen ? (
@@ -1296,6 +1669,28 @@ export function StudioPage() {
         }
         onClose={() => setPlayingClipId(null)}
         onReveal={handleRevealClip}
+      />
+
+      {/* Whole-track visual trim / recut modal */}
+      <RecutModal
+        clip={recuttingClip}
+        sessionDurationMs={totalTimelineMs}
+        orientation={streamOrientation}
+        sessionMarks={marks}
+        isRecording={isRecording}
+        onClose={() => setRecuttingClipId(null)}
+        onSuccess={(updatedClip) => {
+          upsertClipLocal(updatedClip);
+          void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+          void queryClient.invalidateQueries({
+            queryKey: ["session-detail", updatedClip.session_id],
+          });
+        }}
+        onMarksChanged={() => {
+          if (sessionId) {
+            void queryClient.invalidateQueries({ queryKey: ["session-detail", sessionId] });
+          }
+        }}
       />
     </div>
   );

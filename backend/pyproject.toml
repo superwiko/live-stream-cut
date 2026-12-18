@@ -1,6 +1,6 @@
 [project]
 name = "live-stream-cut-backend"
-version = "0.2.0"
+version = "0.2.1"
 description = "Adaptive-orientation max-resolution livestream recorder and real-time slicer backend"
 requires-python = ">=3.12"
 

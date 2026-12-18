@@ -1,6 +1,6 @@
 {
   "name": "livecut-desktop",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "LiveCut native macOS Electron desktop shell",
   "main": "main.js",
   "private": true,

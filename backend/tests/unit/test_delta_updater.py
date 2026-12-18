@@ -247,7 +247,7 @@ def test_overlay_cleaned_up_on_full_dmg_upgrade_or_abi_mismatch(
 async def test_check_github_release_selects_patch_or_falls_back_on_abi_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert overlay_bootstrap.CURRENT_RUNTIME_ABI == "2"
+    assert overlay_bootstrap.CURRENT_RUNTIME_ABI == "3"
 
     app_bundle = tmp_path / "LiveCut.app"
     app_bundle.mkdir()
@@ -257,21 +257,21 @@ async def test_check_github_release_selects_patch_or_falls_back_on_abi_mismatch(
     dmg_sha = "b" * 64
 
     release_payload = {
-        "tag_name": "v0.2.1",
-        "name": "v0.2.1",
+        "tag_name": "v0.2.2",
+        "name": "v0.2.2",
         "assets": [
             {
-                "name": "LiveCut-v0.2.1-arm64.dmg",
+                "name": "LiveCut-v0.2.2-arm64.dmg",
                 "size": 250_000_000,
                 "browser_download_url": TRUSTED_DMG_URL,
             },
             {
-                "name": "LiveCut-v0.2.1-patch.tar.gz",
+                "name": "LiveCut-v0.2.2-patch.tar.gz",
                 "size": 1_200_000,
                 "browser_download_url": TRUSTED_PATCH_URL,
             },
             {
-                "name": "LiveCut-v0.2.1-manifest.json",
+                "name": "LiveCut-v0.2.2-manifest.json",
                 "size": 512,
                 "browser_download_url": TRUSTED_MANIFEST_URL,
             },
@@ -285,15 +285,15 @@ async def test_check_github_release_selects_patch_or_falls_back_on_abi_mismatch(
             return HttpJsonResult(
                 status_code=200,
                 payload={
-                    "version": "0.2.1",
-                    "runtime_abi": "2",
+                    "version": "0.2.2",
+                    "runtime_abi": "3",
                     "patch": {
-                        "name": "LiveCut-v0.2.1-patch.tar.gz",
+                        "name": "LiveCut-v0.2.2-patch.tar.gz",
                         "size": 1_200_000,
                         "sha256": patch_sha,
                     },
                     "dmg": {
-                        "name": "LiveCut-v0.2.1-arm64.dmg",
+                        "name": "LiveCut-v0.2.2-arm64.dmg",
                         "size": 250_000_000,
                         "sha256": dmg_sha,
                     },
@@ -302,18 +302,18 @@ async def test_check_github_release_selects_patch_or_falls_back_on_abi_mismatch(
         return HttpJsonResult(status_code=200, payload=release_payload)
 
     res_patch = await check_github_release(
-        "superwiko/live-stream-cut", "0.2.0", http_get=fake_get_matching_abi
+        "superwiko/live-stream-cut", "0.2.1", http_get=fake_get_matching_abi
     )
     assert res_patch.has_update is True
     assert res_patch.update_kind == "patch"
     assert res_patch.patch_url == TRUSTED_PATCH_URL
-    assert res_patch.patch_asset_name == "LiveCut-v0.2.1-patch.tar.gz"
+    assert res_patch.patch_asset_name == "LiveCut-v0.2.2-patch.tar.gz"
     assert res_patch.patch_size_bytes == 1_200_000
     assert res_patch.patch_sha256 == patch_sha
     assert res_patch.dmg_sha256 == dmg_sha
-    assert res_patch.runtime_abi == "2"
+    assert res_patch.runtime_abi == "3"
 
-    # ABI "1" (legacy v0.1.x) must NOT match ABI "2" -> falls back to full DMG!
+    # ABI "2" (legacy v0.2.0) must NOT match ABI "3" -> falls back to full DMG!
     async def fake_get_mismatched_abi(
         url: str, _headers: Mapping[str, str], _timeout: float
     ) -> HttpJsonResult:
@@ -321,8 +321,8 @@ async def test_check_github_release_selects_patch_or_falls_back_on_abi_mismatch(
             return HttpJsonResult(
                 status_code=200,
                 payload={
-                    "version": "0.2.1",
-                    "runtime_abi": "1",
+                    "version": "0.2.2",
+                    "runtime_abi": "2",
                     "patch": {"sha256": patch_sha, "size": 1_200_000},
                     "dmg": {"sha256": dmg_sha, "size": 250_000_000},
                 },
@@ -330,13 +330,13 @@ async def test_check_github_release_selects_patch_or_falls_back_on_abi_mismatch(
         return HttpJsonResult(status_code=200, payload=release_payload)
 
     res_dmg = await check_github_release(
-        "superwiko/live-stream-cut", "0.2.0", http_get=fake_get_mismatched_abi
+        "superwiko/live-stream-cut", "0.2.1", http_get=fake_get_mismatched_abi
     )
     assert res_dmg.has_update is True
     assert res_dmg.update_kind == "dmg"
     assert res_dmg.patch_url is None
     assert res_dmg.dmg_sha256 == dmg_sha
-    assert res_dmg.runtime_abi == "1"
+    assert res_dmg.runtime_abi == "2"
 
 
 # ---------------------------------------------------------------------------
